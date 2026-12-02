@@ -444,6 +444,19 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
     await db.commit()
     await db.refresh(app_row)
 
+    from app.controllers.website_controller import ensure_website_for_app
+    website_row = await ensure_website_for_app(
+        db=db,
+        app_name=instance_name,
+        slug=slug,
+        mode=mode,
+        port=port,
+        app_dir=res.get("app_dir"),
+        active=True,
+    )
+    if website_row:
+        TaskQueueManager.append_log(task_id, f"Auto-registered website: {website_row.domain} (port {port})")
+
     TaskQueueManager.complete_task(task_id, success=True, message=res.get("message") or f"{spec['name']} installed ({mode}).")
 
     return {
@@ -452,6 +465,8 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
         "app_name": spec["name"],
         "mode": mode,
         "requires_terminal": False,
+        "website_created": website_row is not None,
+        "website_domain": website_row.domain if website_row else None,
         "message": res.get("message") or f"{spec['name']} installed cleanly ({mode}).",
         "app": {
             "id": app_row.id,

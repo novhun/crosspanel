@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { FileText, Server, ServerCog, Globe, Search, RotateCw, Download, Copy, ChevronRight } from "lucide-react";
+import { FileText, Server, ServerCog, Globe, Search, RotateCw, Download, Copy, ChevronRight, Maximize2 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader, Pill, inputCls } from "@/components/cp/ui";
 import { Button } from "@/components/ui/button";
@@ -42,12 +42,19 @@ function parseLogLine(line: string, id: number): LogEntry {
 }
 
 function LogsPage() {
-  const [category, setCategory] = useState<LogCategory>("System");
+  const initialCategory = (() => {
+    if (typeof window === "undefined") return "System" as LogCategory;
+    const param = new URLSearchParams(window.location.search).get("category");
+    return param === "System" || param === "Service" || param === "Website" ? param : "System";
+  })();
+  const [category, setCategory] = useState<LogCategory>(initialCategory);
   const [source, setSource] = useState("All");
   const [level, setLevel] = useState("All");
   const [query, setQuery] = useState("");
   const [entries, setEntries] = useState<LogEntry[]>(isTestMode ? sampleLogs : []);
   const [selected, setSelected] = useState<LogEntry>();
+  const [fullLogOpen, setFullLogOpen] = useState(false);
+  const [wrapLines, setWrapLines] = useState(true);
   const [loading, setLoading] = useState(false);
 
   const loadLogs = async (targetCategory: LogCategory = category) => {
@@ -169,6 +176,9 @@ function LogsPage() {
           <Button variant="outline" size="icon" aria-label="Refresh logs" title="Refresh logs" onClick={() => loadLogs(category)} disabled={loading}>
             <RotateCw className={loading ? "animate-spin" : ""} />
           </Button>
+          <Button variant="outline" size="icon" aria-label="View full log" title="View full log" disabled={!visible.length} onClick={() => setFullLogOpen(true)}>
+            <Maximize2 />
+          </Button>
           <Button variant="outline" size="icon" aria-label="Download logs" title="Download logs" disabled={!visible.length} onClick={download}>
             <Download />
           </Button>
@@ -212,35 +222,121 @@ function LogsPage() {
         </div>
       </section>
       <Dialog open={selected !== undefined} onOpenChange={(open) => { if (!open) setSelected(undefined); }}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto">
+        <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-3xl overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Log Event</DialogTitle>
-            <DialogDescription>{selected?.category} event details</DialogDescription>
+            <DialogTitle className="flex items-center gap-2">
+              <FileText className="h-5 w-5 text-cyan" />
+              Log Event Details
+            </DialogTitle>
+            <DialogDescription>{selected?.category} · Full raw log output</DialogDescription>
           </DialogHeader>
           {selected && (
-            <>
-              <div className="flex flex-wrap items-center gap-2">
-                <Pill tone={tone[selected.level]}>{selected.level}</Pill>
-                <span className="break-all text-xs text-muted-foreground">{selected.source} · {selected.time}</span>
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-secondary/40 p-3 text-xs sm:grid-cols-4">
+                <div>
+                  <div className="text-muted-foreground">Level</div>
+                  <div className="mt-1"><Pill tone={tone[selected.level]}>{selected.level}</Pill></div>
+                </div>
+                <div>
+                  <div className="text-muted-foreground">Category</div>
+                  <div className="mt-1 font-medium">{selected.category}</div>
+                </div>
+                <div>
+                  <div className="text-muted-foreground">Source</div>
+                  <div className="mt-1 break-all font-mono">{selected.source}</div>
+                </div>
+                <div>
+                  <div className="text-muted-foreground">Time</div>
+                  <div className="mt-1 font-mono">{selected.time}</div>
+                </div>
               </div>
-              <p className="break-words text-sm font-semibold">{selected.message}</p>
-              <pre className="whitespace-pre-wrap break-words rounded-lg border border-border bg-secondary p-4 font-mono text-xs leading-6">{selected.detail}</pre>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-muted-foreground">Full Message & Raw Line</span>
+                  <button
+                    type="button"
+                    onClick={() => setWrapLines((w) => !w)}
+                    className="text-xs text-cyan hover:underline"
+                  >
+                    {wrapLines ? "Disable Wrap" : "Wrap Lines"}
+                  </button>
+                </div>
+                <pre
+                  className={`max-h-[52vh] overflow-auto rounded-lg border border-border bg-secondary/70 p-4 font-mono text-xs leading-6 ${
+                    wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+                  }`}
+                >
+                  {selected.detail || selected.message}
+                </pre>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(selected.detail || selected.message);
+                      toast.success("Event copied");
+                    } catch {
+                      toast.error("Could not copy this event");
+                    }
+                  }}
+                >
+                  <Copy />
+                  Copy Event
+                </Button>
+                <Button onClick={() => setSelected(undefined)}>Close</Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={fullLogOpen} onOpenChange={setFullLogOpen}>
+        <DialogContent className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-5xl flex-col">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FileText className="h-5 w-5 text-cyan" />
+              {category} Full Log Viewer ({visible.length} events)
+            </DialogTitle>
+            <DialogDescription>Complete filtered log stream — newest first</DialogDescription>
+          </DialogHeader>
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setWrapLines((w) => !w)}
+              className="text-xs text-cyan hover:underline"
+            >
+              {wrapLines ? "Disable Wrap" : "Wrap Lines"}
+            </button>
+            <div className="flex gap-2">
               <Button
+                size="sm"
                 variant="outline"
                 onClick={async () => {
                   try {
-                    await navigator.clipboard.writeText(`${selected.message}\n${selected.detail}`);
-                    toast.success("Event copied");
+                    await navigator.clipboard.writeText(text);
+                    toast.success("Full log copied");
                   } catch {
-                    toast.error("Could not copy this event");
+                    toast.error("Could not copy logs");
                   }
                 }}
               >
-                <Copy />
-                Copy Event
+                <Copy className="h-3.5 w-3.5" />
+                Copy All
               </Button>
-            </>
-          )}
+              <Button size="sm" variant="outline" onClick={download}>
+                <Download className="h-3.5 w-3.5" />
+                Download
+              </Button>
+            </div>
+          </div>
+          <pre
+            className={`min-h-[300px] flex-1 overflow-auto rounded-lg border border-border bg-secondary/70 p-4 font-mono text-xs leading-6 ${
+              wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+            }`}
+          >
+            {visible.map((entry) => `[${entry.time}] [${entry.level.toUpperCase()}] [${entry.source}] ${entry.detail || entry.message}`).join("\n")}
+          </pre>
         </DialogContent>
       </Dialog>
     </>

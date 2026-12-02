@@ -505,6 +505,27 @@ async def get_system_logs(
             for src, p in web_logs:
                 for line in _tail_file(p, max(10, lines // 2)):
                     items.append((src, line))
+
+            # Include real runtime logs from CrossPanel-managed web projects
+            if os.path.isdir(settings.PROJECTS_DIR):
+                for proj in sorted(os.listdir(settings.PROJECTS_DIR)):
+                    proj_dir = os.path.join(settings.PROJECTS_DIR, proj)
+                    if not os.path.isdir(proj_dir):
+                        continue
+                    for fn in ("runtime.log", "access.log", "error.log", "app.log"):
+                        log_path = os.path.join(proj_dir, fn)
+                        for line in _tail_file(log_path, 25):
+                            items.append((proj, line))
+
+            # Include deploy/install task logs from TaskQueueManager
+            try:
+                from app.services.task_queue import TaskQueueManager
+                for t in TaskQueueManager.list_tasks():
+                    if t.get("category") in ("install", "deploy", "update", "general"):
+                        for line in (t.get("logs") or [])[-15:]:
+                            items.append((t.get("name", "deploy")[:32], line))
+            except Exception:
+                pass
         elif cat == "service":
             if sys_name == "Linux":
                 out = _run_log_cmd(
@@ -528,6 +549,15 @@ async def get_system_logs(
                 )
                 for line in out:
                     items.append(("EventLog", line))
+
+            try:
+                from app.services.task_queue import TaskQueueManager
+                for t in TaskQueueManager.list_tasks():
+                    if t.get("category") in ("service", "install", "fix"):
+                        for line in (t.get("logs") or [])[-15:]:
+                            items.append((t.get("name", "service")[:32], line))
+            except Exception:
+                pass
         else:
             if sys_name == "Linux":
                 out = _run_log_cmd(["journalctl", "-n", str(lines), "--no-pager"], lines)
@@ -554,6 +584,15 @@ async def get_system_logs(
                 )
                 for line in out:
                     items.append(("SystemEvent", line))
+
+            # Include CrossPanel task queue logs so system activity is always visible
+            try:
+                from app.services.task_queue import TaskQueueManager
+                for t in TaskQueueManager.list_tasks():
+                    for line in (t.get("logs") or [])[-10:]:
+                        items.append((t.get("name", "crosspanel")[:32], line))
+            except Exception:
+                pass
         return items[-lines:]
 
     raw_lines = await asyncio.to_thread(collect)

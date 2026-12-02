@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { Globe, Plus, Search, Settings2, Power, ShieldCheck, FolderOpen, Trash2, ArrowUpRight, Server, Lock, Code2, RotateCw, Network, FileCode2, Database, Cpu, Box } from "lucide-react";
 import { toast } from "sonner";
@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { serverConfigPreview, validServerPort } from "./website-server-config";
 import { emptyProjectSettings, WebsiteEnvironment, WebsiteDatabase, WebsiteFolderPreview, type WebsiteProjectSettings } from "./WebsiteProjectTools";
+import { websiteApi } from "@/api/website.api";
 
 type ProxySettings = { projectType: string; target: string; proxyPath: string; host: string; websocket: boolean; timeout: string; port: string; serverConfigs: Record<string, string> };
 type Website = ProxySettings & WebsiteProjectSettings & { id: number; domain: string; root: string; runtime: string; ssl: boolean; active: boolean; engine: string; redirect: boolean; index: string; notes: string; mode?: "Native" | "Docker" };
@@ -25,7 +26,8 @@ const sections = [{ name: "General", icon: Settings2 }, { name: "Hosting", icon:
 const isTestMode = import.meta.env.MODE === "test";
 
 export function WebsiteWorkspace() {
-  const [sites, setSites] = useState(isTestMode ? initialSites : []);
+  const [sites, setSites] = useState<Website[]>(isTestMode ? initialSites : []);
+  const [loading, setLoading] = useState(!isTestMode);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("All statuses");
   const [runtime, setRuntime] = useState("All runtimes");
@@ -39,11 +41,30 @@ export function WebsiteWorkspace() {
   const [folder, setFolder] = useState<Website | null>(null);
   const [error, setError] = useState("");
   const preview = (action: string) => toast(action);
+
+  useEffect(() => {
+    if (isTestMode) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const list = await websiteApi.list();
+        if (!cancelled && Array.isArray(list)) {
+          setSites(list as Website[]);
+        }
+      } catch {
+        // Keep empty list if backend offline
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
   const visible = sites.filter((s) => `${s.domain} ${s.runtime} ${s.notes} ${s.target}`.toLowerCase().includes(query.trim().toLowerCase()) && (status === "All statuses" || (status === "Active") === s.active) && (runtime === "All runtimes" || runtime === (s.projectType === "Proxy Project" ? "Reverse Proxy" : s.runtime)) && (projectType === "All projects" || s.projectType === projectType) && (engineMode === "All engines" || (engineMode === "Native OS" ? s.mode !== "Docker" : s.mode === "Docker")));
   function edit(site?: Website, type = "Website") {
     setEditing(site?.id); setForm(site ? { ...site } : { ...emptySite, projectType: type }); setError(""); setSection("General"); setOpen(true);
   }
-  function save(event: FormEvent) {
+  async function save(event: FormEvent) {
     event.preventDefault();
     const domain = form.domain.trim().toLowerCase();
     if (!/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i.test(domain)) { setSection("General"); setError("Enter a valid domain, such as example.com."); return; }
@@ -60,8 +81,22 @@ export function WebsiteWorkspace() {
       if (!/^\d+$/.test(form.timeout) || Number(form.timeout) < 1 || Number(form.timeout) > 600) { setSection("Hosting"); setError("Proxy timeout must be between 1 and 600 seconds."); return; }
     } else if (!form.root.trim().startsWith("/")) { setSection("Hosting"); setError("Document root must be an absolute path starting with /."); return; }
     const values = { ...form, domain, root: form.root.trim(), redirect: form.ssl && form.redirect };
-    setSites((current) => editing === undefined ? [...current, { ...values, id: Date.now(), active: true }] : current.map((s) => s.id === editing ? { ...s, ...values } : s));
-    setOpen(false); preview(editing === undefined ? "website added" : "website settings saved");
+    if (isTestMode) {
+      setSites((current) => editing === undefined ? [...current, { ...values, id: Date.now(), active: true }] : current.map((s) => s.id === editing ? { ...s, ...values } : s));
+      setOpen(false); preview(editing === undefined ? "website added" : "website settings saved");
+      return;
+    }
+    try {
+      const { id: _ignored, ...payload } = values;
+      const saved = editing === undefined
+        ? await websiteApi.create({ ...payload, active: true })
+        : await websiteApi.update(editing, payload);
+      setSites((current) => editing === undefined ? [saved as Website, ...current] : current.map((s) => s.id === editing ? (saved as Website) : s));
+      setOpen(false);
+      toast.success(editing === undefined ? "Website created and saved" : "Website settings saved");
+    } catch (err: any) {
+      setError(err?.message || "Failed to save website");
+    }
   }
   return <>
     <PageHeader title="Website" desc="Web hosting, proxy projects & HTTPS" action={<div className="flex flex-wrap gap-2"><Button variant="outline" onClick={() => edit(undefined, "Proxy Project")}><Network />Add Proxy Project</Button><Button onClick={() => edit()}><Plus />Add Website</Button></div>} />
@@ -74,9 +109,9 @@ export function WebsiteWorkspace() {
       <div className="my-5 grid grid-cols-2 gap-4 text-sm"><div><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><Code2 className="size-3.5" />{site.projectType === "Proxy Project" ? "Project type" : "Runtime"}</span>{site.projectType === "Proxy Project" ? "Reverse Proxy" : site.runtime}</div><div><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><Server className="size-3.5" />Web server & Mode</span>{site.engine} · {site.mode === "Docker" ? "Docker" : "Native (No Docker)"}</div><div className="col-span-2"><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><FolderOpen className="size-3.5" />{site.projectType === "Proxy Project" ? "Proxy target" : "Document root"}</span><span className="break-all font-mono text-xs">{site.projectType === "Proxy Project" ? site.target : site.root}</span></div>{site.projectType === "Proxy Project" && <div className="col-span-2 flex flex-wrap gap-3 text-xs text-muted-foreground"><span>Path: {site.proxyPath}</span><span>WebSocket: {site.websocket ? "On" : "Off"}</span><span>Timeout: {site.timeout}s</span></div>}</div>
       <div className={cn("mb-4 flex items-center justify-between gap-2 rounded-md px-3 py-2 text-xs", site.ssl ? "bg-success/5 text-success" : "bg-warning/5 text-warning")}><span className="flex items-center gap-2"><ShieldCheck className="size-4" />{site.ssl ? "HTTPS enabled" : "HTTP only"}</span><span>{site.redirect ? "HTTPS redirect" : "No redirect"}</span></div>
       <div className="mb-4 flex flex-wrap gap-3 text-xs text-muted-foreground"><span>.env: {site.envEnabled ? "Preview enabled" : "Not configured"}</span><span>Database: {site.database}</span></div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button><Button variant="ghost" size="sm" onClick={() => { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={() => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button><Button asChild size="sm" variant="ghost"><Link to="/logs"><ArrowUpRight />Logs</Link></Button>{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button><Button variant="ghost" size="sm" onClick={async () => { if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website"); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${site.domain} switched to ${newMode} mode`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode"); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button><Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button>{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
     </article>)}</div>
-    {visible.length === 0 && <div className="py-16 text-center"><Globe className="mx-auto mb-4 size-8 text-muted-foreground" /><h3 className="font-semibold">No websites found</h3><Button variant="outline" className="mt-4" onClick={() => { setQuery(""); setStatus("All statuses"); setRuntime("All runtimes"); setProjectType("All projects"); setEngineMode("All engines"); }}>Clear filters</Button></div>}
+    {visible.length === 0 && <div className="py-16 text-center"><Globe className="mx-auto mb-4 size-8 text-muted-foreground" /><h3 className="font-semibold">{loading ? "Loading websites..." : "No websites found"}</h3><Button variant="outline" className="mt-4" onClick={() => { setQuery(""); setStatus("All statuses"); setRuntime("All runtimes"); setProjectType("All projects"); setEngineMode("All engines"); }}>Clear filters</Button></div>}
 
     <Dialog open={open} onOpenChange={setOpen}><DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-xl overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Website Settings"}</DialogTitle><DialogDescription>{editing === undefined ? "New website preview" : form.domain} · Demo only</DialogDescription></DialogHeader>
       <div className="grid grid-cols-2 gap-1 border-b border-border sm:grid-cols-3" role="tablist" aria-label="Website settings">{sections.map(({ name, icon: Icon }) => <Button key={name} type="button" role="tab" aria-selected={section === name} variant="ghost" className={cn("rounded-none border-b-2 border-transparent px-2 text-xs", section === name && "border-cyan text-cyan")} onClick={() => setSection(name)}><Icon />{name}</Button>)}</div>
@@ -96,7 +131,7 @@ export function WebsiteWorkspace() {
         <div className="flex justify-end gap-2 border-t border-border pt-4"><Button type="button" variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button type="submit">{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Save Changes"}</Button></div>
       </form>
     </DialogContent></Dialog>
-    <Dialog open={removing !== null} onOpenChange={(value) => { if (!value) setRemoving(null); }}><DialogContent className="w-[calc(100%-2rem)] rounded-lg"><DialogHeader><DialogTitle>Delete website preview?</DialogTitle><DialogDescription>{removing?.domain} will be removed from this demo list only. No website files, domains or databases will be deleted.</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button variant="destructive" onClick={() => { setSites((rows) => rows.filter((s) => s.id !== removing?.id)); setRemoving(null); preview("website removed"); }}><Trash2 />Delete preview</Button></div></DialogContent></Dialog>
+    <Dialog open={removing !== null} onOpenChange={(value) => { if (!value) setRemoving(null); }}><DialogContent className="w-[calc(100%-2rem)] rounded-lg"><DialogHeader><DialogTitle>{isTestMode ? "Delete website preview?" : "Delete website?"}</DialogTitle><DialogDescription>{isTestMode ? `${removing?.domain} will be removed from this demo list only. No website files, domains or databases will be deleted.` : `Remove ${removing?.domain} from CrossPanel website configuration?`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); preview("website removed"); return; } try { await websiteApi.remove(removing.id); setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); toast.success("Website removed"); } catch (err: any) { toast.error(err?.message || "Failed to remove website"); } }}><Trash2 />{isTestMode ? "Delete preview" : "Delete"}</Button></div></DialogContent></Dialog>
     <Dialog open={folder !== null} onOpenChange={(value) => { if (!value) setFolder(null); }}><DialogContent className="max-h-[85dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>Project folder</DialogTitle><DialogDescription>{folder?.domain} · Sample files only, no server files accessed</DialogDescription></DialogHeader>{folder && <WebsiteFolderPreview root={folder.root} runtime={folder.runtime} envEnabled={folder.envEnabled} />}</DialogContent></Dialog>
   </>;
 }

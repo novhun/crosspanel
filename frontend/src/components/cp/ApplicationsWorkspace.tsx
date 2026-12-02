@@ -349,7 +349,10 @@ export function ApplicationsWorkspace() {
       return;
     }
     if (res.success) {
-      toast.success(res.message || `${app.name} installed (${mode})`);
+      const extra = (res as any).website_created && (res as any).website_domain
+        ? ` — Auto-added to Website (${(res as any).website_domain})`
+        : "";
+      toast.success((res.message || `${app.name} installed (${mode})`) + extra);
       await loadLiveApps();
     } else {
       toast.error(res.message || `Failed to install ${app.name}`);

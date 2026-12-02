@@ -1,6 +1,6 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
-import { Menu, SquareTerminal, Bell, Server, Sprout, Heart, WifiOff } from "lucide-react";
+import { Menu, SquareTerminal, Bell, Sprout, Heart, WifiOff } from "lucide-react";
 import { mainNav, mgmtNav } from "./nav";
 import { cn } from "@/lib/utils";
 import { ThemeSwitcher } from "./theme";
@@ -126,9 +126,11 @@ export function AppShell({ children }: { children: ReactNode }) {
     <div className="flex min-h-screen w-full">
       <aside className={cn("sticky top-0 hidden h-screen shrink-0 flex-col border-r border-sidebar-border bg-sidebar backdrop-blur-xl transition-all md:flex", collapsed ? "w-[76px]" : "w-60")}>
         <div className="flex flex-col items-center gap-1 px-4 py-5">
-          <div className="grid h-11 w-11 place-items-center rounded-xl bg-gradient-primary shadow-glow">
-            <Server className="h-6 w-6 text-primary-foreground" />
-          </div>
+          <img
+            src="/icon.png"
+            alt="CrossPanel Logo"
+            className="h-11 w-11 rounded-xl object-contain shadow-glow"
+          />
           {!collapsed && (
             <>
               <div className="font-display text-xl font-bold">Cross<span className="text-cyan">Panel</span></div>
@@ -162,7 +164,9 @@ export function AppShell({ children }: { children: ReactNode }) {
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/60 px-3 md:h-16 md:gap-3 md:px-4 backdrop-blur-xl">
           <button onClick={() => setCollapsed((c) => !c)} className="hidden rounded-lg p-2 hover:bg-accent md:block" aria-label="Toggle sidebar" ><Menu className="h-5 w-5" /></button>
-          <Link to="/" className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-gradient-primary shadow-glow md:hidden" aria-label="CrossPanel home"><Server className="h-5 w-5 text-primary-foreground" /></Link>
+          <Link to="/" className="shrink-0 md:hidden" aria-label="CrossPanel home">
+            <img src="/icon.png" alt="CrossPanel Logo" className="h-9 w-9 rounded-xl object-contain shadow-glow" />
+          </Link>
           <SearchPalette />
           <div className="ml-auto flex shrink-0 items-center gap-2">
             <div

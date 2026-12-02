@@ -176,3 +176,33 @@ class FtpAccount(Base):
     enabled = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+
+class Website(Base):
+    __tablename__ = "websites"
+
+    id = Column(Integer, primary_key=True, index=True)
+    domain = Column(String(150), unique=True, index=True, nullable=False)
+    project_type = Column(String(50), default="Website")  # Website, Proxy Project
+    root = Column(String(255), default="/var/www/")
+    runtime = Column(String(50), default="Static")
+    engine = Column(String(50), default="Nginx")
+    mode = Column(String(20), default="Native")  # Native, Docker
+    port = Column(String(10), default="80")
+    target = Column(String(255), default="")
+    proxy_path = Column(String(100), default="/")
+    host = Column(String(150), default="")
+    websocket = Column(Boolean, default=True)
+    timeout = Column(String(10), default="60")
+    ssl = Column(Boolean, default=False)
+    redirect = Column(Boolean, default=False)
+    index = Column(String(100), default="index.html")
+    notes = Column(String(255), default="")
+    active = Column(Boolean, default=True)
+    env_enabled = Column(Boolean, default=False)
+    env_vars = Column(Text, default="")
+    database = Column(String(100), default="None")
+    server_configs = Column(Text, default="{}")
+    source_app = Column(String(100), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
