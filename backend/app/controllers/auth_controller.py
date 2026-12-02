@@ -35,25 +35,45 @@ class Toggle2FARequest(BaseModel):
 
 async def get_current_user(
     authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
     db: AsyncSession = Depends(get_db)
 ) -> User:
-    """Extract and authenticate the user via JWT Bearer token or return default admin."""
+    """Strictly authenticate the user via JWT Bearer token or active API token."""
     if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ")[1].strip()
+        token = authorization.split(" ", 1)[1].strip()
         payload = AuthService.decode_jwt_token(token)
         if payload and "sub" in payload:
-            user_id = int(payload["sub"])
-            user = await db.get(User, user_id)
+            try:
+                user_id = int(payload["sub"])
+            except (TypeError, ValueError):
+                user_id = None
+            if user_id is not None:
+                user = await db.get(User, user_id)
+                if user and user.status == "active":
+                    return user
+
+    if x_api_key:
+        token_hash = AuthService.hash_api_token(x_api_key.strip())
+        res = await db.execute(select(ApiToken).where(ApiToken.token_hash == token_hash, ApiToken.is_active == True))
+        api_token = res.scalar_one_or_none()
+        if api_token:
+            user = await db.get(User, api_token.user_id)
             if user and user.status == "active":
+                api_token.last_used = datetime.utcnow()
+                await db.commit()
                 return user
 
-    # Fallback to the first active administrator if unauthenticated in local dev
-    result = await db.execute(select(User).where(User.status == "active").order_by(User.id.asc()))
-    user = result.scalars().first()
-    if user:
-        return user
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required. Please sign in.")
 
-    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication credentials")
+
+async def require_admin(user: User = Depends(get_current_user)) -> User:
+    """Require Superadmin or Administrator role."""
+    if (user.role or "").lower() not in ("superadmin", "administrator", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator privileges required for this action.",
+        )
+    return user
 
 
 @router.post("/login")

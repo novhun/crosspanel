@@ -112,6 +112,10 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (import.meta.env.MODE === "test") return;
+    if (path !== "/login" && typeof window !== "undefined" && !localStorage.getItem("cp_token")) {
+      window.location.href = "/login";
+      return;
+    }
     fetchTasks();
     const intervalMs = queueOpen || runningCount > 0 ? 1200 : 3000;
     const timer = setInterval(fetchTasks, intervalMs);

@@ -33,6 +33,19 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
     clearTimeout(id);
 
     if (!response.ok) {
+      if (
+        response.status === 401 &&
+        import.meta.env.MODE !== "test" &&
+        typeof window !== "undefined" &&
+        !cleanEndpoint.startsWith("/auth/login")
+      ) {
+        localStorage.removeItem("cp_token");
+        localStorage.removeItem("cp_user");
+        if (window.location.pathname !== "/login") {
+          window.location.href = "/login";
+        }
+      }
+
       let errorDetail: unknown;
       try {
         errorDetail = await response.json();

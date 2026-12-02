@@ -133,6 +133,10 @@ export function XTermTerminal({
       if (cwd) {
         params.set("cwd", cwd);
       }
+      const token = typeof window !== "undefined" ? localStorage.getItem("cp_token") : null;
+      if (token) {
+        params.set("token", token);
+      }
       const wsUrl = `${protocol}//${host}/api/terminal/ws?${params.toString()}`;
 
       const ws = new WebSocket(wsUrl);

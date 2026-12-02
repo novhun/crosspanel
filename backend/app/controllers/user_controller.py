@@ -8,7 +8,7 @@ from datetime import datetime
 from app.db.database import get_db
 from app.models.user import User
 from app.services.auth_service import AuthService
-from app.controllers.auth_controller import get_current_user
+from app.controllers.auth_controller import get_current_user, require_admin
 
 router = APIRouter(prefix="/users", tags=["User Management"])
 
@@ -41,7 +41,7 @@ async def list_users(db: AsyncSession = Depends(get_db)):
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_user(
     req: CreateUserRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
     """Create a new user in the system with encrypted password."""
@@ -87,7 +87,7 @@ async def get_user(user_id: int, db: AsyncSession = Depends(get_db)):
 async def update_user(
     user_id: int,
     req: UpdateUserRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
     user = await db.get(User, user_id)
@@ -102,7 +102,7 @@ async def update_user(
             raise HTTPException(status_code=400, detail="Email is already used by another account")
         user.email = str(req.email)
     if req.role is not None:
-        if req.role in ["Administrator", "Operator", "Developer", "Viewer"]:
+        if req.role in ["Superadmin", "Administrator", "Operator", "Developer", "Viewer"]:
             user.role = req.role
     if req.status is not None:
         if req.status in ["active", "disabled"]:
@@ -126,7 +126,7 @@ async def update_user(
 async def reset_user_password(
     user_id: int,
     req: ResetUserPasswordRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
     user = await db.get(User, user_id)
@@ -149,7 +149,7 @@ async def reset_user_password(
 @router.delete("/{user_id}")
 async def delete_user(
     user_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db)
 ):
     user = await db.get(User, user_id)
@@ -159,9 +159,11 @@ async def delete_user(
     if current_user.id == user.id:
         raise HTTPException(status_code=400, detail="You cannot delete your own account.")
 
-    # Check if this is the only administrator
-    if user.role == "Administrator":
-        admin_count_res = await db.execute(select(User).where(User.role == "Administrator", User.id != user.id))
+    # Check if this is the only administrator/superadmin
+    if (user.role or "").lower() in ("superadmin", "administrator"):
+        admin_count_res = await db.execute(
+            select(User).where(User.role.in_(["Superadmin", "Administrator"]), User.id != user.id)
+        )
         if not admin_count_res.scalars().first():
             raise HTTPException(status_code=400, detail="Cannot delete the only administrator account.")
 
