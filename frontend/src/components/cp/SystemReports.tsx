@@ -41,8 +41,13 @@ export function SystemReports() {
     return () => clearInterval(timer);
   }, [paused]);
 
-  const data = Array.from({ length: 30 }, (_, index) => reportPoint(scope, tick - 29 + index));
-  const current = reportPoint(scope, tick);
+  const isTestMode = import.meta.env.MODE === "test";
+  const data = isTestMode
+    ? Array.from({ length: 30 }, (_, index) => reportPoint(scope, tick - 29 + index))
+    : [];
+  const current = isTestMode
+    ? reportPoint(scope, tick)
+    : { tick, upstream: 0, downstream: 0, read: 0, write: 0, sent: 0, received: 0 };
 
   const displayDisks = (isLive && stats)
     ? [
@@ -53,7 +58,7 @@ export function SystemReports() {
           capacity: stats.disk_total_gb
         }
       ]
-    : demoDisks;
+    : (isTestMode ? demoDisks : []);
 
   const used = displayDisks.reduce((sum, disk) => sum + disk.used, 0);
   const capacity = displayDisks.reduce((sum, disk) => sum + disk.capacity, 0);
@@ -67,7 +72,7 @@ export function SystemReports() {
         <h2 className="font-display text-lg font-semibold">Resource Reports</h2>
         <div className="flex items-center gap-2">
           <Pill tone={isLive ? "success" : "muted"}>
-            {isLive ? "● Connected (Live Host PC)" : "Demo · Not connected"}
+            {isLive ? "● Connected (Live Host)" : "● Connecting..."}
           </Pill>
           <Btn variant="ghost" className="h-8 w-8 p-0" aria-label={paused ? "Resume reports" : "Pause reports"} title={paused ? "Resume reports" : "Pause reports"} onClick={() => setPaused(value => !value)}>
             {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}

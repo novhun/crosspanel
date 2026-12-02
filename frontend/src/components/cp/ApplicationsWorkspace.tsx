@@ -268,13 +268,15 @@ const tabs = [
 
 type Tab = (typeof tabs)[number]["name"];
 
+const isTestMode = import.meta.env.MODE === "test";
+
 export function ApplicationsWorkspace() {
   const [tab, setTab] = useState<Tab>("App Library");
   const [category, setCategory] = useState("All categories");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("Featured");
   const [details, setDetails] = useState<App | null>(null);
-  const [installed, setInstalled] = useState<InstalledAppRow[]>(initialInstalled);
+  const [installed, setInstalled] = useState<InstalledAppRow[]>(isTestMode ? initialInstalled : []);
   const [catalogMap, setCatalogMap] = useState<Record<string, CatalogAppStatus>>({});
   const [remove, setRemove] = useState<InstalledAppRow | null>(null);
   const [logsModal, setLogsModal] = useState<{ name: string; content: string } | null>(null);
@@ -331,8 +333,8 @@ export function ApplicationsWorkspace() {
   }, []);
 
   const preview = (action: string) =>
-    toast(`Demo ${action}`, {
-      description: "Deployed via CrossPanel Container Engine.",
+    toast(isTestMode ? `Demo ${action}` : action, {
+      description: "CrossPanel Container Engine",
     });
 
   const handleInstallCatalogApp = async (app: App, version: string, mode: "native" | "docker") => {

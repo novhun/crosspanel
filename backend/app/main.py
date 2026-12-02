@@ -21,10 +21,15 @@ from app.controllers import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Initialize Database
+    # Startup: Initialize Database & Install `csp` CLI
     await init_db()
     async with AsyncSessionLocal() as session:
         await AuthService.ensure_default_admin(session)
+    try:
+        from app.services.CLI.installer import install_cli_global
+        install_cli_global()
+    except Exception:
+        pass
     yield
     # Shutdown logic if any
 

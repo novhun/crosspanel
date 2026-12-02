@@ -662,7 +662,7 @@ export function DatabasesWorkspace() {
                   <p className="my-4 break-all font-mono text-xs text-muted-foreground">
                     {engine.installed
                       ? (Number(engine.port) > 0 ? `${engine.bind}:${engine.port}` : "Embedded local engine")
-                      : (isLive ? "Not installed on host or Docker" : "No demo installation")}
+                      : "Not installed on host or Docker"}
                   </p>
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
                     <span className="text-xs text-muted-foreground">
@@ -1276,7 +1276,7 @@ export function DatabasesWorkspace() {
                   <textarea aria-label="Configuration draft" spellCheck={false} className="min-h-52 w-full rounded-lg border border-input bg-secondary/60 p-3 font-mono text-xs leading-6 outline-none focus:ring-2 focus:ring-ring" value={draft.config} onChange={(e) => setDraft({ ...draft, config: e.target.value })} />
                 </label>
                 <Button variant="outline" size="sm" className="mt-3" onClick={() => { const original = databaseEngineDefaults.find((engine) => engine.name === draft.name); if (original) setDraft({ ...draft, config: original.config }); }}>
-                  <RotateCw />Reset sample
+                  <RotateCw />{isTestMode ? "Reset sample" : "Reset defaults"}
                 </Button>
               </TabsContent>
               {error && <p role="alert" className="mt-4 text-sm text-destructive">{error}</p>}

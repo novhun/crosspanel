@@ -1,3 +1,5 @@
+import os
+import psutil
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -28,6 +30,60 @@ class InstallRequest(BaseModel):
 
 class UninstallRequest(BaseModel):
     mode: Optional[str] = "native"
+
+
+class ConfigSaveRequest(BaseModel):
+    default_port: Optional[int] = None
+    content: Optional[str] = None
+
+
+_PROCESS_KEYWORDS: Dict[str, tuple] = {
+    "nginx": ("nginx",),
+    "apache": ("httpd", "apache2"),
+    "php-fpm": ("php-fpm", "php"),
+    "mariadb": ("mariadbd", "mysqld", "mysql"),
+    "postgresql": ("postgres",),
+    "redis": ("redis-server", "redis"),
+    "memcached": ("memcached",),
+    "supervisor": ("supervisord",),
+    "docker": ("dockerd", "com.docker.backend", "docker"),
+}
+
+
+def _collect_service_metrics() -> Dict[str, Dict[str, float]]:
+    metrics: Dict[str, Dict[str, float]] = {k: {"cpu": 0.0, "mem_mb": 0.0} for k in _PROCESS_KEYWORDS}
+    try:
+        for proc in psutil.process_iter(["name", "cpu_percent", "memory_info"]):
+            pname = (proc.info.get("name") or "").lower()
+            if not pname:
+                continue
+            for svc_key, kws in _PROCESS_KEYWORDS.items():
+                if any(kw in pname for kw in kws):
+                    metrics[svc_key]["cpu"] += float(proc.info.get("cpu_percent") or 0.0)
+                    mem_info = proc.info.get("memory_info")
+                    if mem_info:
+                        metrics[svc_key]["mem_mb"] += mem_info.rss / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return metrics
+
+
+def _resolve_config_path(canon: str) -> str:
+    candidates_map: Dict[str, List[str]] = {
+        "nginx": ["/opt/homebrew/etc/nginx/nginx.conf", "/usr/local/etc/nginx/nginx.conf", "/etc/nginx/nginx.conf", "C:\\nginx\\conf\\nginx.conf"],
+        "apache": ["/opt/homebrew/etc/httpd/httpd.conf", "/usr/local/etc/httpd/httpd.conf", "/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf"],
+        "php-fpm": ["/opt/homebrew/etc/php/8.3/php-fpm.conf", "/opt/homebrew/etc/php/8.2/php-fpm.conf", "/etc/php/8.3/fpm/php-fpm.conf", "/etc/php-fpm.conf"],
+        "mariadb": ["/opt/homebrew/etc/my.cnf", "/usr/local/etc/my.cnf", "/etc/mysql/mariadb.conf.d/50-server.cnf", "/etc/my.cnf"],
+        "postgresql": ["/opt/homebrew/var/postgresql@16/postgresql.conf", "/etc/postgresql/16/main/postgresql.conf", "/var/lib/pgsql/data/postgresql.conf"],
+        "redis": ["/opt/homebrew/etc/redis.conf", "/usr/local/etc/redis.conf", "/etc/redis/redis.conf", "/etc/redis.conf"],
+        "memcached": ["/opt/homebrew/etc/memcached.conf", "/etc/memcached.conf"],
+        "supervisor": ["/opt/homebrew/etc/supervisord.conf", "/etc/supervisor/supervisord.conf", "/etc/supervisord.conf"],
+    }
+    candidates = candidates_map.get(canon, [f"/etc/{canon}/{canon}.conf"])
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return candidates[0]
 
 
 DEFAULT_SERVICES = [
@@ -183,6 +239,7 @@ _SUPPORTS_DOCKER = {s["name"]: s["supports_docker"] for s in DEFAULT_SERVICES}
 async def list_services(db: AsyncSession = Depends(get_db)):
     services = await _ensure_seed_services(db)
     os_type = get_os_type()
+    proc_metrics = _collect_service_metrics()
     output: List[Dict[str, Any]] = []
 
     for svc in services:
@@ -246,6 +303,9 @@ async def list_services(db: AsyncSession = Depends(get_db)):
             "manager": native_info.get("manager") or "",
             "binary_path": native_info.get("binary_path") or "",
             "os_type": os_type,
+            "cpu_percent": round(proc_metrics.get(svc.name, {}).get("cpu", 0.0), 1),
+            "memory_mb": round(proc_metrics.get(svc.name, {}).get("mem_mb", 0.0), 1),
+            "config_path": _resolve_config_path(svc.name),
         })
 
     return output
@@ -431,3 +491,63 @@ async def get_service_logs(
     else:
         logs_text = await os_manager_factory.get_service_logs(canon, lines=lines)
     return {"name": canon, "mode": target_mode, "logs": logs_text}
+
+
+@router.get("/{service_name}/config")
+async def get_service_config(service_name: str, db: AsyncSession = Depends(get_db)):
+    canon = _canonical_service_name(service_name)
+    result = await db.execute(select(ManagedService).where(ManagedService.name == canon))
+    svc = result.scalar_one_or_none()
+    config_path = _resolve_config_path(canon)
+    exists = os.path.isfile(config_path)
+    content = ""
+    if exists and os.access(config_path, os.R_OK):
+        try:
+            with open(config_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read(65536)
+        except Exception as e:
+            content = f"# Unable to read {config_path}: {e}\n"
+    return {
+        "name": canon,
+        "config_path": config_path,
+        "exists": exists,
+        "content": content,
+        "default_port": svc.default_port if svc else None,
+    }
+
+
+@router.put("/{service_name}/config")
+async def save_service_config(
+    service_name: str,
+    req: ConfigSaveRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    canon = _canonical_service_name(service_name)
+    result = await db.execute(select(ManagedService).where(ManagedService.name == canon))
+    svc = result.scalar_one_or_none()
+    if svc and req.default_port is not None:
+        svc.default_port = req.default_port
+        await db.commit()
+
+    config_path = _resolve_config_path(canon)
+    file_written = False
+    file_message = ""
+    if req.content is not None and req.content.strip():
+        try:
+            parent = os.path.dirname(config_path)
+            if os.path.isdir(parent) and os.access(config_path if os.path.exists(config_path) else parent, os.W_OK):
+                with open(config_path, "w", encoding="utf-8") as f:
+                    f.write(req.content)
+                file_written = True
+            else:
+                file_message = f"Config path '{config_path}' is not writable without elevated permissions; port setting saved."
+        except Exception as e:
+            file_message = f"Could not write '{config_path}': {e}"
+
+    return {
+        "success": True,
+        "name": canon,
+        "config_path": config_path,
+        "file_written": file_written,
+        "message": file_message or f"Configuration saved for {canon}.",
+    }

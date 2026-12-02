@@ -34,4 +34,15 @@ export const serviceApi = {
     apiClient.get<{ name: string; mode: string; logs: string }>(
       `/service/${serviceName}/logs?lines=${lines}${mode ? `&mode=${mode}` : ""}`
     ),
+
+  getConfig: (serviceName: string) =>
+    apiClient.get<{ name: string; config_path: string; exists: boolean; content: string; default_port?: number }>(
+      `/service/${serviceName}/config`
+    ),
+
+  saveConfig: (serviceName: string, payload: { default_port?: number; content?: string }) =>
+    apiClient.put<{ success: boolean; name: string; config_path: string; file_written: boolean; message: string }>(
+      `/service/${serviceName}/config`,
+      payload
+    ),
 };

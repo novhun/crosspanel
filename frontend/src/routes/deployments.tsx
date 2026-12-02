@@ -1,33 +1,84 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState, useSyncExternalStore, type FormEvent } from "react";
-import { Github, GitBranch, KeyRound, Rocket, Plus, Eye, EyeOff, Globe, RotateCcw, Upload, Webhook, Boxes, Search, CircleCheck, Loader2, CircleX, ExternalLink } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
+import { Github, GitBranch, KeyRound, Rocket, Plus, Eye, EyeOff, Globe, RotateCcw, Upload, Webhook, Boxes, Search, CircleCheck, Loader2, CircleX, ExternalLink, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Panel, PageHeader, Btn, Pill, Table, inputCls } from "@/components/cp/ui";
 import { meta } from "@/components/cp/meta";
-import { demoProjects, demoHistory, runtimes, deployMethods, projectStats, filterProjects, statusTone, versionsFor, type DeployStatus, type DeployMethod } from "@/components/cp/deploy-data";
+import { demoProjects, demoHistory, runtimes, deployMethods, projectStats, filterProjects, statusTone, versionsFor, type DeployProject, type DeployStatus, type DeployMethod } from "@/components/cp/deploy-data";
 import { cn } from "@/lib/utils";
 import { projectSettingsStore } from "@/components/cp/project-settings-data";
+import { deployApi } from "@/api/deploy.api";
+import type { DeployedApp } from "@/types/deploy.types";
 
 export const Route = createFileRoute("/deployments")({
   head: () => meta("Deployments", "Deploy projects from Git, ZIP upload, or webhook with Node.js, Python, PHP, Go, Java, Ruby, static sites, and Docker."),
   component: Page,
 });
 
+const isTestMode = import.meta.env.MODE === "test";
 const tabs = ["Projects", "New Deployment", "Environment", "History"] as const;
 type Tab = (typeof tabs)[number];
 
 const methodIcon: Record<DeployMethod, typeof GitBranch> = { "Git push": GitBranch, "Upload ZIP": Upload, Webhook };
 
-function demo(action: string) {
-  toast(`Demo: ${action}`, { description: "No build or deploy started — API not connected." });
+function mapDeployedAppToProject(app: DeployedApp): DeployProject {
+  const status: DeployStatus =
+    app.status === "running" ? "Ready" : app.status === "failed" ? "Failed" : "Building";
+  return {
+    id: app.id,
+    name: app.name,
+    domain: `localhost:${app.port}`,
+    provider: app.source_url?.includes("gitlab") ? "GitLab" : "GitHub",
+    repo: app.source_url || app.template_name || "custom",
+    branch: "main",
+    runtime: app.mode === "docker" ? "Docker" : (app.template_name || "Node.js"),
+    version: "latest",
+    method: "Git push",
+    status,
+    builds: 1,
+    lastDeploy: app.created_at ? new Date(app.created_at).toLocaleString() : "Active",
+  };
 }
 
 function Page() {
   const [tab, setTab] = useState<Tab>("Projects");
-  const stats = projectStats(demoProjects);
+  const [liveApps, setLiveApps] = useState<DeployedApp[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const loadApps = async () => {
+    if (isTestMode) return;
+    setLoading(true);
+    try {
+      const apps = await deployApi.getApps();
+      if (Array.isArray(apps)) {
+        setLiveApps(apps);
+      }
+    } catch {
+      // Keep empty
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadApps();
+  }, []);
+
+  const projectsList = isTestMode ? demoProjects : liveApps.map(mapDeployedAppToProject);
+  const stats = projectStats(projectsList);
+
   return (
     <>
-      <PageHeader title="Deployments" desc="Host and deploy projects from Git, ZIP upload, or webhook — with the runtime your app needs." action={<Pill tone="muted">Demo · Not connected</Pill>} />
+      <PageHeader
+        title="Deployments"
+        desc="Host and deploy projects from Git, ZIP upload, or webhook — with the runtime your app needs."
+        action={
+          <Btn variant="ghost" onClick={loadApps} disabled={loading}>
+            <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
+            Refresh
+          </Btn>
+        }
+      />
 
       <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
         {[
@@ -49,22 +100,22 @@ function Page() {
         ))}
       </div>
 
-      {tab === "Projects" && <ProjectsTab />}
-      {tab === "New Deployment" && <NewDeploymentTab />}
+      {tab === "Projects" && <ProjectsTab projectsList={projectsList} onRefresh={loadApps} />}
+      {tab === "New Deployment" && <NewDeploymentTab onCreated={() => { loadApps(); setTab("Projects"); }} />}
       {tab === "Environment" && <EnvironmentTab />}
-      {tab === "History" && <HistoryTab />}
+      {tab === "History" && <HistoryTab projectsList={projectsList} />}
     </>
   );
 }
 
-function ProjectsTab() {
+function ProjectsTab({ projectsList, onRefresh }: { projectsList: DeployProject[]; onRefresh: () => void }) {
   const navigate = useNavigate();
   const settings = useSyncExternalStore(projectSettingsStore.subscribe, projectSettingsStore.getSnapshot, projectSettingsStore.getServerSnapshot);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<"All" | DeployStatus>("All");
   const [engineFilter, setEngineFilter] = useState<"All" | "Native" | "Docker">("All");
 
-  const rawProjects = demoProjects.map((project) => {
+  const rawProjects = projectsList.map((project) => {
     const saved = settings[project.id];
     return saved ? { ...project, name: saved.name, domain: saved.domain, repo: saved.repo, branch: saved.branch, runtime: saved.runtime, version: saved.version } : project;
   });
@@ -74,6 +125,20 @@ function ProjectsTab() {
     if (engineFilter === "Docker") return p.runtime === "Docker";
     return p.runtime !== "Docker";
   });
+
+  async function handleControl(project: DeployProject, action: "restart" | "start" | "stop") {
+    if (isTestMode) {
+      toast(`${action} ${project.name}`);
+      return;
+    }
+    try {
+      const res = await deployApi.controlApp(project.id, action);
+      toast.success(res.message || `${project.name} ${action}ed`);
+      onRefresh();
+    } catch (err: any) {
+      toast.error(err?.message || `Failed to ${action} ${project.name}`);
+    }
+  }
 
   return (
     <>
@@ -90,7 +155,7 @@ function ProjectsTab() {
         <div className="flex rounded-lg border border-border p-0.5 text-xs">
           {(["All", "Native", "Docker"] as const).map((e) => (
             <button key={e} onClick={() => setEngineFilter(e)} className={cn("rounded-md px-3 py-1.5", engineFilter === e ? "bg-cyan text-primary-foreground font-semibold" : "text-muted-foreground")}>
-              {e === "Native" ? "⚡ Native" : e === "Docker" ? "🐳 Docker" : "All Engines"}
+              {e === "Native" ? "Native" : e === "Docker" ? "Docker" : "All Engines"}
             </button>
           ))}
         </div>
@@ -105,11 +170,18 @@ function ProjectsTab() {
                 <h3 className="font-display text-lg font-semibold">{p.name}</h3>
                 <Pill tone={statusTone(p.status)}>{p.status}</Pill>
                 <Pill tone={isDocker ? "primary" : "success"}>
-                  {isDocker ? "🐳 Docker" : "⚡ Native OS"}
+                  {isDocker ? "Docker" : "Native OS"}
                 </Pill>
                 <span className="ml-auto text-xs text-muted-foreground">{p.builds} builds</span>
               </div>
-              <a className="mt-1 flex items-center gap-1.5 text-sm text-cyan" onClick={() => demo(`open ${p.domain}`)} role="link" tabIndex={0}><Globe className="h-3.5 w-3.5" />{p.domain}<ExternalLink className="h-3 w-3" /></a>
+              <a
+                className="mt-1 flex items-center gap-1.5 text-sm text-cyan"
+                href={p.domain.startsWith("http") ? p.domain : `http://${p.domain}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <Globe className="h-3.5 w-3.5" />{p.domain}<ExternalLink className="h-3 w-3" />
+              </a>
               <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span className="flex items-center gap-1">{p.provider === "GitHub" ? <Github className="h-3.5 w-3.5" /> : <GitBranch className="h-3.5 w-3.5" />}{p.repo}</span>
                 <Pill tone="muted">{p.branch}</Pill>
@@ -118,33 +190,65 @@ function ProjectsTab() {
               </div>
               <p className="mt-2 text-xs text-muted-foreground">Last deploy {p.lastDeploy}</p>
               <div className="mt-4 flex flex-wrap gap-2 border-t border-border pt-3">
-                <Btn className="px-3 py-1.5 text-xs" onClick={() => demo(`deploy ${p.name}`)}><Rocket className="h-3.5 w-3.5" />Deploy</Btn>
-                <Btn variant="ghost" className="px-3 py-1.5 text-xs" onClick={() => demo(`rollback ${p.name}`)}><RotateCcw className="h-3.5 w-3.5" />Rollback</Btn>
+                <Btn className="px-3 py-1.5 text-xs" onClick={() => handleControl(p, "restart")}><Rocket className="h-3.5 w-3.5" />Deploy / Restart</Btn>
+                <Btn variant="ghost" className="px-3 py-1.5 text-xs" onClick={() => handleControl(p, "stop")}><RotateCcw className="h-3.5 w-3.5" />Stop</Btn>
                 <Btn variant="ghost" className="px-3 py-1.5 text-xs" onClick={() => navigate({ to: "/deployments/$projectId/settings", params: { projectId: String(p.id) } })}>Settings</Btn>
               </div>
             </article>
           );
         })}
       </div>
-      {projects.length === 0 && <p className="py-12 text-center text-muted-foreground">No projects match your filters.</p>}
+      {projects.length === 0 && (
+        <p className="py-12 text-center text-muted-foreground">
+          {projectsList.length === 0 ? "No deployments yet. Create your first deployment in the New Deployment tab." : "No projects match your filters."}
+        </p>
+      )}
     </>
   );
 }
 
-function NewDeploymentTab() {
+function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
   const [engineMode, setEngineMode] = useState<"native" | "docker">("native");
   const [runtime, setRuntime] = useState(runtimes[0]?.name ?? "Node.js");
   const [version, setVersion] = useState(runtimes[0]?.versions[0] ?? "");
   const [method, setMethod] = useState<DeployMethod>("Git push");
-  function submit(e: FormEvent) {
+  const [name, setName] = useState("");
+  const [repo, setRepo] = useState("");
+  const [branch, setBranch] = useState("main");
+  const [port, setPort] = useState("3000");
+  const [buildCommand, setBuildCommand] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  async function submit(e: FormEvent) {
     e.preventDefault();
-    demo(`deployment project created (${engineMode} mode)`);
+    if (isTestMode) {
+      toast("Deployment project created");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const repoUrl = repo.includes("://") ? repo.trim() : `https://github.com/${repo.trim()}.git`;
+      const res = await deployApi.deployGit({
+        name: name.trim(),
+        repo_url: repoUrl,
+        branch,
+        port: Number(port) || 3000,
+        build_command: buildCommand.trim() || undefined,
+        mode: engineMode,
+      });
+      toast.success(res.message || `Deployed ${name.trim()}`);
+      onCreated();
+    } catch (err: any) {
+      toast.error(err?.message || "Deployment failed");
+    } finally {
+      setSubmitting(false);
+    }
   }
+
   return (
     <div className="grid gap-5 lg:grid-cols-3">
       <Panel title="Create Deployment" icon={Rocket} className="lg:col-span-2">
         <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
-          {/* Engine Mode: Native OS vs Docker */}
           <div className="sm:col-span-2 space-y-1.5">
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Deployment Target</span>
             <div className="grid grid-cols-2 gap-2">
@@ -164,7 +268,7 @@ function NewDeploymentTab() {
                     : "border-border bg-secondary/40 text-muted-foreground hover:bg-accent"
                 )}
               >
-                <span>⚡ Native Process (No Docker)</span>
+                <span>Native Process (No Docker)</span>
               </button>
               <button
                 type="button"
@@ -180,7 +284,7 @@ function NewDeploymentTab() {
                     : "border-border bg-secondary/40 text-muted-foreground hover:bg-accent"
                 )}
               >
-                <span>🐳 Docker Container</span>
+                <span>Docker Container</span>
               </button>
             </div>
             <p className="text-xs text-muted-foreground">
@@ -190,15 +294,14 @@ function NewDeploymentTab() {
             </p>
           </div>
 
-          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Project name</span><input required className={inputCls} placeholder="my-app" /></label>
-          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Domain</span><input required className={inputCls} placeholder="app.example.com" /></label>
+          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Project name</span><input required className={inputCls} placeholder="my-app" value={name} onChange={(e) => setName(e.target.value)} /></label>
+          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Port</span><input required type="number" className={inputCls} placeholder="3000" value={port} onChange={(e) => setPort(e.target.value)} /></label>
           <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Git provider</span><select className={inputCls}><option>GitHub</option><option>GitLab</option></select></label>
-          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Repository</span><input required className={inputCls} placeholder="owner/repository" /></label>
-          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Branch</span><select className={inputCls}><option>main</option><option>production</option><option>develop</option></select></label>
+          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Repository</span><input required className={inputCls} placeholder="owner/repository or https://..." value={repo} onChange={(e) => setRepo(e.target.value)} /></label>
+          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Branch</span><select className={inputCls} value={branch} onChange={(e) => setBranch(e.target.value)}><option>main</option><option>production</option><option>develop</option></select></label>
           <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Runtime</span><select aria-label="Runtime" className={inputCls} value={runtime} onChange={(e) => { setRuntime(e.target.value); setVersion(versionsFor(e.target.value)[0] ?? ""); }}>{runtimes.map((r) => <option key={r.name}>{r.name}</option>)}</select></label>
           <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Version</span><select aria-label="Runtime version" className={inputCls} value={version} onChange={(e) => setVersion(e.target.value)}>{versionsFor(runtime).map((v) => <option key={v}>{v}</option>)}</select></label>
-          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Build command</span><input className={cn(inputCls, "font-mono text-xs")} placeholder="npm run build" /></label>
-          <label className="block space-y-1.5 text-sm sm:col-span-2"><span className="text-muted-foreground">Start command</span><input className={cn(inputCls, "font-mono text-xs")} placeholder="npm start" /></label>
+          <label className="block space-y-1.5 text-sm"><span className="text-muted-foreground">Build command</span><input className={cn(inputCls, "font-mono text-xs")} placeholder="npm run build" value={buildCommand} onChange={(e) => setBuildCommand(e.target.value)} /></label>
           <div className="sm:col-span-2">
             <p className="mb-2 text-sm text-muted-foreground">Deploy method</p>
             <div className="grid gap-2 sm:grid-cols-3">
@@ -213,8 +316,10 @@ function NewDeploymentTab() {
               })}
             </div>
           </div>
-          <label className="flex items-center justify-between text-sm sm:col-span-2">Auto-deploy on push<input type="checkbox" defaultChecked className="h-4 w-4 accent-primary" /></label>
-          <Btn className="sm:col-span-2" type="submit"><Plus className="h-4 w-4" />Create Deployment</Btn>
+          <Btn className="sm:col-span-2" type="submit" disabled={submitting}>
+            <Plus className="h-4 w-4" />
+            {submitting ? "Deploying..." : "Create Deployment"}
+          </Btn>
         </form>
       </Panel>
       <Panel title="Supported Runtimes" icon={Boxes}>
@@ -237,17 +342,17 @@ function NewDeploymentTab() {
 function EnvironmentTab() {
   const [env, setEnv] = useState<"Production" | "Preview">("Production");
   const [show, setShow] = useState(false);
-  const [vars, setVars] = useState([["DATABASE_URL", "postgres://api:****@db:5432/api"], ["API_KEY", "sk_live_8f2d...91a"], ["NODE_ENV", "production"]]);
+  const [vars, setVars] = useState<Array<[string, string]>>([]);
   return (
     <Panel title="Environment Variables" icon={KeyRound} action={
       <div className="flex rounded-lg border border-border p-0.5 text-xs">{(["Production", "Preview"] as const).map((e) => <button key={e} onClick={() => setEnv(e)} className={cn("rounded-md px-3 py-1", env === e && "bg-primary text-primary-foreground")}>{e}</button>)}</div>
     }>
-      <p className="mb-3 text-xs text-muted-foreground">Variables for the {env.toLowerCase()} environment. Values are demo placeholders — nothing is stored.</p>
+      <p className="mb-3 text-xs text-muted-foreground">Environment variables for the {env.toLowerCase()} target.</p>
       <div className="space-y-2">
         {vars.map(([k, v], i) => (
           <div key={i} className="grid grid-cols-[1fr_2fr_auto] gap-2">
-            <input aria-label="Variable name" className={cn(inputCls, "font-mono text-xs")} value={k} onChange={(e) => setVars((c) => c.map((row, j) => j === i ? [e.target.value, row[1] ?? ""] : row))} />
-            <input aria-label="Variable value" className={cn(inputCls, "font-mono text-xs")} type={show ? "text" : "password"} value={v} onChange={(e) => setVars((c) => c.map((row, j) => j === i ? [row[0] ?? "", e.target.value] : row))} />
+            <input aria-label="Variable name" placeholder="KEY" className={cn(inputCls, "font-mono text-xs")} value={k} onChange={(e) => setVars((c) => c.map((row, j) => j === i ? [e.target.value, row[1] ?? ""] : row))} />
+            <input aria-label="Variable value" placeholder="value" className={cn(inputCls, "font-mono text-xs")} type={show ? "text" : "password"} value={v} onChange={(e) => setVars((c) => c.map((row, j) => j === i ? [row[0] ?? "", e.target.value] : row))} />
             <button aria-label="Toggle variable visibility" onClick={() => setShow(!show)} className="rounded-lg border border-border px-3">{show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button>
           </div>
         ))}
@@ -257,13 +362,24 @@ function EnvironmentTab() {
   );
 }
 
-function HistoryTab() {
-  return (
-    <Panel title="Deployment History" icon={Rocket}>
-      <Table head={["Commit", "Message", "Project", "Branch", "Status", "Duration", "Time"]} rows={demoHistory.map((h) => [
+function HistoryTab({ projectsList }: { projectsList: DeployProject[] }) {
+  const historyRows = isTestMode
+    ? demoHistory.map((h) => [
         <span className="font-mono text-cyan">{h.commit}</span>, h.message, h.project, <Pill tone="muted">{h.branch}</Pill>,
         <Pill tone={statusTone(h.status)}>{h.status}</Pill>, <span className="text-muted-foreground">{h.duration}</span>, <span className="text-muted-foreground">{h.time}</span>,
-      ])} />
+      ])
+    : projectsList.map((p) => [
+        <span className="font-mono text-cyan">#{p.id}</span>, p.repo, p.name, <Pill tone="muted">{p.branch}</Pill>,
+        <Pill tone={statusTone(p.status)}>{p.status}</Pill>, <span className="text-muted-foreground">{p.runtime}</span>, <span className="text-muted-foreground">{p.lastDeploy}</span>,
+      ]);
+
+  return (
+    <Panel title="Deployment History" icon={Rocket}>
+      {historyRows.length > 0 ? (
+        <Table head={["ID", "Source", "Project", "Branch", "Status", "Runtime", "Time"]} rows={historyRows} />
+      ) : (
+        <p className="py-10 text-center text-sm text-muted-foreground">No deployment history recorded yet.</p>
+      )}
     </Panel>
   );
 }

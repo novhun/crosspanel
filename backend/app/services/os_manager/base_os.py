@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 class BaseOSManager(ABC):
     @property
@@ -34,8 +34,13 @@ class BaseOSManager(ABC):
         pass
 
     @abstractmethod
-    async def install_service(self, service_name: str) -> Dict[str, Any]:
+    async def install_service(self, service_name: str, version: Optional[str] = None) -> Dict[str, Any]:
         """Install a native service/package using the host OS package manager."""
+        pass
+
+    @abstractmethod
+    async def uninstall_service(self, service_name: str) -> Dict[str, Any]:
+        """Uninstall a native service/package using the host OS package manager."""
         pass
 
     @abstractmethod

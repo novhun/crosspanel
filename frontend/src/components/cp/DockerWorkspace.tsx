@@ -118,7 +118,7 @@ export function DockerWorkspace() {
       if (Array.isArray(vol)) setVolumes(vol);
       if (Array.isArray(net)) setNetworks(net);
       if (Array.isArray(cs)) setComposeStacks(cs);
-      if (Array.isArray(repos) && repos.length > 0) setRepositories(repos);
+      if (Array.isArray(repos)) setRepositories(repos);
       if (st) {
         setDaemonSettings(st);
         setRawConfig(st.daemon_json || "");
@@ -157,7 +157,7 @@ export function DockerWorkspace() {
       const res = await dockerApi.getContainerLogs(id, 200);
       setSelectedLogs({ id, logs: res.logs || "No stdout/stderr available from container." });
     } catch {
-      setSelectedLogs({ id, logs: `[crosspanel] ${id} log stream active.\nListening on container stdout.` });
+      setSelectedLogs({ id, logs: "Failed to fetch container logs. Ensure Docker daemon is running." });
     } finally {
       setLogLoading(false);
     }

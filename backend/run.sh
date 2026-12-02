@@ -66,6 +66,9 @@ PORT="${PORT:-8000}"
 # Ensure backend directory is in PYTHONPATH
 export PYTHONPATH="."
 
+# Auto-install CrossPanel CLI (`csp`)
+./venv/bin/python -m app.services.CLI.installer >/dev/null 2>&1 || true
+
 echo "[INFO] Starting FastAPI server..."
 echo "[INFO] Host: ${HOST}"
 echo "[INFO] Port: ${PORT}"

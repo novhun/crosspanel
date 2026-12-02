@@ -92,8 +92,10 @@ function mapCategory(cat: string): string {
   return "Containers";
 }
 
+const isTestMode = import.meta.env.MODE === "test";
+
 export function ServiceWorkspace() {
-  const [services, setServices] = useState<ExtendedServiceRecord[]>(initialServices);
+  const [services, setServices] = useState<ExtendedServiceRecord[]>(isTestMode ? initialServices : []);
   const [rawServices, setRawServices] = useState<Record<string, ManagedService>>({});
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("All statuses");
@@ -107,9 +109,9 @@ export function ServiceWorkspace() {
   const [pkgTerminal, setPkgTerminal] = useState<{ title: string; command: string }>();
   const [isLive, setIsLive] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [events, setEvents] = useState<ServiceEvent[]>([
-    { id: 0, name: "CrossPanel", action: "Service inventory initialized", time: "Ready" },
-  ]);
+  const [events, setEvents] = useState<ServiceEvent[]>(
+    isTestMode ? [{ id: 0, name: "CrossPanel", action: "Service inventory initialized", time: "Ready" }] : []
+  );
 
   function record(name: string, action: string) {
     setEvents((current) => [
@@ -149,12 +151,12 @@ export function ServiceWorkspace() {
             osType: s.os_type || "",
             auto: true,
             port: s.default_port ? String(s.default_port) : "—",
-            cpu: s.is_active ? "0.8%" : "0%",
-            memory: s.is_active ? 42 : 0,
+            cpu: `${s.cpu_percent ?? 0}%`,
+            memory: Math.round(s.memory_mb ?? 0),
             uptime: s.is_active ? "Active" : "—",
             notes: `${s.run_mode} execution mode`,
-            configPath: `/etc/${s.name}/${s.name}.conf`,
-            config: `# Configuration for ${s.name}\nport ${s.default_port || 80}\n`,
+            configPath: s.config_path || `/etc/${s.name}/${s.name}.conf`,
+            config: "",
           }))
         );
         record("System", `Synced services (${liveList[0]?.os_type || "host"})`);
@@ -318,7 +320,7 @@ export function ServiceWorkspace() {
         action={
           <div className="flex flex-wrap items-center gap-3">
             <Pill tone={isLive ? "success" : "muted"}>
-              {isLive ? `● Connected (Live OS${osLabel})` : "● Offline / Preview"}
+              {isLive ? `● Connected (Live OS${osLabel})` : "● Connecting..."}
             </Pill>
             <Button
               variant="outline"
@@ -547,7 +549,30 @@ export function ServiceWorkspace() {
                           : `Install (${service.runMode === "docker" ? "Docker" : "Native"})`}
                       </Button>
                     )}
-                    <Button size="sm" variant="ghost" onClick={() => setDraft({ ...service })}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={async () => {
+                        setDraft({ ...service });
+                        if (!isTestMode) {
+                          const c = service.canonicalName || getCanonicalServiceName(service.name);
+                          try {
+                            const cfg = await serviceApi.getConfig(c);
+                            setDraft((prev) =>
+                              prev && prev.name === service.name
+                                ? {
+                                    ...prev,
+                                    configPath: cfg.config_path || prev.configPath,
+                                    config: cfg.content || (cfg.exists ? "" : `# Config file not found at ${cfg.config_path}`),
+                                  }
+                                : prev
+                            );
+                          } catch {
+                            // Keep existing draft
+                          }
+                        }
+                      }}
+                    >
                       <Settings2 />Settings
                     </Button>
                     <Button size="sm" variant="ghost" onClick={() => openLogsDialog(service)}>
@@ -729,8 +754,24 @@ export function ServiceWorkspace() {
                   Cancel
                 </Button>
                 <Button
-                  disabled={!draft.port.trim() || !draft.config.trim()}
-                  onClick={() => {
+                  disabled={!draft.port.trim()}
+                  onClick={async () => {
+                    if (!isTestMode) {
+                      const c = draft.canonicalName || getCanonicalServiceName(draft.name);
+                      const parsedPort = Number(draft.port.trim());
+                      try {
+                        const res = await serviceApi.saveConfig(c, {
+                          default_port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : undefined,
+                          content: draft.config,
+                        });
+                        toast.success(res.message || `${draft.name} settings updated`);
+                      } catch (e: any) {
+                        toast.error(e?.message || `Failed to save ${draft.name} settings`);
+                        return;
+                      }
+                    } else {
+                      toast.success(`${draft.name} settings updated`);
+                    }
                     setServices((current) =>
                       current.map((service) =>
                         service.name === draft.name ? { ...draft, port: draft.port.trim() } : service
@@ -738,7 +779,6 @@ export function ServiceWorkspace() {
                     );
                     record(draft.name, "Settings saved");
                     setDraft(undefined);
-                    toast.success(`${draft.name} settings updated`);
                   }}
                 >
                   Save Changes

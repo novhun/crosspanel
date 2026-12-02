@@ -108,53 +108,42 @@ function Page() {
     }
   };
 
-  const serviceRows = services.length > 0
-    ? services.map((s) => [
-        <div key={s.name} className="flex flex-col">
-          <span className="font-semibold">{s.display_name || s.name}</span>
-          <span className="text-[11px] text-muted-foreground">{s.name} ({s.default_port})</span>
-        </div>,
-        <span key={`mgr-${s.name}`} className="font-mono text-xs">{s.run_mode || "systemd"}</span>,
-        <Pill key={`st-${s.name}`} tone={s.status === "running" ? "success" : "danger"}>
-          {s.status === "running" ? "Running" : "Stopped"}
-        </Pill>,
-        <div key={`act-${s.name}`} className="flex justify-end gap-1">
-          <button
-            title="Start Service"
-            disabled={operatingSvc === `${s.name}-start` || s.status === "running"}
-            onClick={() => handleServiceAction(s.name, "start")}
-            className="rounded bg-primary p-1.5 text-primary-foreground hover:bg-primary/90 disabled:opacity-40 transition-opacity"
-          >
-            {operatingSvc === `${s.name}-start` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
-          </button>
-          <button
-            title="Stop Service"
-            disabled={operatingSvc === `${s.name}-stop` || s.status !== "running"}
-            onClick={() => handleServiceAction(s.name, "stop")}
-            className="rounded bg-destructive p-1.5 text-destructive-foreground hover:bg-destructive/90 disabled:opacity-40 transition-opacity"
-          >
-            {operatingSvc === `${s.name}-stop` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
-          </button>
-          <button
-            title="Restart Service"
-            disabled={operatingSvc === `${s.name}-restart`}
-            onClick={() => handleServiceAction(s.name, "restart")}
-            className="rounded bg-primary/70 p-1.5 text-primary-foreground hover:bg-primary/80 disabled:opacity-40 transition-opacity"
-          >
-            {operatingSvc === `${s.name}-restart` ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
-          </button>
-        </div>,
-      ])
-    : fallbackServices.map((s) => [
-        s.n,
-        <span key={`mgr-${s.n}`} className="font-mono text-xs">{s.m}</span>,
-        <Pill key={`st-${s.n}`} tone={s.s === "Running" ? "success" : "danger"}>{s.s}</Pill>,
-        <div key={`act-${s.n}`} className="flex justify-end gap-1">
-          <button className="rounded bg-primary p-1.5 text-primary-foreground"><Play className="h-3 w-3" /></button>
-          <button className="rounded bg-destructive p-1.5 text-destructive-foreground"><Square className="h-3 w-3" /></button>
-          <button className="rounded bg-primary/70 p-1.5 text-primary-foreground"><RotateCw className="h-3 w-3" /></button>
-        </div>,
-      ]);
+  const serviceRows = services.map((s) => [
+    <div key={s.name} className="flex flex-col">
+      <span className="font-semibold">{s.display_name || s.name}</span>
+      <span className="text-[11px] text-muted-foreground">{s.name} ({s.default_port})</span>
+    </div>,
+    <span key={`mgr-${s.name}`} className="font-mono text-xs">{s.run_mode || "systemd"}</span>,
+    <Pill key={`st-${s.name}`} tone={s.status === "running" ? "success" : "danger"}>
+      {s.status === "running" ? "Running" : "Stopped"}
+    </Pill>,
+    <div key={`act-${s.name}`} className="flex justify-end gap-1">
+      <button
+        title="Start Service"
+        disabled={operatingSvc === `${s.name}-start` || s.status === "running"}
+        onClick={() => handleServiceAction(s.name, "start")}
+        className="rounded bg-primary p-1.5 text-primary-foreground hover:bg-primary/90 disabled:opacity-40 transition-opacity"
+      >
+        {operatingSvc === `${s.name}-start` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+      </button>
+      <button
+        title="Stop Service"
+        disabled={operatingSvc === `${s.name}-stop` || s.status !== "running"}
+        onClick={() => handleServiceAction(s.name, "stop")}
+        className="rounded bg-destructive p-1.5 text-destructive-foreground hover:bg-destructive/90 disabled:opacity-40 transition-opacity"
+      >
+        {operatingSvc === `${s.name}-stop` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Square className="h-3 w-3" />}
+      </button>
+      <button
+        title="Restart Service"
+        disabled={operatingSvc === `${s.name}-restart`}
+        onClick={() => handleServiceAction(s.name, "restart")}
+        className="rounded bg-primary/70 p-1.5 text-primary-foreground hover:bg-primary/80 disabled:opacity-40 transition-opacity"
+      >
+        {operatingSvc === `${s.name}-restart` ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />}
+      </button>
+    </div>,
+  ]);
 
   return (
     <>

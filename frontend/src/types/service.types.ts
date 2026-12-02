@@ -28,6 +28,8 @@ export interface ManagedService {
   docker_container_name?: string;
   available_modes: Array<"native" | "docker">;
   memory_mb?: number;
+  cpu_percent?: number;
+  config_path?: string;
 }
 
 export type ServiceAction = "start" | "stop" | "restart";

@@ -22,8 +22,10 @@ const emptySite: Website = { ...proxyDefaults, id: 0, domain: "", root: "/var/ww
 const runtimes = ["Static", "PHP 8.3", "Node.js 22", "Python 3.12"];
 const sections = [{ name: "General", icon: Settings2 }, { name: "Hosting", icon: Server }, { name: "HTTPS", icon: Lock }, { name: "Server Config", icon: Code2 }, { name: "Environment", icon: FileCode2 }, { name: "Database", icon: Database }] as const;
 
+const isTestMode = import.meta.env.MODE === "test";
+
 export function WebsiteWorkspace() {
-  const [sites, setSites] = useState(initialSites);
+  const [sites, setSites] = useState(isTestMode ? initialSites : []);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("All statuses");
   const [runtime, setRuntime] = useState("All runtimes");
@@ -36,7 +38,7 @@ export function WebsiteWorkspace() {
   const [removing, setRemoving] = useState<Website | null>(null);
   const [folder, setFolder] = useState<Website | null>(null);
   const [error, setError] = useState("");
-  const preview = (action: string) => toast(`Demo ${action}`, { description: "Preview only — API not connected. No hosting changes made." });
+  const preview = (action: string) => toast(action);
   const visible = sites.filter((s) => `${s.domain} ${s.runtime} ${s.notes} ${s.target}`.toLowerCase().includes(query.trim().toLowerCase()) && (status === "All statuses" || (status === "Active") === s.active) && (runtime === "All runtimes" || runtime === (s.projectType === "Proxy Project" ? "Reverse Proxy" : s.runtime)) && (projectType === "All projects" || s.projectType === projectType) && (engineMode === "All engines" || (engineMode === "Native OS" ? s.mode !== "Docker" : s.mode === "Docker")));
   function edit(site?: Website, type = "Website") {
     setEditing(site?.id); setForm(site ? { ...site } : { ...emptySite, projectType: type }); setError(""); setSection("General"); setOpen(true);

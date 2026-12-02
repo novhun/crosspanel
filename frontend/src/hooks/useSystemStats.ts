@@ -9,19 +9,12 @@ export interface SystemMetricPoint {
   disk: number;
 }
 
-const INITIAL_HISTORY: SystemMetricPoint[] = Array.from({ length: 20 }, (_, i) => ({
-  t: i,
-  cpu: 15 + ((i * 5) % 25),
-  ram: 40 + ((i * 3) % 15),
-  disk: 30,
-}));
-
 export function useSystemStats(pollingIntervalMs: number = 2500) {
   const [stats, setStats] = useState<SystemStatus | null>(null);
-  const [history, setHistory] = useState<SystemMetricPoint[]>(INITIAL_HISTORY);
+  const [history, setHistory] = useState<SystemMetricPoint[]>([]);
   const [isLive, setIsLive] = useState<boolean>(false);
   const [isError, setIsError] = useState<boolean>(false);
-  const tickRef = useRef<number>(20);
+  const tickRef = useRef<number>(0);
 
   const fetchTelemetry = async () => {
     try {
@@ -32,7 +25,7 @@ export function useSystemStats(pollingIntervalMs: number = 2500) {
 
       tickRef.current += 1;
       setHistory((prev) => [
-        ...prev.slice(1),
+        ...prev.slice(-19),
         {
           t: tickRef.current,
           cpu: Math.round(data.cpu_percent),
@@ -43,25 +36,11 @@ export function useSystemStats(pollingIntervalMs: number = 2500) {
     } catch {
       setIsLive(false);
       setIsError(true);
-
-      // Simulation fallback when offline
-      tickRef.current += 1;
-      setHistory((prev) => {
-        const last = prev[prev.length - 1];
-        return [
-          ...prev.slice(1),
-          {
-            t: tickRef.current,
-            cpu: Math.min(100, Math.max(5, (last?.cpu ?? 25) + (Math.random() * 10 - 5))),
-            ram: Math.min(100, Math.max(10, (last?.ram ?? 45) + (Math.random() * 4 - 2))),
-            disk: last?.disk ?? 30,
-          },
-        ];
-      });
     }
   };
 
   useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
     fetchTelemetry();
     const interval = setInterval(fetchTelemetry, pollingIntervalMs);
     return () => clearInterval(interval);

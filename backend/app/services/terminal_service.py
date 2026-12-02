@@ -72,6 +72,13 @@ class TerminalSessionManager:
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env.setdefault("LANG", "C.UTF-8")
+        try:
+            from app.services.CLI.installer import get_cli_bin_dirs
+            cli_dirs = get_cli_bin_dirs()
+            if cli_dirs:
+                env["PATH"] = os.pathsep.join(cli_dirs) + os.pathsep + env.get("PATH", "")
+        except Exception:
+            pass
 
         master_fd, slave_fd = pty.openpty()
         cls._set_winsize(master_fd, rows, cols)
@@ -220,12 +227,21 @@ class TerminalSessionManager:
 
     @classmethod
     async def _handle_windows_pipe(cls, websocket: WebSocket) -> None:
+        env = os.environ.copy()
+        try:
+            from app.services.CLI.installer import get_cli_bin_dirs
+            cli_dirs = get_cli_bin_dirs()
+            if cli_dirs:
+                env["PATH"] = os.pathsep.join(cli_dirs) + os.pathsep + env.get("PATH", "")
+        except Exception:
+            pass
         proc = await asyncio.create_subprocess_exec(
             "powershell.exe",
             "-NoLogo",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=env,
         )
 
         async def read_stream(stream) -> None:

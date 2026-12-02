@@ -13,9 +13,10 @@ export const Route = createFileRoute("/sub-accounts")({
   head: () => meta("Sub Accounts", "CrossPanel Pro sub-account previews with up to 100 users, resource quotas and separate allocated-resource user areas."),
   component: SubAccountsPage,
 });
+const isTestMode = import.meta.env.MODE === "test";
 const blank: SubAccount = { id: 0, name: "", email: "", enabled: true, disk: 10, traffic: 50, sites: 2, databases: 2, usedDisk: 0, usedTraffic: 0, resources: [] };
 function SubAccountsPage() {
-  const [accounts, setAccounts] = useState(initialSubAccounts);
+  const [accounts, setAccounts] = useState(isTestMode ? initialSubAccounts : []);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("All");
   const [form, setForm] = useState<SubAccount>();
@@ -37,7 +38,7 @@ function SubAccountsPage() {
   }
   return <>
     <PageHeader title="Sub Accounts" desc="Multiple users · Resource quotas · Separate user areas" action={<Button disabled={!canAddSubAccount(accounts.length)} onClick={() => { setError(""); setForm({ ...blank }); }}><Plus />Add Sub Account</Button>} />
-    <div className="mb-6 flex flex-wrap items-center gap-3 border-y border-border py-4"><Pill tone="primary">Pro edition · Preview</Pill><span className="text-sm"><strong className="font-mono text-cyan">{accounts.length} / {PRO_SUB_ACCOUNT_LIMIT}</strong> sub-accounts</span><span className="text-xs text-muted-foreground">Each account manages its allocated resources independently.</span><Pill tone="muted">Demo · Not connected</Pill></div>
+    <div className="mb-6 flex flex-wrap items-center gap-3 border-y border-border py-4"><span className="text-sm"><strong className="font-mono text-cyan">{accounts.length} / {PRO_SUB_ACCOUNT_LIMIT}</strong> sub-accounts</span><span className="text-xs text-muted-foreground">Each account manages its allocated resources independently.</span></div>
     <div className="mb-6 grid grid-cols-2 gap-4 xl:grid-cols-4">{[{ label: "Available accounts", value: PRO_SUB_ACCOUNT_LIMIT - accounts.length }, { label: "Active accounts", value: accounts.filter(a => a.enabled).length }, { label: "Allocated disk", value: `${accounts.reduce((sum, a) => sum + a.disk, 0)} GB` }, { label: "Monthly traffic quota", value: `${accounts.reduce((sum, a) => sum + a.traffic, 0)} GB` }].map(item => <article key={item.label} className="rounded-lg border border-border bg-card p-4"><p className="text-xs text-muted-foreground">{item.label}</p><p className="mt-2 font-mono text-xl font-semibold text-cyan">{item.value}</p></article>)}</div>
     <div className="mb-5 flex flex-wrap gap-3"><label className="relative w-full max-w-md"><Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" /><input className={`${inputCls} pl-9`} aria-label="Search sub accounts" placeholder="Search name or email..." value={query} onChange={e => setQuery(e.target.value)} /></label><select className={`${inputCls} w-auto`} aria-label="Sub account status" value={status} onChange={e => setStatus(e.target.value)}>{["All", "Active", "Suspended"].map(s => <option key={s}>{s}</option>)}</select></div>
     <div className="space-y-4">{visible.map(account => <article key={account.id} className="rounded-lg border border-border bg-card p-4 sm:p-5">

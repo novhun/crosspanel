@@ -565,7 +565,11 @@ class PackageManagerService:
 
         elif os_name == "darwin":
             brew_pkg = spec.get("brew_pkg")
-            if brew_pkg and shutil.which("brew"):
+            brew_bin = shutil.which("brew") or (
+                "/opt/homebrew/bin/brew" if os.path.isfile("/opt/homebrew/bin/brew")
+                else ("/usr/local/bin/brew" if os.path.isfile("/usr/local/bin/brew") else None)
+            )
+            if brew_pkg and brew_bin:
                 cask_flag = "--cask " if spec.get("brew_cask") else ""
                 rc, out, _ = await cls.run_shell(f"brew list {cask_flag}--versions {brew_pkg} 2>/dev/null", timeout=8.0)
                 if rc == 0 and out:
@@ -668,7 +672,11 @@ class PackageManagerService:
 
             res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd)
         elif os_name == "darwin":
-            if not shutil.which("brew"):
+            brew_bin = shutil.which("brew") or (
+                "/opt/homebrew/bin/brew" if os.path.isfile("/opt/homebrew/bin/brew")
+                else ("/usr/local/bin/brew" if os.path.isfile("/usr/local/bin/brew") else None)
+            )
+            if not brew_bin:
                 return {
                     "success": False,
                     "requires_terminal": True,

@@ -15,7 +15,7 @@ type Conversation = { id: number; title: string; messages: Message[] };
 export function AiWorkspace() {
   const [tab, setTab] = useState<typeof tabs[number]>("Chat");
   const [model, setModel] = useState(aiModels[0] ?? "Panel Assistant");
-  const [conversations, setConversations] = useState<Conversation[]>([{ id: 1, title: "Server health review", messages: [{ role: "assistant", text: "CrossPanel AI · Demo session\nNo server is connected. Chat responses and tool results are previews only." }] }]);
+  const [conversations, setConversations] = useState<Conversation[]>([{ id: 1, title: "Server health review", messages: [] }]);
   const [active, setActive] = useState(1);
   const [draft, setDraft] = useState("");
   const [toolQuery, setToolQuery] = useState("");
@@ -55,7 +55,7 @@ export function AiWorkspace() {
     {!filteredTools.length && <p className="py-8 text-center text-sm text-muted-foreground">No matching tools.</p>}
   </>;
   return <>
-    <PageHeader title="AI" desc="CrossPanel assistant workspace" action={<Pill tone="muted">Demo · Not connected</Pill>} />
+    <PageHeader title="AI" desc="CrossPanel assistant workspace" />
     <div className="mb-6 grid grid-cols-3 gap-1 border-b border-border min-[1100px]:flex" role="tablist" aria-label="AI sections">{tabs.map(name => { const Icon = tabIcons[name]; return <Button key={name} role="tab" aria-selected={tab === name} variant="ghost" className={`h-11 shrink-0 rounded-none border-b-2 px-2 min-[1100px]:px-4 ${tab === name ? "border-cyan bg-cyan/5 text-cyan" : "border-transparent text-muted-foreground"}`} onClick={() => setTab(name)}><Icon />{name}</Button>; })}</div>
     {tab === "Chat" && <>
       <div className="grid min-w-0 gap-6 xl:grid-cols-[170px_minmax(0,1fr)] 2xl:grid-cols-[180px_minmax(0,1fr)_280px]">

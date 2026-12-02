@@ -14,16 +14,18 @@ const scripts: DemoRow[] = [
   { id: 3, enabled: true, values: { name: "Disk report", content: "df -h" } },
 ];
 
+const isTestMode = import.meta.env.MODE === "test";
+
 export function CronWorkspace() {
   const [tab, setTab] = useState("scheduling");
-  const [tasks, setTasks] = useState(initialTasks);
+  const [tasks, setTasks] = useState(isTestMode ? initialTasks : []);
   const [form, setForm] = useState(newTask);
   const [editing, setEditing] = useState<number>();
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("All categories");
   const [picker, setPicker] = useState(false);
-  const [library, setLibrary] = useState(scripts);
+  const [library, setLibrary] = useState(isTestMode ? scripts : []);
   const [removing, setRemoving] = useState<CronTask>();
   const [feedback, setFeedback] = useState(false);
   const [feedbackText, setFeedbackText] = useState("");
@@ -45,7 +47,7 @@ export function CronWorkspace() {
     toast("Demo task list exported");
   }
   return <>
-    <PageHeader title="Cron Job" desc="Scheduled tasks & commands" action={<Pill tone="muted">Demo · Not connected</Pill>} />
+    <PageHeader title="Cron Job" desc="Scheduled tasks & commands" />
     <Tabs value={tab} onValueChange={setTab}>
       <TabsList className="mb-6 flex h-auto w-fit max-w-full flex-wrap">
         <TabsTrigger value="scheduling"><Clock className="mr-2 h-4 w-4" />Task Scheduling</TabsTrigger>

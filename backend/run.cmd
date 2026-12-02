@@ -68,6 +68,9 @@ if "%PORT%"=="" set PORT=8000
 :: Ensure PYTHONPATH includes current backend directory
 set PYTHONPATH=.
 
+:: Auto-install CrossPanel CLI (`csp`)
+venv\Scripts\python.exe -m app.services.CLI.installer >nul 2>&1
+
 echo [INFO] Starting FastAPI server...
 echo [INFO] Host: %HOST%
 echo [INFO] Port: %PORT%

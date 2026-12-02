@@ -4,13 +4,17 @@ import socket
 import time
 from typing import Dict, Any
 
+
 class MacSystemMonitor:
     @staticmethod
     def get_stats(target_os: str = "mac") -> Dict[str, Any]:
-        cpu_percent = psutil.cpu_percent(interval=None)
+        cpu_percent = psutil.cpu_percent(interval=0.1)
         cpu_count = psutil.cpu_count(logical=True) or 1
-        freq = psutil.cpu_freq()
-        cpu_freq = freq.current if freq else 0.0
+        try:
+            freq = psutil.cpu_freq()
+            cpu_freq = freq.current if freq else 0.0
+        except Exception:
+            cpu_freq = 0.0
 
         mem = psutil.virtual_memory()
         try:
@@ -21,6 +25,8 @@ class MacSystemMonitor:
         net = psutil.net_io_counters()
         boot_time = psutil.boot_time()
         uptime = time.time() - boot_time
+
+        mac_ver = platform.mac_ver()[0] if platform.system() == "Darwin" else platform.release()
 
         return {
             "cpu_percent": round(cpu_percent, 1),
@@ -36,8 +42,8 @@ class MacSystemMonitor:
             "net_bytes_recv_mb": round(net.bytes_recv / (1024 ** 2), 2),
             "uptime_seconds": round(uptime, 0),
             "hostname": socket.gethostname(),
-            "os_name": "macOS (Apple Silicon / Intel)",
-            "os_version": "macOS Sonoma 14.5" if platform.system() != "Darwin" else platform.mac_ver()[0],
+            "os_name": f"macOS ({platform.machine()})",
+            "os_version": mac_ver or "macOS",
             "platform_system": "Darwin",
-            "target_os": target_os
+            "target_os": target_os,
         }

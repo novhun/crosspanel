@@ -961,10 +961,12 @@ async def list_databases(db: AsyncSession = Depends(get_db)):
     seen = set()
     for d in dbs:
         live_match = live_by_key.get((d.name, d.engine))
+        if not live_match:
+            continue
         pw = d.db_password or ""
         conn_str = d.connection_string or build_connection_string(d.engine, d.name, d.user, pw, d.host, d.port)
-        size_mb = live_match["size_mb"] if live_match else (d.size_mb or 0.0)
-        tables_count = live_match["tables_count"] if live_match else (d.tables_count or 0)
+        size_mb = live_match["size_mb"]
+        tables_count = live_match["tables_count"]
         seen.add((d.name, d.engine))
         items.append({
             "id": d.id,
@@ -1383,6 +1385,10 @@ async def list_backups(db: AsyncSession = Depends(get_db)):
     rows = result.scalars().all()
     out = []
     for r in rows:
+        fpath = r.file_path or ""
+        backup_path = os.path.join(settings.PROJECTS_DIR, "backups", os.path.basename(r.filename or ""))
+        if not (os.path.isfile(fpath) or os.path.isfile(backup_path)):
+            continue
         kb = round((r.file_size or 0) / 1024.0, 1)
         size_str = f"{round(kb / 1024.0, 2)} MB" if kb >= 1024 else f"{kb} KB"
         out.append({
