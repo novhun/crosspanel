@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, Header, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Header, Request, Security, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from typing import Optional, List, Dict, Any
@@ -33,14 +34,18 @@ class Toggle2FARequest(BaseModel):
     code: Optional[str] = None
 
 
+bearer_scheme = HTTPBearer(auto_error=False, description="JWT Bearer Token from /api/auth/login")
+api_key_scheme = APIKeyHeader(name="X-API-Key", auto_error=False, description="CrossPanel API Token")
+
+
 async def get_current_user(
-    authorization: Optional[str] = Header(None),
-    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
+    x_api_key: Optional[str] = Security(api_key_scheme),
     db: AsyncSession = Depends(get_db)
 ) -> User:
     """Strictly authenticate the user via JWT Bearer token or active API token."""
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ", 1)[1].strip()
+    if credentials and credentials.credentials:
+        token = credentials.credentials.strip()
         payload = AuthService.decode_jwt_token(token)
         if payload and "sub" in payload:
             try:
@@ -63,7 +68,11 @@ async def get_current_user(
                 await db.commit()
                 return user
 
-    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required. Please sign in.")
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required. Please sign in.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 async def require_admin(user: User = Depends(get_current_user)) -> User:
