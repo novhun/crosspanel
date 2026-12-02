@@ -123,42 +123,120 @@ async def cmd_overview(as_json: bool = False) -> None:
         f"Disk: {stats.get('disk_percent')}%"
     )
     print("")
-    print(_c("1", "Available Feature Commands:"))
+    print(_c("1", "Available Feature Commands (run `csp <number>` or `csp <command>`):"))
     features = [
-        ["csp status", "Live CPU, RAM, Disk, Network & OS summary"],
-        ["csp system <cmd>", "hardware | processes | kill <pid> | logs [System|Service|Website]"],
-        ["csp service <cmd>", "list | start | stop | restart | install | uninstall | logs | config"],
-        ["csp docker <cmd>", "status | ps | start | stop | restart | rm | logs | images | pull | volumes | networks | stacks"],
-        ["csp db <cmd>", "engines | list | create | delete | backup | backups | restore | query | phpmyadmin"],
-        ["csp deploy <cmd>", "apps | catalog | install | git | start | stop | restart | delete | logs"],
-        ["csp tunnel <cmd>", "list | create <name> <port> | stop <name>"],
-        ["csp firewall <cmd>", "list | add <port> | delete <name> | backup <file> | restore <file>"],
-        ["csp ftp <cmd>", "status | start | stop | accounts | connections"],
-        ["csp files <cmd>", "ls [path] | read <path> | mkdir <path> | rm <path>"],
-        ["csp users <cmd>", "list | create <user> <email> <pass> | delete <id>"],
-        ["csp automation <cmd>", "jenkins <url> <job> | ansible <playbook_path>"],
-        ["csp menu", "Launch interactive terminal control menu"],
-        ["csp doctor", "Verify OS tools, Python venv, Docker, and global `csp` PATH"],
+        ["[1]", "csp status", "Live CPU, RAM, Disk, Network & OS summary"],
+        ["[2]", "csp system <cmd>", "hardware | processes | kill <pid> | logs [System|Service|Website]"],
+        ["[3]", "csp service <cmd>", "list | start | stop | restart | install | uninstall | logs | config"],
+        ["[4]", "csp docker <cmd>", "status | ps | start | stop | restart | rm | logs | images | pull | volumes | networks | stacks"],
+        ["[5]", "csp db <cmd>", "engines | list | create | delete | backup | backups | restore | query | phpmyadmin"],
+        ["[6]", "csp deploy <cmd>", "apps | catalog | install | git | start | stop | restart | delete | logs"],
+        ["[7]", "csp tunnel <cmd>", "list | create <name> <port> | stop <name>"],
+        ["[8]", "csp firewall <cmd>", "list | add <port> | delete <name> | backup <file> | restore <file>"],
+        ["[9]", "csp ftp <cmd>", "status | start | stop | accounts | connections"],
+        ["[10]", "csp files <cmd>", "ls [path] | read <path> | mkdir <path> | rm <path>"],
+        ["[11]", "csp users <cmd>", "list | create | createsuperadmin | reset-password | delete <id>"],
+        ["[12]", "csp automation <cmd>", "jenkins <url> <job> | ansible <playbook_path>"],
+        ["[13]", "csp menu", "Launch interactive terminal control menu"],
+        ["[14]", "csp doctor", "Verify OS tools, Python venv, Docker, and global `csp` PATH"],
+        ["[15]", "csp restart", "Restart CrossPanel panel (Backend + Frontend)"],
+        ["[16]", "csp update", "Update CrossPanel (git pull, pip/npm sync, build, CLI)"],
+        ["[17]", "csp fix", "Auto-fix common panel errors (venv, deps, DB, perms, CLI)"],
+        ["[18]", "csp createsuperadmin", "Create a Superadmin user (interactive or via flags)"],
+        ["[0]", "exit", "Exit CrossPanel CLI"],
     ]
-    print_table(["Command", "Description"], features)
+    print_table(["#", "Command", "Description"], features)
     print("")
-    print("  Tip: Run `csp <feature> --help` for detailed flags and examples.")
+
+    if not sys.stdin.isatty():
+        print("  Tip: Run `csp 3` or `csp 3 start nginx` or `csp <feature> --help`.")
+        return
+
+    import shlex
+
+    while True:
+        try:
+            raw = input(_c("1;36", "csp> ") + "Enter number [0-18] (or command, e.g. '3 start mariadb'): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("")
+            return
+
+        if not raw:
+            continue
+        if raw in ("0", "q", "quit", "exit"):
+            return
+
+        try:
+            parts = shlex.split(raw)
+        except ValueError as e:
+            err(f"Invalid input: {e}")
+            continue
+
+        if parts[0] in NUMBERED_COMMANDS:
+            parts[0] = NUMBERED_COMMANDS[parts[0]]
+        elif parts[0] == "csp" and len(parts) > 1:
+            parts = parts[1:]
+            if parts and parts[0] in NUMBERED_COMMANDS:
+                parts[0] = NUMBERED_COMMANDS[parts[0]]
+
+        if parts[0] == "menu":
+            await cmd_menu()
+            continue
+
+        try:
+            sub_args = build_parser().parse_args(parts)
+            await dispatch_command(sub_args)
+        except SystemExit:
+            pass
+        except Exception as e:
+            err(str(e))
+        print("")
+
+
+NUMBERED_COMMANDS: Dict[str, str] = {
+    "1": "status",
+    "2": "system",
+    "3": "service",
+    "4": "docker",
+    "5": "db",
+    "6": "deploy",
+    "7": "tunnel",
+    "8": "firewall",
+    "9": "ftp",
+    "10": "files",
+    "11": "users",
+    "12": "automation",
+    "13": "menu",
+    "14": "doctor",
+    "15": "restart",
+    "16": "update",
+    "17": "fix",
+    "18": "createsuperadmin",
+}
 
 
 async def cmd_menu() -> None:
     while True:
         print("\n" + _c("1;36", "=== CrossPanel Interactive Control Menu ==="))
-        print("  [1] System Status & Hardware")
-        print("  [2] Service Management (list / start / stop / restart)")
-        print("  [3] Docker Containers & Images")
-        print("  [4] Databases & Backups")
-        print("  [5] Firewall & Security Rules")
-        print("  [6] Network Tunnels")
-        print("  [7] Deployed Apps")
-        print("  [8] System Logs")
-        print("  [0] Exit")
+        print("  [1]  System Status")
+        print("  [2]  System Hardware & Logs")
+        print("  [3]  Service Management (list / start / stop / restart)")
+        print("  [4]  Docker Containers & Images")
+        print("  [5]  Databases & Backups")
+        print("  [6]  Deployed Apps")
+        print("  [7]  Network Tunnels")
+        print("  [8]  Firewall & Security Rules")
+        print("  [9]  FTP / SFTP Server")
+        print("  [10] File Manager (ls)")
+        print("  [11] User Accounts")
+        print("  [14] Environment Doctor")
+        print("  [15] Restart CrossPanel Panel")
+        print("  [16] Update CrossPanel Panel")
+        print("  [17] Fix Panel Errors")
+        print("  [18] Create Superadmin User")
+        print("  [0]  Exit")
         try:
-            choice = input("\nSelect option [0-8]: ").strip()
+            choice = input("\nSelect option [0-18]: ").strip()
         except (EOFError, KeyboardInterrupt):
             print("")
             return
@@ -168,24 +246,40 @@ async def cmd_menu() -> None:
         elif choice == "1":
             await cmd_system(argparse.Namespace(sub="stats", json=False))
         elif choice == "2":
+            await cmd_system(argparse.Namespace(sub="hardware", json=False))
+        elif choice == "3":
             await cmd_service(argparse.Namespace(sub="list", name=None, mode=None, version="latest", port=None, lines=80, json=False))
             act = input("Action (start/stop/restart or Enter to skip): ").strip().lower()
             if act in ("start", "stop", "restart"):
                 svc = input("Service name (e.g. nginx, mariadb, php-fpm, redis): ").strip()
                 if svc:
                     await cmd_service(argparse.Namespace(sub=act, name=svc, mode=None, version="latest", port=None, lines=80, json=False))
-        elif choice == "3":
-            await cmd_docker(argparse.Namespace(sub="ps", target=None, tag="latest", lines=80, json=False))
         elif choice == "4":
-            await cmd_db(argparse.Namespace(sub="list", name=None, engine="sqlite", user="root", password="", host="127.0.0.1", port=None, sql=None, filename=None, json=False))
+            await cmd_docker(argparse.Namespace(sub="ps", target=None, tag="latest", lines=80, json=False))
         elif choice == "5":
-            await cmd_firewall(argparse.Namespace(sub="list", target=None, protocol="TCP", action="ALLOW", direction="IN", name=None, file=None, json=False))
+            await cmd_db(argparse.Namespace(sub="list", name=None, engine="sqlite", user="root", password="", host="127.0.0.1", port=None, sql=None, filename=None, json=False))
         elif choice == "6":
-            await cmd_tunnel(argparse.Namespace(sub="list", name=None, port=8000, type="cloudflare", json=False))
-        elif choice == "7":
             await cmd_deploy(argparse.Namespace(sub="apps", target=None, repo=None, branch="main", port=3000, mode="native", build_cmd=None, lines=80, json=False))
+        elif choice == "7":
+            await cmd_tunnel(argparse.Namespace(sub="list", name=None, port=8000, type="cloudflare", json=False))
         elif choice == "8":
-            await cmd_system(argparse.Namespace(sub="logs", category="System", lines=30, pid=None, json=False))
+            await cmd_firewall(argparse.Namespace(sub="list", target=None, protocol="TCP", action="ALLOW", direction="IN", name=None, file=None, json=False))
+        elif choice == "9":
+            await cmd_ftp(argparse.Namespace(sub="status", host="0.0.0.0", port=2121, json=False))
+        elif choice == "10":
+            await cmd_files(argparse.Namespace(sub="ls", target=os.getcwd(), json=False))
+        elif choice == "11":
+            await cmd_users(argparse.Namespace(sub="list", id=None, username=None, email=None, password=None, role="user", json=False))
+        elif choice == "14":
+            await cmd_doctor(as_json=False)
+        elif choice == "15":
+            await cmd_restart_panel(argparse.Namespace(backend_port=8000, frontend_port=5173, mode="auto", json=False))
+        elif choice == "16":
+            await cmd_update_panel(argparse.Namespace(skip_git=False, skip_build=False, json=False))
+        elif choice == "17":
+            await cmd_fix_panel(argparse.Namespace(kill_ports=False, json=False))
+        elif choice == "18":
+            await cmd_users(argparse.Namespace(sub="createsuperadmin", id=None, username=None, email=None, password=None, role="Superadmin", json=False))
         else:
             warn("Invalid selection.")
 
@@ -195,7 +289,7 @@ async def cmd_menu() -> None:
 # ==============================================================================
 
 async def cmd_system(args: argparse.Namespace) -> None:
-    from app.controllers.system_controller import get_hardware_diagnostics, get_processes, get_system_logs, kill_process
+    from app.controllers.system_controller import get_hardware_diagnostics, get_system_logs, kill_process, list_system_processes
     from app.services.os_manager.factory import os_manager_factory
 
     sub = getattr(args, "sub", "stats") or "stats"
@@ -220,7 +314,7 @@ async def cmd_system(args: argparse.Namespace) -> None:
             [[d["mountpoint"], d["device"], d["fstype"], d["used_gb"], d["total_gb"], f"{d['percent']}%"] for d in data.get("disks", [])],
         )
     elif sub == "processes":
-        procs = await get_processes(limit=getattr(args, "limit", 25))
+        procs = await list_system_processes(limit=getattr(args, "limit", 25))
         data = [p.model_dump() if hasattr(p, "model_dump") else dict(p) for p in procs]
         if as_json:
             out_json(data)
@@ -792,6 +886,8 @@ async def cmd_files(args: argparse.Namespace) -> None:
 
 async def cmd_users(args: argparse.Namespace) -> None:
     await _ensure_db()
+    import getpass
+    from datetime import datetime
     from app.models.user import User
     from app.services.auth_service import AuthService
     from sqlalchemy import select
@@ -801,27 +897,78 @@ async def cmd_users(args: argparse.Namespace) -> None:
 
     async with AsyncSessionLocal() as db:
         if sub == "list":
-            res = await db.execute(select(User))
+            res = await db.execute(select(User).order_by(User.id.asc()))
             users = res.scalars().all()
-            data = [{"id": u.id, "username": u.username, "email": u.email, "role": u.role, "is_active": u.is_active} for u in users]
+            data = [{"id": u.id, "username": u.username, "email": u.email, "role": u.role, "status": u.status} for u in users]
             out_json(data) if as_json else print_table(
-                ["ID", "Username", "Email", "Role", "Active"],
-                [[u["id"], u["username"], u["email"], u["role"], u["is_active"]] for u in data],
+                ["ID", "Username", "Email", "Role", "Status"],
+                [[u["id"], u["username"], u["email"], u["role"], u["status"]] for u in data],
             )
-        elif sub == "create":
-            if not args.username or not args.email or not args.password:
-                err("Usage: csp users create --username <u> --email <e> --password <p> [--role admin|user]")
+        elif sub in ("create", "createsuperadmin"):
+            is_super = sub == "createsuperadmin"
+            username = (getattr(args, "username", None) or "").strip()
+            email = (getattr(args, "email", None) or "").strip()
+            password = getattr(args, "password", None) or ""
+            role = "Superadmin" if is_super else (getattr(args, "role", None) or "Operator")
+
+            if not username and sys.stdin.isatty():
+                username = input("Username [superadmin]: ").strip() or ("superadmin" if is_super else "")
+            if not email and sys.stdin.isatty():
+                email = input(f"Email [{username}@crosspanel.local]: ").strip() or f"{username}@crosspanel.local"
+            if not password and sys.stdin.isatty():
+                password = getpass.getpass("Password: ")
+                confirm = getpass.getpass("Password (again): ")
+                if password != confirm:
+                    err("Passwords do not match.")
+                    return
+
+            if not username or not email or not password:
+                err("Usage: csp users createsuperadmin --username <u> --email <e> --password <p>")
                 return
+
+            dup_u = await db.execute(select(User).where(User.username == username))
+            if dup_u.scalars().first():
+                err(f"Username '{username}' already exists.")
+                return
+            dup_e = await db.execute(select(User).where(User.email == email))
+            if dup_e.scalars().first():
+                err(f"Email '{email}' already exists.")
+                return
+
             u = User(
-                username=args.username,
-                email=args.email,
-                hashed_password=AuthService.hash_password(args.password),
-                role=args.role,
-                is_active=True,
+                username=username,
+                email=email,
+                display_name=username,
+                password_hash=AuthService.hash_password(password),
+                role=role,
+                status="active",
+                created_at=datetime.utcnow(),
             )
             db.add(u)
             await db.commit()
-            ok(f"Created user '{args.username}' ({args.role})")
+            await db.refresh(u)
+            if as_json:
+                out_json({"success": True, "user": u.to_dict()})
+            else:
+                ok(f"Created {role} user '{u.username}' (id={u.id}, email={u.email})")
+        elif sub == "reset-password":
+            username = (getattr(args, "username", None) or "").strip()
+            password = getattr(args, "password", None) or ""
+            if not username and sys.stdin.isatty():
+                username = input("Username: ").strip()
+            if not password and sys.stdin.isatty():
+                password = getpass.getpass("New password: ")
+            if not username or not password:
+                err("Usage: csp users reset-password --username <u> --password <new_pass>")
+                return
+            res = await db.execute(select(User).where(User.username == username))
+            u = res.scalars().first()
+            if not u:
+                err(f"User '{username}' not found.")
+                return
+            u.password_hash = AuthService.hash_password(password)
+            await db.commit()
+            ok(f"Password updated for '{username}'.")
         elif sub == "delete":
             if not args.id:
                 err("User ID required: csp users delete --id <user_id>")
@@ -887,6 +1034,249 @@ async def cmd_doctor(as_json: bool = False) -> None:
         out_json(checks)
     else:
         print_table(["Component", "Status / Path"], [[k, v] for k, v in checks.items()])
+
+
+# ==============================================================================
+# Panel Lifecycle: Restart, Update, Fix
+# ==============================================================================
+
+def _kill_port_processes(ports: List[int]) -> List[int]:
+    import psutil
+
+    killed: List[int] = []
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            for conn in proc.net_connections(kind="inet"):
+                if conn.laddr and conn.laddr.port in ports and conn.status == psutil.CONN_LISTEN:
+                    if proc.pid != os.getpid():
+                        proc.terminate()
+                        killed.append(proc.pid)
+                    break
+        except Exception:
+            continue
+    return killed
+
+
+async def cmd_restart_panel(args: argparse.Namespace) -> None:
+    import subprocess
+    import time
+
+    root_dir = BACKEND_DIR.parent
+    backend_port = getattr(args, "backend_port", 8000) or 8000
+    frontend_port = getattr(args, "frontend_port", 5173) or 5173
+    as_json = getattr(args, "json", False)
+
+    # 1. Check systemd on Linux
+    if platform.system() == "Linux" and shutil.which("systemctl"):
+        chk = subprocess.run(["systemctl", "is-enabled", "crosspanel-backend"], capture_output=True, text=True)
+        if chk.returncode == 0:
+            info("Restarting CrossPanel systemd services...")
+            r1 = subprocess.run(["sudo", "systemctl", "restart", "crosspanel-backend", "crosspanel-frontend"], capture_output=True, text=True)
+            res = {"mode": "systemd", "success": r1.returncode == 0, "message": r1.stderr.strip() or "Systemd services restarted."}
+            out_json(res) if as_json else (ok(res["message"]) if res["success"] else err(res["message"]))
+            return
+
+    # 2. Check Docker Compose
+    if (root_dir / "docker-compose.yml").is_file() and shutil.which("docker"):
+        ps_chk = subprocess.run(["docker", "compose", "ps", "-q"], cwd=str(root_dir), capture_output=True, text=True)
+        if ps_chk.returncode == 0 and ps_chk.stdout.strip():
+            info("Restarting CrossPanel Docker Compose stack...")
+            r = subprocess.run(["docker", "compose", "restart"], cwd=str(root_dir), capture_output=True, text=True)
+            res = {"mode": "docker", "success": r.returncode == 0, "message": r.stderr.strip() or "Docker Compose stack restarted."}
+            out_json(res) if as_json else (ok(res["message"]) if res["success"] else err(res["message"]))
+            return
+
+    # 3. Local dev/prod processes
+    info(f"Stopping existing CrossPanel listeners on ports {backend_port} and {frontend_port}...")
+    killed = _kill_port_processes([backend_port, frontend_port])
+    if killed:
+        time.sleep(1.0)
+
+    py_exe = str(BACKEND_DIR / "venv" / ("Scripts/python.exe" if platform.system() == "Windows" else "bin/python"))
+    if not os.path.isfile(py_exe):
+        py_exe = sys.executable
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(BACKEND_DIR)
+
+    info(f"Starting CrossPanel Backend on port {backend_port}...")
+    subprocess.Popen(
+        [py_exe, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", str(backend_port)],
+        cwd=str(BACKEND_DIR),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+    frontend_dir = root_dir / "frontend"
+    npm_cmd = shutil.which("npm.cmd" if platform.system() == "Windows" else "npm") or "npm"
+    if frontend_dir.is_dir():
+        info(f"Starting CrossPanel Frontend on port {frontend_port}...")
+        subprocess.Popen(
+            [npm_cmd, "run", "dev", "--", "--port", str(frontend_port)],
+            cwd=str(frontend_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    res = {
+        "mode": "local",
+        "success": True,
+        "stopped_pids": killed,
+        "backend_url": f"http://localhost:{backend_port}",
+        "frontend_url": f"http://localhost:{frontend_port}",
+    }
+    if as_json:
+        out_json(res)
+    else:
+        ok(f"CrossPanel restarted! Web UI: http://localhost:{frontend_port} | API: http://localhost:{backend_port}/docs")
+
+
+async def cmd_update_panel(args: argparse.Namespace) -> None:
+    from app.services.update_service import UpdateService
+
+    as_json = getattr(args, "json", False)
+    check_only = getattr(args, "check", False)
+
+    if check_only:
+        if not as_json:
+            info("Checking for updates from https://github.com/novhun/crosspanel.git ...")
+        res = UpdateService.check_for_updates()
+        if as_json:
+            out_json(res)
+            return
+        if not res.get("success"):
+            err(res.get("error", "Update check failed."))
+            return
+        print_table(
+            ["Field", "Value"],
+            [
+                ["Repository", res.get("repo_url")],
+                ["Branch", res.get("branch", "master")],
+                ["Local Commit", res.get("local_commit", "-")],
+                ["Remote Commit", res.get("remote_commit", "-")],
+                ["Commits Behind", res.get("commits_behind", 0)],
+                ["Update Available", "YES" if res.get("update_available") else "NO (Up to date)"],
+                ["Latest Message", res.get("latest_message") or "-"],
+            ],
+        )
+        if res.get("update_available"):
+            info("Run `csp update` (or `csp 16`) to download and install the update.")
+        return
+
+    if not as_json:
+        info("Downloading and installing CrossPanel update from https://github.com/novhun/crosspanel.git ...")
+    res = UpdateService.apply_update(
+        skip_git=getattr(args, "skip_git", False),
+        skip_build=getattr(args, "skip_build", False),
+    )
+    if as_json:
+        out_json(res)
+        return
+    for st in res.get("steps", []):
+        if st["success"]:
+            ok(st["step"])
+        else:
+            warn(f"{st['step']}: {st.get('output', '')}")
+    if res.get("success"):
+        ok("CrossPanel updated! Run `csp restart` (or `csp 15`) to restart services.")
+    else:
+        warn(res.get("message", "Update finished with warnings."))
+
+
+async def cmd_fix_panel(args: argparse.Namespace) -> None:
+    import stat
+    import subprocess
+
+    root_dir = BACKEND_DIR.parent
+    as_json = getattr(args, "json", False)
+    fixes: List[str] = []
+
+    if not as_json:
+        info("Running CrossPanel diagnostics & auto-repair...")
+
+    # 1. Ensure required directories exist
+    for d in (
+        settings.DATA_DIR,
+        settings.PROJECTS_DIR,
+        settings.PLAYBOOKS_DIR,
+        os.path.join(settings.PROJECTS_DIR, "backups"),
+        os.path.join(settings.PROJECTS_DIR, "sqlite_dbs"),
+    ):
+        os.makedirs(d, exist_ok=True)
+    fixes.append("Verified data/, projects/, playbooks/, backups/, sqlite_dbs/ directories")
+
+    # 2. Fix executable permissions on POSIX scripts
+    if platform.system() != "Windows":
+        for sh_path in (
+            root_dir / "run.sh",
+            root_dir / "build.sh",
+            root_dir / "desktop.sh",
+            root_dir / "deploy.sh",
+            BACKEND_DIR / "run.sh",
+            root_dir / "frontend" / "run.sh",
+        ):
+            if sh_path.is_file():
+                sh_path.chmod(sh_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        fixes.append("Restored executable (+x) permissions on shell scripts")
+
+    # 3. Verify or recreate backend venv & requirements
+    venv_py = BACKEND_DIR / "venv" / ("Scripts/python.exe" if platform.system() == "Windows" else "bin/python")
+    if not venv_py.is_file():
+        if not as_json:
+            warn("backend/venv missing — recreating virtual environment...")
+        subprocess.run([sys.executable, "-m", "venv", str(BACKEND_DIR / "venv")], check=False)
+        fixes.append("Created missing backend/venv")
+
+    if venv_py.is_file() and (BACKEND_DIR / "requirements.txt").is_file():
+        chk = subprocess.run(
+            [str(venv_py), "-c", "import fastapi, uvicorn, paramiko, pyftpdlib, webview"],
+            capture_output=True,
+        )
+        if chk.returncode != 0:
+            if not as_json:
+                info("Installing missing Python packages from requirements.txt...")
+            subprocess.run([str(venv_py), "-m", "pip", "install", "-r", str(BACKEND_DIR / "requirements.txt")], check=False)
+            fixes.append("Synced missing Python packages in backend/venv")
+
+    # 4. Repair frontend node_modules if missing
+    frontend_dir = root_dir / "frontend"
+    npm_cmd = shutil.which("npm.cmd" if platform.system() == "Windows" else "npm")
+    if frontend_dir.is_dir() and not (frontend_dir / "node_modules").is_dir() and npm_cmd:
+        if not as_json:
+            info("frontend/node_modules missing — running npm install...")
+        subprocess.run([npm_cmd, "install", "--legacy-peer-deps"], cwd=str(frontend_dir), check=False)
+        fixes.append("Installed missing frontend/node_modules")
+
+    # 5. Clean stale __pycache__ & verify SQLite database + default admin
+    for pycache in root_dir.rglob("__pycache__"):
+        if "venv" not in pycache.parts and "node_modules" not in pycache.parts:
+            shutil.rmtree(pycache, ignore_errors=True)
+    fixes.append("Cleaned stale __pycache__ directories")
+
+    await init_db()
+    from app.services.auth_service import AuthService
+    async with AsyncSessionLocal() as db:
+        await AuthService.ensure_default_admin(db)
+    fixes.append("Verified SQLite schema and default admin account")
+
+    # 6. Optional port conflict cleanup
+    if getattr(args, "kill_ports", False):
+        killed = _kill_port_processes([8000, 5173])
+        fixes.append(f"Cleared port listeners on 8000/5173 (PIDs: {killed})")
+
+    # 7. Re-install global `csp` CLI
+    cli_paths = install_cli_global()
+    fixes.append(f"Re-installed global `csp` CLI ({len(cli_paths)} locations)")
+
+    if as_json:
+        out_json({"success": True, "fixes": fixes})
+    else:
+        for f in fixes:
+            ok(f)
+        ok("CrossPanel auto-fix complete.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -990,13 +1380,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     # users
     p_usr = subparsers.add_parser("users", help="Manage CrossPanel users")
-    p_usr.add_argument("sub", nargs="?", default="list", choices=["list", "create", "delete"])
+    p_usr.add_argument("sub", nargs="?", default="list", choices=["list", "create", "createsuperadmin", "reset-password", "delete"])
     p_usr.add_argument("--id", type=int, default=None)
     p_usr.add_argument("--username", default=None)
     p_usr.add_argument("--email", default=None)
     p_usr.add_argument("--password", default=None)
-    p_usr.add_argument("--role", default="user", choices=["admin", "user"])
+    p_usr.add_argument("--role", default="Operator", choices=["Superadmin", "Administrator", "Operator", "Developer", "Viewer"])
     p_usr.add_argument("--json", action="store_true")
+
+    p_sa = subparsers.add_parser("createsuperadmin", help="Create a Superadmin user")
+    p_sa.add_argument("--username", default=None)
+    p_sa.add_argument("--email", default=None)
+    p_sa.add_argument("--password", default=None)
+    p_sa.add_argument("--json", action="store_true")
 
     # automation
     p_auto = subparsers.add_parser("automation", help="Run Jenkins pipelines & Ansible playbooks")
@@ -1008,53 +1404,86 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--playbook", default=None)
     p_auto.add_argument("--json", action="store_true")
 
-    # doctor & install-cli
+    # doctor & install-cli & panel lifecycle (restart, update, fix)
     p_doc_cmd = subparsers.add_parser("doctor", help="Check system tools and `csp` PATH setup")
     p_doc_cmd.add_argument("--json", action="store_true")
     subparsers.add_parser("install-cli", help="Install `csp` launcher globally into OS PATH")
 
+    p_rst = subparsers.add_parser("restart", help="Restart CrossPanel panel (Backend + Frontend)")
+    p_rst.add_argument("--backend-port", type=int, default=8000)
+    p_rst.add_argument("--frontend-port", type=int, default=5173)
+    p_rst.add_argument("--json", action="store_true")
+
+    p_upd = subparsers.add_parser("update", help="Check, download, and update CrossPanel from GitHub")
+    p_upd.add_argument("--check", action="store_true", help="Check if updates are available without installing")
+    p_upd.add_argument("--skip-git", action="store_true", help="Skip git pull / archive download")
+    p_upd.add_argument("--skip-build", action="store_true", help="Skip frontend production build")
+    p_upd.add_argument("--json", action="store_true")
+
+    p_fix = subparsers.add_parser("fix", help="Auto-fix common CrossPanel errors")
+    p_fix.add_argument("--kill-ports", action="store_true", help="Clear processes listening on ports 8000 and 5173")
+    p_fix.add_argument("--json", action="store_true")
+
     return parser
 
 
-def main() -> None:
-    parser = build_parser()
-    args = parser.parse_args()
-
+async def dispatch_command(args: argparse.Namespace) -> None:
     cmd = args.command
     if not cmd:
-        asyncio.run(cmd_overview(as_json=args.json))
+        await cmd_overview(as_json=getattr(args, "json", False))
         return
     if cmd == "status":
-        asyncio.run(cmd_system(argparse.Namespace(sub="stats", json=args.json)))
+        await cmd_system(argparse.Namespace(sub="stats", json=args.json))
     elif cmd == "menu":
-        asyncio.run(cmd_menu())
+        await cmd_menu()
     elif cmd == "system":
-        asyncio.run(cmd_system(args))
+        await cmd_system(args)
     elif cmd == "service":
-        asyncio.run(cmd_service(args))
+        await cmd_service(args)
     elif cmd == "docker":
-        asyncio.run(cmd_docker(args))
+        await cmd_docker(args)
     elif cmd in ("db", "database"):
-        asyncio.run(cmd_db(args))
+        await cmd_db(args)
     elif cmd == "deploy":
-        asyncio.run(cmd_deploy(args))
+        await cmd_deploy(args)
     elif cmd == "tunnel":
-        asyncio.run(cmd_tunnel(args))
+        await cmd_tunnel(args)
     elif cmd in ("firewall", "security"):
-        asyncio.run(cmd_firewall(args))
+        await cmd_firewall(args)
     elif cmd == "ftp":
-        asyncio.run(cmd_ftp(args))
+        await cmd_ftp(args)
     elif cmd == "files":
-        asyncio.run(cmd_files(args))
+        await cmd_files(args)
     elif cmd == "users":
-        asyncio.run(cmd_users(args))
+        await cmd_users(args)
+    elif cmd == "createsuperadmin":
+        args.sub = "createsuperadmin"
+        args.role = "Superadmin"
+        await cmd_users(args)
     elif cmd == "automation":
-        asyncio.run(cmd_automation(args))
+        await cmd_automation(args)
     elif cmd == "doctor":
-        asyncio.run(cmd_doctor(as_json=args.json))
+        await cmd_doctor(as_json=args.json)
+    elif cmd == "restart":
+        await cmd_restart_panel(args)
+    elif cmd == "update":
+        await cmd_update_panel(args)
+    elif cmd == "fix":
+        await cmd_fix_panel(args)
     elif cmd == "install-cli":
         paths = install_cli_global()
         ok(f"Installed `csp` CLI launchers: {', '.join(paths)}")
+
+
+def main() -> None:
+    # Support numbered shortcuts: `csp 1`, `csp 3 list`, `csp 3 start nginx`, etc.
+    argv = sys.argv[1:]
+    if argv and argv[0] in NUMBERED_COMMANDS:
+        argv = [NUMBERED_COMMANDS[argv[0]]] + argv[1:]
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    asyncio.run(dispatch_command(args))
 
 
 if __name__ == "__main__":

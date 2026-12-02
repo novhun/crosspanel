@@ -197,12 +197,21 @@ async def list_images():
 
 @router.post("/images/pull")
 async def pull_image(req: PullImageRequest):
+    from app.services.task_queue import TaskQueueManager
+
     full_image = f"{req.image}:{req.tag}" if req.tag and ":" not in req.image else req.image
+    task_id = TaskQueueManager.create_task(f"Pull Docker image: {full_image}", category="download")
+    TaskQueueManager.append_log(task_id, f"Running: docker pull {full_image}")
     res = await DockerService.run_cmd(["docker", "pull", full_image])
+    out = res["stdout"] or res["stderr"]
+    if out:
+        TaskQueueManager.append_log(task_id, out)
+    TaskQueueManager.complete_task(task_id, success=bool(res["success"]), message=f"Pulled {full_image}" if res["success"] else out)
     return {
         "success": res["success"],
+        "task_id": task_id,
         "message": f"Pulled image {full_image}" if res["success"] else (res["stderr"] or res["stdout"]),
-        "output": res["stdout"] or res["stderr"]
+        "output": out
     }
 
 
@@ -592,8 +601,11 @@ async def update_docker_settings(payload: DaemonSettingsUpdate):
 
 @router.post("/daemon/{action}")
 async def daemon_action(action: str):
+    import shutil
     act = action.lower()
-    is_windows = platform.system().lower() == "windows"
+    sys_name = platform.system().lower()
+    is_windows = sys_name == "windows"
+    is_mac = sys_name == "darwin"
 
     if act == "start":
         if is_windows:
@@ -604,13 +616,42 @@ async def daemon_action(action: str):
             else:
                 res = await DockerService.run_cmd(["net", "start", "com.docker.service"])
                 return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
+        elif is_mac:
+            if os.path.exists("/Applications/Docker.app"):
+                res = await DockerService.run_cmd(["open", "-a", "Docker"])
+                if res["success"]:
+                    return {"success": True, "message": "Docker Desktop launched on macOS. Waiting for engine to become ready..."}
+                return {"success": False, "message": res["stderr"] or "Failed to launch Docker Desktop."}
+            colima = shutil.which("colima") or ("/opt/homebrew/bin/colima" if os.path.exists("/opt/homebrew/bin/colima") else None)
+            if colima:
+                res = await DockerService.run_cmd([colima, "start"], timeout=120.0)
+                return {"success": res["success"], "message": res["stdout"] or res["stderr"] or "Colima Docker runtime started."}
+            return {"success": False, "message": "Docker Desktop (/Applications/Docker.app) or Colima not found on macOS."}
         else:
             res = await DockerService.run_cmd(["systemctl", "start", "docker"])
             return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
 
+    elif act == "stop":
+        if is_windows:
+            res = await DockerService.run_cmd(["taskkill", "/IM", "Docker Desktop.exe", "/F"])
+            if not res["success"]:
+                res = await DockerService.run_cmd(["net", "stop", "com.docker.service"])
+            return {"success": res["success"], "message": res["stdout"] or res["stderr"] or "Docker stopped."}
+        elif is_mac:
+            if os.path.exists("/Applications/Docker.app"):
+                res = await DockerService.run_cmd(["osascript", "-e", 'quit app "Docker"'])
+                return {"success": res["success"], "message": "Docker Desktop stopped on macOS." if res["success"] else res["stderr"]}
+            colima = shutil.which("colima") or ("/opt/homebrew/bin/colima" if os.path.exists("/opt/homebrew/bin/colima") else None)
+            if colima:
+                res = await DockerService.run_cmd([colima, "stop"])
+                return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
+            return {"success": False, "message": "Docker runtime not found on macOS."}
+        else:
+            res = await DockerService.run_cmd(["systemctl", "stop", "docker"])
+            return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
+
     elif act == "restart":
         if is_windows:
-            # Check if docker desktop is running
             await DockerService.run_cmd(["taskkill", "/IM", "Docker Desktop.exe", "/F"])
             desktop_exe = "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe"
             if os.path.exists(desktop_exe):
@@ -618,9 +659,20 @@ async def daemon_action(action: str):
                 subprocess.Popen([desktop_exe])
                 return {"success": True, "message": "Docker Desktop restarting on host PC."}
             else:
-                res = await DockerService.run_cmd(["net", "stop", "com.docker.service"])
+                await DockerService.run_cmd(["net", "stop", "com.docker.service"])
                 res2 = await DockerService.run_cmd(["net", "start", "com.docker.service"])
                 return {"success": res2["success"], "message": "Docker service restart triggered."}
+        elif is_mac:
+            if os.path.exists("/Applications/Docker.app"):
+                await DockerService.run_cmd(["osascript", "-e", 'quit app "Docker"'])
+                await asyncio.sleep(2)
+                res = await DockerService.run_cmd(["open", "-a", "Docker"])
+                return {"success": res["success"], "message": "Docker Desktop restarting on macOS." if res["success"] else res["stderr"]}
+            colima = shutil.which("colima") or ("/opt/homebrew/bin/colima" if os.path.exists("/opt/homebrew/bin/colima") else None)
+            if colima:
+                res = await DockerService.run_cmd([colima, "restart"], timeout=120.0)
+                return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
+            return {"success": False, "message": "Docker runtime not found on macOS."}
         else:
             res = await DockerService.run_cmd(["systemctl", "restart", "docker"])
             return {"success": res["success"], "message": res["stdout"] or res["stderr"]}

@@ -8,3 +8,4 @@ export * from "./docker.api";
 export * from "./auth.api";
 export * from "./files.api";
 export * from "./ftp.api";
+export * from "./tasks.api";

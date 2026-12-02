@@ -62,6 +62,7 @@ Commands:
   native          Deploy/update natively on Linux VPS (Systemd + optional Nginx/SSL)
   status          Check deployment status (local or remote with --host)
   logs            Stream deployment logs (local or remote with --host)
+  update          Check, download, and apply updates from GitHub (novhun/crosspanel.git)
   help            Show this help message
 
 Options:
@@ -108,7 +109,7 @@ parse_args() {
             show_help
             exit 0
             ;;
-        vps|remote|docker|native|systemd|status|logs)
+        vps|remote|docker|native|systemd|status|logs|update)
             ACTION="$1"
             shift
             ;;
@@ -616,6 +617,41 @@ stream_logs() {
     fi
 }
 
+update_deployment() {
+    show_banner
+    local repo_url="https://github.com/novhun/crosspanel.git"
+    if [ -n "$VPS_HOST" ]; then
+        build_ssh_opts
+        log_info "Updating CrossPanel on remote VPS ${VPS_HOST} from ${repo_url}..."
+        ssh -t "${SSH_OPTS[@]}" "$VPS_HOST" "cd '$REMOTE_DIR' && ./deploy.sh update --mode '${DEPLOY_MODE}'"
+        return 0
+    fi
+
+    log_info "Checking & downloading updates from ${repo_url}..."
+    if [ -d "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+        local branch
+        branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'master')"
+        [ "$branch" = "HEAD" ] && branch="master"
+        git fetch "$repo_url" "$branch"
+        git pull --ff-only "$repo_url" "$branch"
+    elif command -v python3 >/dev/null 2>&1; then
+        PYTHONPATH="$ROOT_DIR/backend" python3 -c "from app.services.update_service import UpdateService; print(UpdateService.apply_update())"
+    else
+        log_error "Neither git nor python3 available to download update."
+        exit 1
+    fi
+
+    local compose_cmd
+    compose_cmd="$(get_compose_cmd)"
+    if [ -n "$compose_cmd" ] && $compose_cmd ps -q 2>/dev/null | grep -q .; then
+        deploy_docker_local
+    elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -q crosspanel-backend; then
+        deploy_native_local
+    else
+        log_success "Source updated from ${repo_url}. Run './deploy.sh docker' or './deploy.sh native' to start."
+    fi
+}
+
 parse_args "$@"
 
 case "$ACTION" in
@@ -633,5 +669,8 @@ case "$ACTION" in
         ;;
     logs)
         stream_logs
+        ;;
+    update)
+        update_deployment
         ;;
 esac

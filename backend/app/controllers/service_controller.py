@@ -317,20 +317,29 @@ async def install_service_endpoint(
     req: InstallRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    from app.services.task_queue import TaskQueueManager
     canon = _canonical_service_name(service_name)
     mode = req.mode.lower()
     if mode not in ("native", "docker"):
         raise HTTPException(status_code=400, detail="Mode must be 'native' or 'docker'")
+
+    task_id = TaskQueueManager.create_task(f"Install service {canon} ({mode})", category="install")
+    TaskQueueManager.append_log(task_id, f"Installing {canon} in {mode} mode (version={req.version or 'latest'})...")
 
     result = await db.execute(select(ManagedService).where(ManagedService.name == canon))
     svc = result.scalar_one_or_none()
 
     if mode == "docker":
         if not _SUPPORTS_DOCKER.get(canon, canon != "docker"):
+            TaskQueueManager.complete_task(task_id, success=False, message=f"{service_name} does not support Docker mode")
             raise HTTPException(status_code=400, detail=f"{service_name} does not support Docker mode")
         res = await DockerService.install_service_container(canon, req.version or "latest")
     else:
         res = await os_manager_factory.install_service(canon, version=req.version)
+
+    if res.get("output"):
+        TaskQueueManager.append_log(task_id, res["output"])
+    TaskQueueManager.complete_task(task_id, success=bool(res.get("success", False)), message=res.get("message") or "")
 
     if svc and res.get("success"):
         svc.run_mode = mode
@@ -338,6 +347,7 @@ async def install_service_endpoint(
 
     return {
         "success": bool(res.get("success", False)),
+        "task_id": task_id,
         "name": canon,
         "mode": mode,
         "version": res.get("version") or req.version or "latest",

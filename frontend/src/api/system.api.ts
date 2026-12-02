@@ -29,4 +29,49 @@ export const systemApi = {
         detail: string;
       }>;
     }>(`/system/logs?lines=${lines}&category=${encodeURIComponent(category)}`),
+
+  checkUpdates: () =>
+    apiClient.get<{
+      success: boolean;
+      method: string;
+      repo_url: string;
+      branch?: string;
+      local_commit?: string;
+      remote_commit?: string;
+      commits_behind?: number;
+      update_available: boolean;
+      latest_message?: string;
+      error?: string;
+    }>("/system/updates/check"),
+
+  applyUpdate: () =>
+    apiClient.post<{
+      success: boolean;
+      repo_url: string;
+      steps: Array<{ step: string; success: boolean; output: string }>;
+      message: string;
+    }>("/system/updates/apply", undefined, { timeoutMs: 300000 }),
+
+  restartPanel: () =>
+    apiClient.post<{ success: boolean; message: string }>("/system/restart"),
+
+  setTargetOS: (target_os: "auto" | "windows" | "linux" | "mac") =>
+    apiClient.post<{ success: boolean; target_os: string; message: string }>("/system/target-os", { target_os }),
+
+  getIoStats: (nic = "All") =>
+    apiClient.get<{
+      upstream_kbps: number;
+      downstream_kbps: number;
+      sent_gb: number;
+      received_gb: number;
+      read_mbps: number;
+      write_mbps: number;
+      interfaces: string[];
+      disks: Array<{
+        name: string;
+        device: string;
+        used_gb: number;
+        capacity_gb: number;
+      }>;
+    }>(`/system/io-stats?nic=${encodeURIComponent(nic)}`),
 };

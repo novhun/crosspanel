@@ -358,6 +358,11 @@ export function DockerWorkspace() {
             <Pill tone={isServerRunning ? "success" : "danger"}>
               {isServerRunning ? `● Docker Live (v${status?.version || "28.3.2"})` : "○ Docker Offline"}
             </Pill>
+            {!isServerRunning && (
+              <Button size="sm" variant="default" onClick={() => handleDaemonAction("start")} title="Start Docker Engine">
+                <Play className="mr-1 size-3.5" />Start Docker
+              </Button>
+            )}
             <Button size="sm" variant="outline" onClick={refreshAll} title="Refresh Live Data">
               <RefreshCw className="mr-1 size-3.5" />Refresh
             </Button>

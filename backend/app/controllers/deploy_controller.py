@@ -370,6 +370,7 @@ async def list_deployed_apps(db: AsyncSession = Depends(get_db)):
 
 @router.post("/install")
 async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Depends(get_db)):
+    from app.services.task_queue import TaskQueueManager
     spec = _resolve_spec(req.app_name)
     mode = req.mode.lower()
     if mode not in ("native", "docker"):
@@ -378,12 +379,17 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
     port = req.port or spec["default_port"]
     slug = spec["slug"]
     instance_name = req.instance_name or f"{slug}-{'native' if mode == 'native' else 'docker'}"
+    task_id = TaskQueueManager.create_task(f"Install app {spec['name']} ({mode})", category="install")
+    TaskQueueManager.append_log(task_id, f"Installing {spec['name']} on port {port} ({mode} mode)...")
 
     if mode == "native":
         res = await _install_native_app(spec, instance_name, port, req.version or "latest")
         if not res.get("success"):
+            TaskQueueManager.append_log(task_id, res.get("output") or res.get("message") or "")
+            TaskQueueManager.complete_task(task_id, success=False, message=res.get("message") or "Native installation failed.")
             return {
                 "success": False,
+                "task_id": task_id,
                 "app_name": spec["name"],
                 "mode": mode,
                 "requires_terminal": bool(res.get("requires_terminal", False)),
@@ -438,8 +444,11 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
     await db.commit()
     await db.refresh(app_row)
 
+    TaskQueueManager.complete_task(task_id, success=True, message=res.get("message") or f"{spec['name']} installed ({mode}).")
+
     return {
         "success": True,
+        "task_id": task_id,
         "app_name": spec["name"],
         "mode": mode,
         "requires_terminal": False,

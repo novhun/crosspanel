@@ -1,4 +1,4 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useState, useEffect } from "react";
 import {
   Activity,
@@ -37,6 +37,7 @@ import { cn } from "@/lib/utils";
 import { useSystemStats } from "@/hooks/useSystemStats";
 import { serviceApi } from "@/api/service.api";
 import { databaseApi } from "@/api/database.api";
+import { systemApi } from "@/api/system.api";
 import { SkillIcon } from "@/components/cp/SkillIcon";
 
 export const Route = createFileRoute("/")({
@@ -48,7 +49,6 @@ export const Route = createFileRoute("/")({
   component: Dashboard,
 });
 
-const defaultServices = ["nginx", "php-fpm", "mariadb", "docker"];
 const apps = [
   { name: "WordPress", skill: "wordpress", sub: "CMS", cls: "bg-secondary/40 hover:border-cyan/50" },
   { name: "FastAPI", skill: "fastapi", sub: "Python", cls: "bg-secondary/40 hover:border-emerald-500/50" },
@@ -64,19 +64,22 @@ const eco = [
 ] as const;
 
 function Dashboard() {
+  const navigate = useNavigate();
   const { stats, history, isLive } = useSystemStats(2500);
   const [os, setOs] = useState<string>("Linux");
+  const [configuringOs, setConfiguringOs] = useState(false);
   const [actingService, setActingService] = useState<string | null>(null);
   const [liveServices, setLiveServices] = useState<any[]>([]);
+  const [loadingServices, setLoadingServices] = useState(import.meta.env.MODE !== "test");
 
   const fetchLiveServices = async () => {
     try {
       const data = await serviceApi.list();
-      if (Array.isArray(data) && data.length > 0) {
-        setLiveServices(data);
-      }
+      setLiveServices(Array.isArray(data) ? data : []);
     } catch {
-      // Fallback to default
+      setLiveServices([]);
+    } finally {
+      setLoadingServices(false);
     }
   };
 
@@ -105,10 +108,30 @@ function Dashboard() {
       else await serviceApi.restart(serviceName);
       toast.success(`${serviceName} ${action} command executed.`);
       await fetchLiveServices();
-    } catch {
-      toast.info(`${serviceName}: ${action} (preview simulated)`);
+    } catch (err: any) {
+      toast.error(err?.message || `Failed to ${action} ${serviceName}`);
     } finally {
       setActingService(null);
+    }
+  };
+
+  const handleSetTargetOS = async (osName: string) => {
+    setOs(osName);
+    const targetMap: Record<string, "linux" | "mac" | "windows"> = {
+      Linux: "linux",
+      macOS: "mac",
+      Windows: "windows",
+    };
+    const target = targetMap[osName] ?? "auto";
+    setConfiguringOs(true);
+    try {
+      const res = await systemApi.setTargetOS(target);
+      toast.success(res.message || `Target environment switched to ${osName}`);
+      await fetchLiveServices();
+    } catch (err: any) {
+      toast.error(err?.message || `Failed to switch target OS to ${osName}`);
+    } finally {
+      setConfiguringOs(false);
     }
   };
 
@@ -132,7 +155,7 @@ function Dashboard() {
         action={
           <div className="flex items-center gap-4 text-xs">
             <Pill tone={isLive ? "success" : "muted"}>
-              {isLive ? "● Live Telemetry" : "● Offline / Demo"}
+              {isLive ? "● Live Telemetry" : "● Connecting..."}
             </Pill>
             <span className="text-chart-1">● CPU</span>
             <span className="text-chart-2">● RAM</span>
@@ -245,42 +268,15 @@ function Dashboard() {
                 </div>
               );
             })
+          ) : loadingServices ? (
+            <div className="py-6 text-center text-sm text-muted-foreground">Loading services...</div>
           ) : (
-            defaultServices.map((s) => (
-              <div key={s} className="flex items-center gap-3">
-                <div className="grid h-9 w-9 place-items-center rounded-lg bg-secondary font-bold text-success uppercase">
-                  {s[0]}
-                </div>
-                <div className="flex-1 font-medium capitalize">{s}</div>
-                <Pill tone={isLive ? "success" : "muted"}>Active</Pill>
-                <div className="flex gap-1.5">
-                  <button
-                    disabled={actingService === s}
-                    onClick={() => handleServiceAction(s, "start")}
-                    className="rounded-md bg-primary p-2 transition hover:opacity-90 disabled:opacity-50"
-                    title="Start service"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    disabled={actingService === s}
-                    onClick={() => handleServiceAction(s, "stop")}
-                    className="rounded-md bg-destructive p-2 transition hover:opacity-90 disabled:opacity-50"
-                    title="Stop service"
-                  >
-                    <Square className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    disabled={actingService === s}
-                    onClick={() => handleServiceAction(s, "restart")}
-                    className="rounded-md bg-primary/70 p-2 transition hover:opacity-90 disabled:opacity-50"
-                    title="Restart service"
-                  >
-                    <RotateCw className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))
+            <div className="flex flex-col items-center justify-center gap-2 py-6 text-center text-sm text-muted-foreground">
+              <span>No managed services detected on this host.</span>
+              <Link to="/service" className="text-xs font-medium text-primary hover:underline">
+                Manage Services →
+              </Link>
+            </div>
           )}
         </div>
       </Panel>
@@ -301,7 +297,7 @@ function Dashboard() {
           {apps.map((a) => (
             <button
               key={a.name}
-              onClick={() => toast.success(`Initiating ${a.name} deploy wizard...`)}
+              onClick={() => navigate({ to: "/applications" })}
               className={cn(
                 "group flex flex-col items-center gap-2 rounded-xl border border-border p-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md",
                 a.cls
@@ -340,10 +336,8 @@ function Dashboard() {
           ].map((o) => (
             <button
               key={o.n}
-              onClick={() => {
-                setOs(o.n);
-                toast.success(`Target OS set to ${o.n}`);
-              }}
+              disabled={configuringOs}
+              onClick={() => handleSetTargetOS(o.n)}
               className={cn(
                 "flex flex-col items-center gap-1 rounded-xl border p-3 text-sm font-semibold transition",
                 os === o.n ? "border-primary bg-primary/25 shadow-glow" : "border-border bg-secondary/50"
@@ -354,8 +348,8 @@ function Dashboard() {
             </button>
           ))}
         </div>
-        <Btn className="mt-3 w-full" onClick={() => toast.success(`Configured environment for ${os}`)}>
-          <Wrench className="h-4 w-4" />Configure Environment
+        <Btn className="mt-3 w-full" disabled={configuringOs} onClick={() => handleSetTargetOS(os)}>
+          <Wrench className="h-4 w-4" />{configuringOs ? "Configuring..." : "Configure Environment"}
         </Btn>
       </Panel>
 

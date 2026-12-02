@@ -440,11 +440,40 @@ services:
     }
 
     @classmethod
+    def resolve_docker_bin(cls) -> Optional[str]:
+        found = shutil.which("docker")
+        if found:
+            return found
+        candidates = [
+            "/Applications/Docker.app/Contents/Resources/bin/docker",
+            "/opt/homebrew/bin/docker",
+            "/usr/local/bin/docker",
+            "/usr/bin/docker",
+            "C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe",
+        ]
+        for path in candidates:
+            if os.path.exists(path):
+                return path
+        return None
+
+    @classmethod
     async def run_cmd(cls, cmd_list: List[str], cwd: Optional[str] = None, timeout: float = 30.0) -> Dict[str, Any]:
         try:
+            resolved_cmd = list(cmd_list)
+            env = os.environ.copy()
+            if resolved_cmd and resolved_cmd[0] == "docker":
+                docker_bin = cls.resolve_docker_bin()
+                if not docker_bin:
+                    return {"success": False, "stdout": "", "stderr": "Docker CLI not found on this host.", "exit_code": -1}
+                resolved_cmd[0] = docker_bin
+                bin_dir = os.path.dirname(docker_bin)
+                if bin_dir and bin_dir not in env.get("PATH", ""):
+                    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+
             proc = await asyncio.create_subprocess_exec(
-                *cmd_list,
+                *resolved_cmd,
                 cwd=cwd,
+                env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
@@ -468,7 +497,7 @@ services:
 
     @classmethod
     async def is_docker_running(cls) -> bool:
-        if not shutil.which("docker"):
+        if not cls.resolve_docker_bin():
             return False
         try:
             res = await cls.run_cmd(["docker", "info"], timeout=4.0)

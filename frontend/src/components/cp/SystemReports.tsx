@@ -4,6 +4,7 @@ import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YA
 import { Btn, inputCls, Panel, Pill } from "@/components/cp/ui";
 import { demoDisks, reportPoint, type NetworkScope } from "@/components/cp/report-data";
 import { useSystemStats } from "@/hooks/useSystemStats";
+import { systemApi } from "@/api/system.api";
 
 function ReportChart({ data, series, unit }: {
   data: ReturnType<typeof reportPoint>[];
@@ -31,40 +32,98 @@ function ReportChart({ data, series, unit }: {
 
 export function SystemReports() {
   const { stats, isLive } = useSystemStats(3000);
-  const [scope, setScope] = useState<NetworkScope>("All");
+  const [scope, setScope] = useState<string>("All");
   const [tick, setTick] = useState(0);
   const [paused, setPaused] = useState(false);
+  const isTestMode = import.meta.env.MODE === "test";
+
+  const [liveHistory, setLiveHistory] = useState<ReturnType<typeof reportPoint>[]>([]);
+  const [liveInterfaces, setLiveInterfaces] = useState<string[]>([]);
+  const [liveDisks, setLiveDisks] = useState<Array<{ name: string; device: string; used: number; capacity: number }>>([]);
+  const [liveTotals, setLiveTotals] = useState<{ sent: number; received: number }>({ sent: 0, received: 0 });
 
   useEffect(() => {
     if (paused) return;
-    const timer = setInterval(() => setTick(value => value + 1), 2000);
-    return () => clearInterval(timer);
-  }, [paused]);
+    if (isTestMode) {
+      const timer = setInterval(() => setTick(value => value + 1), 2000);
+      return () => clearInterval(timer);
+    }
 
-  const isTestMode = import.meta.env.MODE === "test";
-  const data = isTestMode
-    ? Array.from({ length: 30 }, (_, index) => reportPoint(scope, tick - 29 + index))
-    : [];
-  const current = isTestMode
-    ? reportPoint(scope, tick)
-    : { tick, upstream: 0, downstream: 0, read: 0, write: 0, sent: 0, received: 0 };
-
-  const displayDisks = (isLive && stats)
-    ? [
-        {
-          name: stats.platform_system === "Windows" ? "System Drive (C:)" : "Root (/) ",
-          device: stats.platform_system === "Windows" ? "C:\\" : "/dev/root",
-          used: stats.disk_used_gb,
-          capacity: stats.disk_total_gb
+    let cancelled = false;
+    const pollIo = async () => {
+      try {
+        const res = await systemApi.getIoStats(scope);
+        if (cancelled) return;
+        setTick(prev => {
+          const nextTick = prev + 1;
+          setLiveHistory(hist => {
+            const point = {
+              tick: nextTick,
+              upstream: res.upstream_kbps,
+              downstream: res.downstream_kbps,
+              read: res.read_mbps,
+              write: res.write_mbps,
+              sent: res.sent_gb,
+              received: res.received_gb,
+            };
+            const updated = [...hist, point];
+            return updated.length > 30 ? updated.slice(-30) : updated;
+          });
+          return nextTick;
+        });
+        if (Array.isArray(res.interfaces)) setLiveInterfaces(res.interfaces);
+        if (Array.isArray(res.disks)) {
+          setLiveDisks(res.disks.map(d => ({
+            name: d.name,
+            device: d.device,
+            used: d.used_gb,
+            capacity: d.capacity_gb,
+          })));
         }
-      ]
-    : (isTestMode ? demoDisks : []);
+        setLiveTotals({ sent: res.sent_gb, received: res.received_gb });
+      } catch {
+        // Keep last observed values if transient network error occurs
+      }
+    };
+
+    pollIo();
+    const timer = setInterval(pollIo, 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [paused, scope, isTestMode]);
+
+  const data = isTestMode
+    ? Array.from({ length: 30 }, (_, index) => reportPoint(scope as NetworkScope, tick - 29 + index))
+    : liveHistory;
+  const current = isTestMode
+    ? reportPoint(scope as NetworkScope, tick)
+    : (liveHistory[liveHistory.length - 1] ?? { tick, upstream: 0, downstream: 0, read: 0, write: 0, sent: 0, received: 0 });
+
+  const displayDisks = !isTestMode && liveDisks.length > 0
+    ? liveDisks
+    : (isLive && stats)
+      ? [
+          {
+            name: stats.platform_system === "Windows" ? "System Drive (C:)" : "Root (/)",
+            device: stats.platform_system === "Windows" ? "C:\\" : "/dev/root",
+            used: stats.disk_used_gb,
+            capacity: stats.disk_total_gb
+          }
+        ]
+      : (isTestMode ? demoDisks : []);
 
   const used = displayDisks.reduce((sum, disk) => sum + disk.used, 0);
   const capacity = displayDisks.reduce((sum, disk) => sum + disk.capacity, 0);
 
-  const totalSentGb = (isLive && stats?.net_bytes_sent_mb) ? (stats.net_bytes_sent_mb / 1024) : current.sent;
-  const totalRecvGb = (isLive && stats?.net_bytes_recv_mb) ? (stats.net_bytes_recv_mb / 1024) : current.received;
+  const totalSentGb = !isTestMode
+    ? (liveTotals.sent || (stats?.net_bytes_sent_mb ? stats.net_bytes_sent_mb / 1024 : 0))
+    : current.sent;
+  const totalRecvGb = !isTestMode
+    ? (liveTotals.received || (stats?.net_bytes_recv_mb ? stats.net_bytes_recv_mb / 1024 : 0))
+    : current.received;
+  const networkOptions = isTestMode ? ["All", "eth0", "lo"] : ["All", ...liveInterfaces];
 
   return (
     <div className="xl:col-span-12">
@@ -85,16 +144,16 @@ export function SystemReports() {
             <span className="font-mono text-2xl font-semibold">{capacity > 0 ? Math.round(used / capacity * 100) : 0}%</span>
             <span className="text-xs text-muted-foreground">used</span>
           </div>
-          <div className="space-y-5">
+          <div className="max-h-56 space-y-5 overflow-y-auto pr-1">
             {displayDisks.map(disk => <div key={disk.name}>
               <div className="mb-1 flex justify-between gap-2 text-sm">
-                <span className="font-mono">{disk.name}</span>
-                <span className="text-muted-foreground">{disk.capacity > 0 ? (disk.used / disk.capacity * 100).toFixed(1) : 0}%</span>
+                <span className="truncate font-mono" title={disk.name}>{disk.name}</span>
+                <span className="shrink-0 text-muted-foreground">{disk.capacity > 0 ? (disk.used / disk.capacity * 100).toFixed(1) : 0}%</span>
               </div>
               <progress className="h-2 w-full overflow-hidden rounded-full [&::-webkit-progress-bar]:bg-secondary [&::-webkit-progress-value]:bg-chart-3 [&::-moz-progress-bar]:bg-chart-3" value={disk.used} max={disk.capacity} aria-label={`${disk.name} disk usage`} />
               <div className="mt-1 flex flex-wrap justify-between gap-1 text-xs text-muted-foreground">
-                <span>{disk.device}</span>
-                <span>{disk.used.toFixed(1)} / {disk.capacity.toFixed(1)} GB</span>
+                <span className="truncate" title={disk.device}>{disk.device}</span>
+                <span className="shrink-0">{disk.used.toFixed(1)} / {disk.capacity.toFixed(1)} GB</span>
               </div>
             </div>)}
           </div>
@@ -106,10 +165,8 @@ export function SystemReports() {
         <Panel title="Traffic" icon={Network} className="xl:col-span-5" action={
           <div className="flex items-center gap-1.5 text-xs">
             <label htmlFor="report-network" className="text-muted-foreground">Net:</label>
-            <select id="report-network" className={`${inputCls} h-8 w-20 px-2`} value={scope} onChange={event => { const value = event.target.value; if (value === "All" || value === "eth0" || value === "lo") setScope(value); }}>
-              <option>All</option>
-              <option>eth0</option>
-              <option>lo</option>
+            <select id="report-network" className={`${inputCls} h-8 w-24 px-2`} value={scope} onChange={event => { setScope(event.target.value); setLiveHistory([]); }}>
+              {networkOptions.map(opt => <option key={opt} value={opt}>{opt}</option>)}
             </select>
           </div>
         }>

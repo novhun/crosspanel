@@ -9,6 +9,7 @@ import psutil
 import platform
 import socket
 import datetime
+import time
 from app.db.database import get_db
 from app.models.settings import FirewallRule, SystemSetting
 from app.schemas.server_stats import (
@@ -147,6 +148,145 @@ async def set_target_os(payload: TargetOSUpdate):
 async def toggle_terminal():
     settings.TERMINAL_ENABLED = not settings.TERMINAL_ENABLED
     return {"success": True, "terminal_enabled": settings.TERMINAL_ENABLED}
+
+_io_prev_state: Dict[str, Any] = {
+    "ts": 0.0,
+    "net_by_nic": {},
+    "disk_read": 0,
+    "disk_write": 0,
+}
+
+@router.get("/io-stats")
+async def get_io_stats(nic: str = Query("All")):
+    now = time.monotonic()
+    prev_ts = _io_prev_state["ts"]
+    dt = max(now - prev_ts, 0.1) if prev_ts > 0 else 0.0
+
+    # Network counters per NIC
+    try:
+        per_nic = psutil.net_io_counters(pernic=True) or {}
+    except Exception:
+        per_nic = {}
+
+    interfaces = [
+        name for name, c in per_nic.items()
+        if not name.startswith("lo") and (c.bytes_sent > 0 or c.bytes_recv > 0)
+    ]
+    if not interfaces:
+        interfaces = list(per_nic.keys())
+
+    if nic != "All" and nic in per_nic:
+        c = per_nic[nic]
+        bytes_sent = c.bytes_sent
+        bytes_recv = c.bytes_recv
+    else:
+        bytes_sent = sum(c.bytes_sent for name, c in per_nic.items() if not name.startswith("lo")) if per_nic else 0
+        bytes_recv = sum(c.bytes_recv for name, c in per_nic.items() if not name.startswith("lo")) if per_nic else 0
+
+    prev_net = _io_prev_state["net_by_nic"].get(nic)
+    if dt > 0 and prev_net is not None:
+        upstream_kbps = round(max(0, bytes_sent - prev_net[0]) / 1024 / dt, 2)
+        downstream_kbps = round(max(0, bytes_recv - prev_net[1]) / 1024 / dt, 2)
+    else:
+        upstream_kbps = 0.0
+        downstream_kbps = 0.0
+    _io_prev_state["net_by_nic"][nic] = (bytes_sent, bytes_recv)
+
+    # Disk I/O counters
+    try:
+        disk_io = psutil.disk_io_counters()
+        read_bytes = disk_io.read_bytes if disk_io else 0
+        write_bytes = disk_io.write_bytes if disk_io else 0
+    except Exception:
+        read_bytes = 0
+        write_bytes = 0
+
+    if dt > 0 and prev_ts > 0:
+        read_mbps = round(max(0, read_bytes - _io_prev_state["disk_read"]) / (1024 * 1024) / dt, 2)
+        write_mbps = round(max(0, write_bytes - _io_prev_state["disk_write"]) / (1024 * 1024) / dt, 2)
+    else:
+        read_mbps = 0.0
+        write_mbps = 0.0
+
+    _io_prev_state["disk_read"] = read_bytes
+    _io_prev_state["disk_write"] = write_bytes
+    _io_prev_state["ts"] = now
+
+    # Mounted physical disk partitions (deduplicated & skipping virtual/simulator/recovery mounts)
+    disks = []
+    seen_devices = set()
+    is_mac = platform.system() == "Darwin"
+    try:
+        parts = psutil.disk_partitions(all=False)
+        if is_mac:
+            # On macOS APFS, "/" is the sealed OS snapshot and "/System/Volumes/Data" holds user data
+            # sharing the same container. Show a single clean "Root (/)" using Data volume stats if present.
+            data_part = next((p for p in parts if p.mountpoint == "/System/Volumes/Data"), None)
+            root_part = next((p for p in parts if p.mountpoint == "/"), None)
+            primary = data_part or root_part
+            if primary:
+                try:
+                    usage = psutil.disk_usage(primary.mountpoint)
+                    if usage.total > 0:
+                        seen_devices.add(primary.device)
+                        if root_part:
+                            seen_devices.add(root_part.device)
+                        disks.append({
+                            "name": "Root (/)",
+                            "device": primary.device,
+                            "used_gb": round(usage.used / (1024 ** 3), 2),
+                            "capacity_gb": round(usage.total / (1024 ** 3), 2),
+                        })
+                except Exception:
+                    pass
+
+        for part in parts:
+            mp = part.mountpoint
+            opts = set((part.opts or "").split(","))
+            if part.device in seen_devices:
+                continue
+            if is_mac:
+                if (
+                    mp == "/"
+                    or mp.startswith("/System/Volumes")
+                    or mp.startswith("/private/")
+                    or mp == "/Volumes/Recovery"
+                    or "ro" in opts
+                ):
+                    continue
+            else:
+                if (
+                    part.fstype in ("tmpfs", "devtmpfs", "squashfs", "overlay")
+                    or mp.startswith(("/snap", "/run/", "/dev", "/sys", "/proc", "/boot/efi"))
+                ):
+                    continue
+            try:
+                usage = psutil.disk_usage(mp)
+                if usage.total <= 0:
+                    continue
+                seen_devices.add(part.device)
+                label = "Root (/)" if mp == "/" else (mp.rsplit("/", 1)[-1] if mp.startswith("/Volumes/") else mp)
+                disks.append({
+                    "name": label or mp,
+                    "device": part.device,
+                    "used_gb": round(usage.used / (1024 ** 3), 2),
+                    "capacity_gb": round(usage.total / (1024 ** 3), 2),
+                })
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    return {
+        "upstream_kbps": upstream_kbps,
+        "downstream_kbps": downstream_kbps,
+        "sent_gb": round(bytes_sent / (1024 ** 3), 3),
+        "received_gb": round(bytes_recv / (1024 ** 3), 3),
+        "read_mbps": read_mbps,
+        "write_mbps": write_mbps,
+        "interfaces": sorted(interfaces),
+        "disks": disks,
+    }
 
 @router.get("/processes", response_model=List[ProcessInfo])
 async def list_system_processes(
@@ -434,3 +574,33 @@ async def get_system_logs(
         "logs": [line for _src, line in raw_lines],
         "entries": entries,
     }
+
+
+@router.get("/updates/check")
+async def check_panel_updates():
+    from app.services.update_service import UpdateService
+    return await asyncio.to_thread(UpdateService.check_for_updates)
+
+
+@router.post("/updates/apply")
+async def apply_panel_update():
+    from app.services.update_service import UpdateService
+    return await asyncio.to_thread(UpdateService.apply_update)
+
+
+@router.post("/restart")
+async def restart_panel_endpoint():
+    import sys
+    from pathlib import Path
+    backend_dir = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(backend_dir)
+    subprocess.Popen(
+        [sys.executable, "-m", "app.services.CLI.csp", "restart"],
+        cwd=str(backend_dir),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return {"success": True, "message": "CrossPanel restart initiated. Refresh the page in a few seconds."}

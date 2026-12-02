@@ -60,7 +60,7 @@ async def create_user(
         email=str(req.email).strip(),
         display_name=req.display_name or req.username.strip(),
         password_hash=AuthService.hash_password(req.password),
-        role=req.role if req.role in ["Administrator", "Operator", "Developer", "Viewer"] else "Operator",
+        role=req.role if req.role in ["Superadmin", "Administrator", "Operator", "Developer", "Viewer"] else "Operator",
         status=req.status if req.status in ["active", "disabled"] else "active",
         created_at=datetime.utcnow()
     )

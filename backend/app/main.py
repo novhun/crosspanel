@@ -16,7 +16,8 @@ from app.controllers import (
     docker_controller,
     auth_controller,
     user_controller,
-    ftp_controller
+    ftp_controller,
+    task_controller,
 )
 
 @asynccontextmanager
@@ -62,6 +63,7 @@ app.include_router(docker_controller.router, prefix=settings.API_PREFIX)
 app.include_router(auth_controller.router, prefix=settings.API_PREFIX)
 app.include_router(user_controller.router, prefix=settings.API_PREFIX)
 app.include_router(ftp_controller.router, prefix=settings.API_PREFIX)
+app.include_router(task_controller.router, prefix=settings.API_PREFIX)
 
 @app.get("/")
 async def root():

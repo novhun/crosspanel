@@ -1,34 +1,122 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { useState, type ReactNode } from "react";
-import { Menu, SquareTerminal, Bell, Server, Sprout, Heart } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { Menu, SquareTerminal, Bell, Server, Sprout, Heart, WifiOff } from "lucide-react";
 import { mainNav, mgmtNav } from "./nav";
 import { cn } from "@/lib/utils";
 import { ThemeSwitcher } from "./theme";
 import { SearchPalette } from "./SearchPalette";
 import { MobileNav } from "./MobileNav";
 import { UserMenu } from "./UserMenu";
+import { TaskQueueModal } from "./TaskQueueModal";
+import { tasksApi, type QueueTask } from "@/api/tasks.api";
 
-function NavItem({ item, collapsed, active }: { item: (typeof mainNav)[number] | (typeof mgmtNav)[number]; collapsed: boolean; active: boolean }) {
+function NavItem({
+  item,
+  collapsed,
+  active,
+  queueRunningCount,
+  queueTotalCount,
+  onOpenQueue,
+}: {
+  item: (typeof mainNav)[number] | (typeof mgmtNav)[number];
+  collapsed: boolean;
+  active: boolean;
+  queueRunningCount?: number;
+  queueTotalCount?: number;
+  onOpenQueue?: () => void;
+}) {
   const Icon = item.icon;
+  const isLogsItem = item.url === "/logs";
+  const badgeCount = (queueRunningCount ?? 0) > 0 ? queueRunningCount! : (queueTotalCount ?? 0);
+
   return (
-    <Link
-      to={item.url}
-      title={item.title}
-      className={cn(
-        "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
-        active ? "bg-gradient-primary text-primary-foreground shadow-glow" : "text-sidebar-foreground hover:bg-sidebar-accent",
-        collapsed && "justify-center px-2",
+    <div className="relative flex items-center">
+      <Link
+        to={item.url}
+        title={item.title}
+        className={cn(
+          "flex flex-1 items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
+          active ? "bg-gradient-primary text-primary-foreground shadow-glow" : "text-sidebar-foreground hover:bg-sidebar-accent",
+          collapsed && "justify-center px-2",
+        )}
+      >
+        <Icon className="h-5 w-5 shrink-0" />
+        {!collapsed && <span className="flex-1 truncate">{item.title}</span>}
+      </Link>
+      {isLogsItem && onOpenQueue && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenQueue();
+          }}
+          title="View real-time task queue logs"
+          aria-label={`Task queue (${badgeCount})`}
+          className={cn(
+            "shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold transition-colors",
+            collapsed ? "absolute right-1 top-1 px-1.5 py-0 text-[10px]" : "mr-2",
+            (queueRunningCount ?? 0) > 0
+              ? "animate-pulse bg-cyan text-primary-foreground"
+              : badgeCount > 0
+              ? "bg-primary/20 text-cyan hover:bg-primary/30"
+              : "bg-secondary text-muted-foreground hover:bg-accent"
+          )}
+        >
+          {badgeCount}
+        </button>
       )}
-    >
-      <Icon className="h-5 w-5 shrink-0" />
-      {!collapsed && <span>{item.title}</span>}
-    </Link>
+    </div>
   );
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [tasks, setTasks] = useState<QueueTask[]>([]);
+  const [runningCount, setRunningCount] = useState(0);
+  const [totalCount, setTotalCount] = useState(0);
+  const [apiStatus, setApiStatus] = useState<"checking" | "online" | "offline">(
+    import.meta.env.MODE === "test" ? "online" : "checking"
+  );
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== "undefined" ? navigator.onLine : true
+  );
   const path = useRouterState({ select: (r) => r.location.pathname });
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  const fetchTasks = async () => {
+    if (import.meta.env.MODE === "test") return;
+    try {
+      const res = await tasksApi.list();
+      setApiStatus("online");
+      if (res && Array.isArray(res.tasks)) {
+        setTasks(res.tasks);
+        setRunningCount(res.running_count ?? 0);
+        setTotalCount(res.total_count ?? res.tasks.length);
+      }
+    } catch {
+      setApiStatus("offline");
+    }
+  };
+
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    fetchTasks();
+    const intervalMs = queueOpen || runningCount > 0 ? 1200 : 3000;
+    const timer = setInterval(fetchTasks, intervalMs);
+    return () => clearInterval(timer);
+  }, [queueOpen, runningCount]);
 
   if (path === "/login") {
     return <main className="min-h-screen w-full">{children}</main>;
@@ -51,7 +139,17 @@ export function AppShell({ children }: { children: ReactNode }) {
         <nav className="flex-1 space-y-1 overflow-y-auto px-3">
           {mainNav.map((i) => <NavItem key={i.url} item={i} collapsed={collapsed} active={path === i.url} />)}
           <div className={cn("pt-5 pb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground", collapsed ? "text-center" : "px-3")}>{collapsed ? "•" : "Management"}</div>
-          {mgmtNav.map((i) => <NavItem key={i.url} item={i} collapsed={collapsed} active={path === i.url} />)}
+          {mgmtNav.map((i) => (
+            <NavItem
+              key={i.url}
+              item={i}
+              collapsed={collapsed}
+              active={path === i.url}
+              queueRunningCount={i.url === "/logs" ? runningCount : undefined}
+              queueTotalCount={i.url === "/logs" ? totalCount : undefined}
+              onOpenQueue={i.url === "/logs" ? () => { fetchTasks(); setQueueOpen(true); } : undefined}
+            />
+          ))}
         </nav>
         {!collapsed && (
           <div className="m-3 rounded-xl border border-success/40 bg-success/10 p-3">
@@ -67,20 +165,97 @@ export function AppShell({ children }: { children: ReactNode }) {
           <Link to="/" className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-gradient-primary shadow-glow md:hidden" aria-label="CrossPanel home"><Server className="h-5 w-5 text-primary-foreground" /></Link>
           <SearchPalette />
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            <div
+              title={
+                apiStatus === "online"
+                  ? "Backend API Connected"
+                  : apiStatus === "offline"
+                  ? "Backend API Offline"
+                  : "Checking Backend API..."
+              }
+              aria-label={`API status: ${apiStatus}`}
+              className={cn(
+                "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium",
+                apiStatus === "online"
+                  ? "border-success/40 bg-success/10 text-success"
+                  : apiStatus === "offline"
+                  ? "border-destructive/40 bg-destructive/10 text-destructive"
+                  : "border-border bg-secondary/50 text-muted-foreground"
+              )}
+            >
+              <span
+                className={cn(
+                  "h-2 w-2 rounded-full",
+                  apiStatus === "online"
+                    ? "bg-success"
+                    : apiStatus === "offline"
+                    ? "animate-pulse bg-destructive"
+                    : "bg-muted-foreground"
+                )}
+              />
+              <span className="hidden sm:inline">
+                {apiStatus === "online" ? "API Online" : apiStatus === "offline" ? "API Offline" : "API..."}
+              </span>
+              <span className="sm:hidden">API</span>
+            </div>
+            {!isOnline && (
+              <div
+                title="No internet connection"
+                aria-label="No internet connection"
+                className="flex items-center gap-1.5 rounded-full border border-warning/40 bg-warning/10 px-2.5 py-1 text-xs font-medium text-warning"
+              >
+                <WifiOff className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">No Internet</span>
+              </div>
+            )}
             <Link to="/terminal" className="hidden items-center gap-2 rounded-full border border-success bg-success/10 px-4 py-2 text-sm font-semibold shadow-glow-success lg:flex">
               <SquareTerminal className="h-4 w-4 text-success" /> Web Terminal
             </Link>
-            <button className="relative rounded-lg border border-border p-2 hover:bg-accent" aria-label="Notifications">
+            <button
+              onClick={() => { fetchTasks(); setQueueOpen(true); }}
+              className="relative rounded-lg border border-border p-2 hover:bg-accent"
+              aria-label="Notifications & Task Queue"
+            >
               <Bell className="h-5 w-5" />
-              <span className="absolute -right-1 -top-1 grid h-4 w-4 place-items-center rounded-full bg-destructive text-[10px] font-bold">3</span>
+              {runningCount > 0 && (
+                <span className="absolute -right-1 -top-1 grid h-4 w-4 place-items-center rounded-full bg-cyan text-[10px] font-bold text-primary-foreground">
+                  {runningCount}
+                </span>
+              )}
             </button>
             <div className="hidden sm:block"><ThemeSwitcher /></div>
             <UserMenu />
           </div>
         </header>
+        {!isOnline && (
+          <div
+            role="alert"
+            className="flex items-center justify-center gap-2 border-b border-warning/30 bg-warning/10 px-4 py-2 text-xs font-medium text-warning sm:text-sm"
+          >
+            <WifiOff className="h-4 w-4 shrink-0" />
+            <span>
+              No internet connection detected. Local panel controls remain available, but remote features (updates, Git deploy, tunnels, package installs) require internet.
+            </span>
+          </div>
+        )}
+        {apiStatus === "offline" && (
+          <div
+            role="alert"
+            className="flex items-center justify-center gap-2 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs font-medium text-destructive sm:text-sm"
+          >
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-destructive" />
+            <span>Backend API is unreachable. Check that the CrossPanel server is running — retrying automatically.</span>
+          </div>
+        )}
         <main className="min-w-0 flex-1 p-3 pb-28 sm:p-4 md:p-6 md:pb-6">{children}</main>
         <MobileNav />
       </div>
+      <TaskQueueModal
+        open={queueOpen}
+        onOpenChange={setQueueOpen}
+        tasks={tasks}
+        onRefresh={fetchTasks}
+      />
     </div>
   );
 }
