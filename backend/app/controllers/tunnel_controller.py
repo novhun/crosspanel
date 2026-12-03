@@ -88,6 +88,10 @@ async def install_tunnel_client(provider: str):
     if not pkg_key:
         raise HTTPException(status_code=400, detail=f"Unsupported tunnel provider '{provider}'.")
     res = await PackageManagerService.install_package(pkg_key)
+    if not res.get("success") or not res.get("installed"):
+        fb = await TunnelService.install_client_binary(pkg_key)
+        if fb.get("success"):
+            res = {**res, **fb, "installed": True}
     clients = await TunnelService.get_clients_status()
     return {**res, "clients": clients}
 
@@ -105,6 +109,7 @@ async def uninstall_tunnel_client(provider: str):
     pkg_key = key_map.get(provider.strip().lower())
     if not pkg_key:
         raise HTTPException(status_code=400, detail=f"Unsupported tunnel provider '{provider}'.")
+    TunnelService.uninstall_managed_binary(pkg_key)
     res = await PackageManagerService.uninstall_package(pkg_key)
     clients = await TunnelService.get_clients_status()
     return {**res, "clients": clients}

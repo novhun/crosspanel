@@ -891,7 +891,7 @@ function NewDeploymentTab({
                     : "border-border bg-secondary/40 text-muted-foreground hover:bg-accent"
                 )}
               >
-                <span>Native Process (No Docker)</span>
+                <span>Native Process</span>
               </button>
               <button
                 type="button"

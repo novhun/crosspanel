@@ -124,7 +124,7 @@ export function AppVersionActions({
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              <Cpu className="h-3 w-3" /> Native{nativeInstalled ? " ✓" : " (No Docker)"}
+              <Cpu className="h-3 w-3" /> Native{nativeInstalled ? " ✓" : ""}
             </button>
             <button
               type="button"

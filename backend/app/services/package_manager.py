@@ -548,7 +548,9 @@ class PackageManagerService:
             ":/usr/local/share/dotnet:/usr/share/dotnet"
             f":{os.path.expanduser('~/.dotnet')}:{os.path.expanduser('~/.bun/bin')}:{os.path.expanduser('~/.deno/bin')}:{os.path.expanduser('~/.cargo/bin')}"
         )
-        search_path = os.environ.get("PATH", "") + extra
+        managed_bin = os.path.join(settings.DATA_DIR, "bin")
+        local_bin = os.path.expanduser("~/.local/bin")
+        search_path = f"{managed_bin}{os.pathsep}{local_bin}{os.pathsep}" + os.environ.get("PATH", "") + extra
         for name in names:
             hit = shutil.which(name, path=search_path)
             if hit:
@@ -993,10 +995,10 @@ class PackageManagerService:
                     "message": "Homebrew is not installed on macOS. Install Homebrew and run the command in Terminal.",
                 }
             brew_pkg = spec.get("brew_pkg", "")
-            inner_cmd = install_cmd
+            inner_cmd = install_cmd.replace("brew ", f'"{brew_bin}" ')
             if not spec.get("serverless") and not spec.get("brew_cask") and brew_pkg:
-                inner_cmd += f" && (brew services start {brew_pkg} 2>/dev/null || true)"
-            res = await cls.run_privileged(inner_cmd, display_cmd=inner_cmd)
+                inner_cmd += f' && ("{brew_bin}" services start {brew_pkg} 2>/dev/null || true)'
+            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd)
         else:
             res = await cls.run_privileged(install_cmd, display_cmd=install_cmd)
 

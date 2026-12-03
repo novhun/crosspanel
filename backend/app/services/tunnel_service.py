@@ -727,9 +727,10 @@ class TunnelService:
                 cmd = [docker_bin, "run", "-d", "--name", container_name, "--add-host=host.docker.internal:host-gateway"]
                 if auth_token:
                     cmd.extend(["-e", f"NGROK_AUTHTOKEN={auth_token}"])
-                cmd.extend(["ngrok/ngrok:latest", "http", docker_target.replace("http://", "")])
+                cmd.extend(["ngrok/ngrok:latest", "http", docker_target.replace("http://", ""), "--log=stdout", "--log-format=logfmt"])
                 if clean_domain:
-                    cmd.append(f"--domain={clean_domain}")
+                    url_val = clean_domain if clean_domain.startswith("http") else f"https://{clean_domain}"
+                    cmd.append(f"--url={url_val}")
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -831,9 +832,10 @@ class TunnelService:
                     env["NGROK_AUTHTOKEN"] = auth_token
 
                 target_arg = f"{protocol.lower()}://{local_host}:{local_port}" if protocol == "HTTPS" else f"{local_host}:{local_port}"
-                cmd = [bin_path, "http", target_arg, "--log=stdout"]
+                cmd = [bin_path, "http", target_arg, "--log=stdout", "--log-format=logfmt"]
                 if clean_domain:
-                    cmd.append(f"--domain={clean_domain}")
+                    url_val = clean_domain if clean_domain.startswith("http") else f"https://{clean_domain}"
+                    cmd.append(f"--url={url_val}")
 
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -851,7 +853,8 @@ class TunnelService:
                         cls._pump_stream(tunnel_key, proc.stdout, secrets_mask, url_fut, r"url=(https://[^\s]+)")
                     )
 
-                # Wait for stdout URL or poll Ngrok's local agent API on :4040
+                # Wait for stdout URL or poll Ngrok's local agent API (4040..4043)
+                got_live_url = False
                 for _ in range(12):
                     if url_fut.done():
                         res_val = url_fut.result()
@@ -859,26 +862,48 @@ class TunnelService:
                         break
                     if proc.returncode is not None:
                         break
-                    try:
-                        async with httpx.AsyncClient(timeout=1.5) as client:
-                            resp = await client.get("http://127.0.0.1:4040/api/tunnels")
-                            if resp.status_code == 200:
-                                tunnels_data = (resp.json() or {}).get("tunnels") or []
-                                https_tunnels = [t for t in tunnels_data if str(t.get("public_url", "")).startswith("https://")]
-                                picked = https_tunnels[0] if https_tunnels else (tunnels_data[0] if tunnels_data else None)
-                                if picked and picked.get("public_url"):
-                                    remote_url = picked["public_url"]
-                                    break
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.6)
+                    cur_logs = cls.read_logs(tunnel_key, tail=30)
+                    if "ERR_NGROK_" in cur_logs or "authentication failed" in cur_logs.lower():
+                        break
+                    for web_port in (4040, 4041, 4042, 4043):
+                        try:
+                            async with httpx.AsyncClient(timeout=1.0) as client:
+                                resp = await client.get(f"http://127.0.0.1:{web_port}/api/tunnels")
+                                if resp.status_code == 200:
+                                    tunnels_data = (resp.json() or {}).get("tunnels") or []
+                                    https_tunnels = [t for t in tunnels_data if str(t.get("public_url", "")).startswith("https://")]
+                                    picked = https_tunnels[0] if https_tunnels else (tunnels_data[0] if tunnels_data else None)
+                                    if picked and picked.get("public_url"):
+                                        remote_url = picked["public_url"]
+                                        got_live_url = True
+                                        break
+                        except Exception:
+                            pass
+                    if got_live_url:
+                        break
+                    await asyncio.sleep(0.55)
 
-                if proc.returncode is not None and proc.returncode != 0:
-                    tail = cls.read_logs(tunnel_key, tail=25)
-                    raise TunnelProvisionError(
-                        f"ngrok exited unexpectedly (code {proc.returncode}). Verify your Ngrok authtoken.\n{tail}",
-                        status_code=400,
-                    )
+                if proc.returncode is not None:
+                    log_task = cls._log_tasks.get(tunnel_key)
+                    if log_task and not log_task.done():
+                        try:
+                            await asyncio.wait_for(asyncio.shield(log_task), timeout=1.0)
+                        except Exception:
+                            pass
+                    if proc.returncode != 0:
+                        tail = cls.read_logs(tunnel_key, tail=25)
+                        raise TunnelProvisionError(
+                            f"ngrok exited unexpectedly (code {proc.returncode}).\n{tail}",
+                            status_code=400,
+                        )
+                else:
+                    cur_logs = cls.read_logs(tunnel_key, tail=25)
+                    if "ERR_NGROK_" in cur_logs or "authentication failed" in cur_logs.lower():
+                        await cls.stop_tunnel(tunnel_key, pid=pid)
+                        raise TunnelProvisionError(
+                            f"ngrok failed to connect:\n{cur_logs}",
+                            status_code=400,
+                        )
 
         if not remote_url:
             remote_url = (
@@ -1057,6 +1082,142 @@ class TunnelService:
             "pid": rec.pid,
             "created_at": rec.created_at.isoformat() if rec.created_at else None,
         }
+
+    @classmethod
+    async def install_client_binary(cls, pkg_key: str) -> Dict[str, Any]:
+        """Fallback standalone installer placing official static binary in DATA_DIR/bin without root."""
+        import io
+        import platform
+        import stat
+        import tarfile
+        import zipfile
+
+        key = pkg_key.strip().lower()
+        os_name = get_os_type()
+        machine = platform.machine().lower()
+        is_arm = "arm" in machine or "aarch64" in machine
+        arch_eq = "arm64" if is_arm else "amd64"
+
+        bin_dir = os.path.join(settings.DATA_DIR, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        ext = ".exe" if os_name == "windows" else ""
+
+        try:
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+                if key == "ngrok":
+                    plat = "darwin" if os_name == "darwin" else ("windows" if os_name == "windows" else "linux")
+                    suffix = "zip" if plat in ("darwin", "windows") else "tgz"
+                    url = f"https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-{plat}-{arch_eq}.{suffix}"
+                    resp = await client.get(url)
+                    if resp.status_code >= 400:
+                        return {"success": False, "message": f"Failed to download ngrok binary (HTTP {resp.status_code})."}
+                    target_path = os.path.join(bin_dir, f"ngrok{ext}")
+                    if suffix == "zip":
+                        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                            for member in zf.namelist():
+                                if os.path.basename(member).lower() in ("ngrok", "ngrok.exe"):
+                                    with open(target_path, "wb") as out_f:
+                                        out_f.write(zf.read(member))
+                                    break
+                    else:
+                        with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
+                            for m in tf.getmembers():
+                                if m.isfile() and os.path.basename(m.name) == "ngrok":
+                                    fobj = tf.extractfile(m)
+                                    if fobj:
+                                        with open(target_path, "wb") as out_f:
+                                            out_f.write(fobj.read())
+                                    break
+                    if os_name != "windows" and os.path.isfile(target_path):
+                        os.chmod(target_path, os.stat(target_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    return {"success": os.path.isfile(target_path), "binary_path": target_path, "message": f"Installed standalone ngrok into {target_path}"}
+
+                if key == "cloudflared":
+                    if os_name == "darwin":
+                        url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{arch_eq}.tgz"
+                        resp = await client.get(url)
+                        if resp.status_code >= 400:
+                            return {"success": False, "message": f"Failed to download cloudflared (HTTP {resp.status_code})."}
+                        target_path = os.path.join(bin_dir, "cloudflared")
+                        with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
+                            for m in tf.getmembers():
+                                if m.isfile() and os.path.basename(m.name) == "cloudflared":
+                                    fobj = tf.extractfile(m)
+                                    if fobj:
+                                        with open(target_path, "wb") as out_f:
+                                            out_f.write(fobj.read())
+                                    break
+                    else:
+                        plat = "windows" if os_name == "windows" else "linux"
+                        url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-{plat}-{arch_eq}{ext}"
+                        resp = await client.get(url)
+                        if resp.status_code >= 400:
+                            return {"success": False, "message": f"Failed to download cloudflared (HTTP {resp.status_code})."}
+                        target_path = os.path.join(bin_dir, f"cloudflared{ext}")
+                        with open(target_path, "wb") as out_f:
+                            out_f.write(resp.content)
+                    if os_name != "windows" and os.path.isfile(target_path):
+                        os.chmod(target_path, os.stat(target_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    return {"success": os.path.isfile(target_path), "binary_path": target_path, "message": f"Installed standalone cloudflared into {target_path}"}
+
+                if key in ("frps", "frpc"):
+                    ver = "0.61.1"
+                    try:
+                        r_rel = await client.get("https://api.github.com/repos/fatedier/frp/releases/latest", timeout=8.0)
+                        if r_rel.status_code == 200:
+                            tag = str((r_rel.json() or {}).get("tag_name") or "").lstrip("v")
+                            if tag:
+                                ver = tag
+                    except Exception:
+                        pass
+                    plat = "darwin" if os_name == "darwin" else ("windows" if os_name == "windows" else "linux")
+                    suffix = "zip" if plat == "windows" else "tar.gz"
+                    url = f"https://github.com/fatedier/frp/releases/download/v{ver}/frp_{ver}_{plat}_{arch_eq}.{suffix}"
+                    resp = await client.get(url)
+                    if resp.status_code >= 400:
+                        return {"success": False, "message": f"Failed to download FRP v{ver} (HTTP {resp.status_code})."}
+                    installed_paths = []
+                    if suffix == "zip":
+                        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                            for member in zf.namelist():
+                                bname = os.path.basename(member).lower()
+                                if bname in ("frps.exe", "frpc.exe"):
+                                    tp = os.path.join(bin_dir, bname)
+                                    with open(tp, "wb") as out_f:
+                                        out_f.write(zf.read(member))
+                                    installed_paths.append(tp)
+                    else:
+                        with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
+                            for m in tf.getmembers():
+                                bname = os.path.basename(m.name)
+                                if m.isfile() and bname in ("frps", "frpc"):
+                                    fobj = tf.extractfile(m)
+                                    if fobj:
+                                        tp = os.path.join(bin_dir, bname)
+                                        with open(tp, "wb") as out_f:
+                                            out_f.write(fobj.read())
+                                        os.chmod(tp, os.stat(tp).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                                        installed_paths.append(tp)
+                    return {
+                        "success": bool(installed_paths),
+                        "binary_path": installed_paths[0] if installed_paths else None,
+                        "message": f"Installed FRP v{ver} binaries ({', '.join(installed_paths)})",
+                    }
+        except Exception as exc:
+            return {"success": False, "message": f"Standalone installer failed: {exc}"}
+
+        return {"success": False, "message": f"No standalone installer for '{key}'."}
+
+    @classmethod
+    def uninstall_managed_binary(cls, pkg_key: str) -> None:
+        bin_dir = os.path.join(settings.DATA_DIR, "bin")
+        for cand in (pkg_key, f"{pkg_key}.exe"):
+            p = os.path.join(bin_dir, cand)
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
 
     # Backwards-compatible helper signatures used by legacy callers
     @classmethod

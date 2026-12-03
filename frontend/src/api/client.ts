@@ -1,9 +1,46 @@
 import { ApiError } from "@/types/api.types";
 
-const BASE_URL = (import.meta.env.VITE_API_URL as string) || "/api";
+const BASE_URL = (import.meta.env["VITE_API_URL"] as string) || "/api";
 
 interface RequestOptions extends RequestInit {
-  timeoutMs?: number;
+  timeoutMs?: number | undefined;
+}
+
+function extractErrorMessage(errorDetail: unknown, fallback: string): string {
+  if (typeof errorDetail === "string" && errorDetail.trim()) {
+    return errorDetail.trim();
+  }
+  if (errorDetail && typeof errorDetail === "object") {
+    const obj = errorDetail as Record<string, unknown>;
+    const detail = obj["detail"];
+    if (typeof detail === "string" && detail.trim()) {
+      return detail.trim();
+    }
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      const inner = detail as Record<string, unknown>;
+      if (typeof inner["message"] === "string" && inner["message"].trim()) {
+        return inner["message"].trim();
+      }
+      if (typeof inner["detail"] === "string" && inner["detail"].trim()) {
+        return inner["detail"].trim();
+      }
+    }
+    if (Array.isArray(detail) && detail.length > 0) {
+      return detail
+        .map((item: unknown) => {
+          if (item && typeof item === "object" && "msg" in item) {
+            return String((item as Record<string, unknown>)["msg"]);
+          }
+          return JSON.stringify(item);
+        })
+        .join("; ");
+    }
+    const msg = obj["message"];
+    if (typeof msg === "string" && msg.trim()) {
+      return msg.trim();
+    }
+  }
+  return fallback;
 }
 
 async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
@@ -55,7 +92,10 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
 
       const error: ApiError = {
         status: response.status,
-        message: response.statusText || `Request failed with status ${response.status}`,
+        message: extractErrorMessage(
+          errorDetail,
+          response.statusText || `Request failed with status ${response.status}`
+        ),
         detail: errorDetail,
       };
       throw error;
@@ -85,14 +125,14 @@ export const apiClient = {
   post: <T>(endpoint: string, body?: unknown, options?: RequestOptions) =>
     request<T>(endpoint, {
       method: "POST",
-      body: body ? JSON.stringify(body) : undefined,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       ...options,
     }),
 
   put: <T>(endpoint: string, body?: unknown, options?: RequestOptions) =>
     request<T>(endpoint, {
       method: "PUT",
-      body: body ? JSON.stringify(body) : undefined,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       ...options,
     }),
 

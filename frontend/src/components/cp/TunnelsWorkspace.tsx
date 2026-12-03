@@ -226,6 +226,7 @@ export function TunnelsWorkspace() {
   const [form, setForm] = useState<TunnelDraft>();
   const [editing, setEditing] = useState<number>();
   const [saving, setSaving] = useState(false);
+  const [installingClient, setInstallingClient] = useState(false);
   const [busyTunnelId, setBusyTunnelId] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [removing, setRemoving] = useState<Tunnel>();
@@ -515,6 +516,195 @@ export function TunnelsWorkspace() {
     if (provider === "FRP") return installed.frpc;
     return installed[provider];
   };
+
+  const clientBinaryName = (provider: Provider): "cloudflared" | "ngrok" | "frpc" => {
+    if (provider === "FRP") return "frpc";
+    if (provider === "Ngrok") return "ngrok";
+    return "cloudflared";
+  };
+
+  async function handleInlineInstallClient(provider: Provider) {
+    const apiKey = provider === "FRP" ? "frpc" : provider === "Ngrok" ? "ngrok" : "cloudflare";
+    setInstallingClient(true);
+    setError("");
+    try {
+      const res = await tunnelApi.installClient(apiKey);
+      await loadAll(true);
+      if (res.success) {
+        toast.success(res.message || `${clientBinaryName(provider)} installed successfully`);
+      } else {
+        setError(res.message || `Failed to install ${clientBinaryName(provider)}`);
+      }
+    } catch (err: any) {
+      setError(err?.message || `Failed to install ${clientBinaryName(provider)}`);
+    } finally {
+      setInstallingClient(false);
+    }
+  }
+
+  async function submitTunnelForm(startNow: boolean) {
+    if (!form) return;
+    const issue = validateTunnel(form, tunnels, editing);
+    if (issue) {
+      setError(issue);
+      return;
+    }
+    if (
+      !isTestMode &&
+      form.connectMode === "auto_cloud" &&
+      !form.cloudConnectionId &&
+      !(form.provider === "FRP" && form.frpAdminId)
+    ) {
+      setError(
+        form.provider === "FRP"
+          ? "Select an FRP Admin server or a Cloud Connect FRP profile."
+          : `Select or Quick Connect a ${form.provider} API profile from Cloud Connect.`
+      );
+      return;
+    }
+
+    const cleanDomain = form.domain.trim().toLowerCase();
+    const cleanHost = form.host.trim();
+    const values = { ...form, domain: cleanDomain, host: cleanHost };
+
+    if (!isTestMode) {
+      setSaving(true);
+      setError("");
+      try {
+        if (editing === undefined) {
+          const tunnelName =
+            values.name?.trim() ||
+            cleanDomain ||
+            `${apiTypeFromProvider(values.provider)}-${values.port}`;
+          const created = await tunnelApi.create({
+            name: tunnelName,
+            tunnel_type: apiTypeFromProvider(values.provider),
+            local_port: Number(values.port),
+            local_host: cleanHost,
+            protocol: values.protocol,
+            connect_mode: values.connectMode || "manual",
+            manual_mode: values.manualMode || "quick",
+            cloud_connection_id: values.cloudConnectionId ?? null,
+            cloud_account_id: values.cloudAccountId || "",
+            cloud_zone_id: values.cloudZoneId || "",
+            cloud_tunnel_id: values.cloudTunnelId || "",
+            custom_domain: cleanDomain,
+            ...(values.authToken?.trim() ? { auth_token: values.authToken.trim() } : {}),
+            ...(values.provider === "FRP"
+              ? {
+                  frp_admin_id: values.frpAdminId ?? null,
+                  frp_server_addr: values.frpServerAddr || "127.0.0.1",
+                  frp_server_port: Number(values.frpServerPort || 7000),
+                  frp_protocol: values.frpProtocol || "tcp",
+                  frp_remote_port: values.frpRemotePort ? Number(values.frpRemotePort) : null,
+                  frp_subdomain: values.frpSubdomain || "",
+                  ...(values.frpSecretKey?.trim() ? { frp_secret_key: values.frpSecretKey.trim() } : {}),
+                  frp_use_encryption: values.frpUseEncryption !== false,
+                  frp_use_compression: values.frpUseCompression !== false,
+                  frp_custom_toml: values.frpCustomToml || "",
+                }
+              : {}),
+            execution_mode: values.executionMode || "native",
+            https_enabled: values.https,
+            websocket: values.websocket,
+            auto_start: values.auto,
+            timeout: Number(values.timeout),
+            start_now: startNow,
+          });
+          await loadAll(true);
+          broadcastSync("tunnel", "created");
+          setForm(undefined);
+          record(
+            created.tunnel?.remote_url || tunnelName,
+            startNow
+              ? `Tunnel connected (${values.connectMode === "auto_cloud" ? "Auto Cloud" : "Manual"})`
+              : "Tunnel saved offline (ready to start after client install)"
+          );
+        } else {
+          const tokenToSend =
+            values.connectMode === "manual" && values.manualMode === "quick" && values.provider !== "FRP"
+              ? ""
+              : values.authToken?.trim() || undefined;
+          await tunnelApi.update(String(editing), {
+            name:
+              values.name?.trim() ||
+              cleanDomain ||
+              `${apiTypeFromProvider(values.provider)}-${values.port}`,
+            tunnel_type: apiTypeFromProvider(values.provider),
+            local_port: Number(values.port),
+            local_host: cleanHost,
+            protocol: values.protocol,
+            connect_mode: values.connectMode || "manual",
+            manual_mode: values.manualMode || "quick",
+            cloud_connection_id: values.cloudConnectionId ?? null,
+            cloud_account_id: values.cloudAccountId || "",
+            cloud_zone_id: values.cloudZoneId || "",
+            cloud_tunnel_id: values.cloudTunnelId || "",
+            custom_domain: cleanDomain,
+            ...(tokenToSend !== undefined ? { auth_token: tokenToSend } : {}),
+            ...(values.provider === "FRP"
+              ? {
+                  frp_admin_id: values.frpAdminId ?? null,
+                  frp_server_addr: values.frpServerAddr || "127.0.0.1",
+                  frp_server_port: Number(values.frpServerPort || 7000),
+                  frp_protocol: values.frpProtocol || "tcp",
+                  frp_remote_port: values.frpRemotePort ? Number(values.frpRemotePort) : null,
+                  frp_subdomain: values.frpSubdomain || "",
+                  ...(values.frpSecretKey?.trim() ? { frp_secret_key: values.frpSecretKey.trim() } : {}),
+                  frp_use_encryption: values.frpUseEncryption !== false,
+                  frp_use_compression: values.frpUseCompression !== false,
+                  frp_custom_toml: values.frpCustomToml || "",
+                }
+              : {}),
+            execution_mode: values.executionMode || "native",
+            https_enabled: values.https,
+            websocket: values.websocket,
+            auto_start: values.auto,
+            timeout: Number(values.timeout),
+          });
+          await loadAll(true);
+          broadcastSync("tunnel", "updated");
+          setForm(undefined);
+          record(cleanDomain || values.name || `tunnel-${editing}`, "Tunnel settings saved");
+        }
+      } catch (err: any) {
+        const msg = (err?.detail as any)?.detail || err?.message || "Failed to save tunnel";
+        setError(typeof msg === "string" ? msg : JSON.stringify(msg));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
+    // Test mode: offline React state update
+    setTunnels((current) =>
+      editing === undefined
+        ? [
+            ...current,
+            {
+              ...values,
+              domain:
+                cleanDomain ||
+                (values.provider === "FRP"
+                  ? `${values.frpProtocol || "tcp"}://${values.frpServerAddr || "127.0.0.1"}:${values.frpRemotePort || values.port}`
+                  : `${values.provider.toLowerCase()}-${values.port}.local`),
+              id: Math.max(0, ...current.map((t) => t.id)) + 1,
+              running: false,
+            },
+          ]
+        : current.map((tunnel) =>
+            tunnel.id === editing
+              ? {
+                  ...tunnel,
+                  ...values,
+                  running: tunnel.provider === values.provider ? tunnel.running : false,
+                }
+              : tunnel
+          )
+    );
+    setForm(undefined);
+    record(cleanDomain || values.host, editing === undefined ? "Tunnel created" : "Tunnel settings saved");
+  }
 
   const visible = tunnels.filter(
     (tunnel) =>
@@ -1860,180 +2050,64 @@ export function TunnelsWorkspace() {
                 </p>
               </TabsContent>
 
+              {!isTestMode && (form.executionMode || "native") === "native" && !isClientInstalled(form.provider) && (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-warning/40 bg-warning/10 p-3 text-xs">
+                  <div className="flex items-start gap-2 text-warning">
+                    <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                    <div>
+                      <p className="font-semibold text-foreground">
+                        {clientBinaryName(form.provider)} client is not installed yet
+                      </p>
+                      <p className="text-muted-foreground">
+                        Install <span className="font-mono">{clientBinaryName(form.provider)}</span> now to start immediately, or save offline and start later.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={installingClient}
+                      onClick={() => handleInlineInstallClient(form.provider)}
+                    >
+                      {installingClient ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />}
+                      Install {clientBinaryName(form.provider)} Now
+                    </Button>
+                    {dockerAvailable && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setForm({ ...form, executionMode: "docker" })}
+                      >
+                        Use Docker
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {error && (
                 <p role="alert" className="mt-4 text-sm text-destructive">
                   {error}
                 </p>
               )}
 
-              <div className="mt-6 flex justify-end gap-2 border-t border-border pt-4">
+              <div className="mt-6 flex flex-wrap justify-end gap-2 border-t border-border pt-4">
                 <Button variant="outline" onClick={() => setForm(undefined)}>
                   Cancel
                 </Button>
-                <Button
-                  disabled={saving}
-                  onClick={async () => {
-                    const issue = validateTunnel(form, tunnels, editing);
-                    if (issue) {
-                      setError(issue);
-                      return;
-                    }
-                    if (
-                      !isTestMode &&
-                      form.connectMode === "auto_cloud" &&
-                      !form.cloudConnectionId &&
-                      !(form.provider === "FRP" && form.frpAdminId)
-                    ) {
-                      setError(
-                        form.provider === "FRP"
-                          ? "Select an FRP Admin server or a Cloud Connect FRP profile."
-                          : `Select or Quick Connect a ${form.provider} API profile from Cloud Connect.`
-                      );
-                      return;
-                    }
-
-                    const cleanDomain = form.domain.trim().toLowerCase();
-                    const cleanHost = form.host.trim();
-                    const values = { ...form, domain: cleanDomain, host: cleanHost };
-
-                    if (!isTestMode) {
-                      setSaving(true);
-                      setError("");
-                      try {
-                        if (editing === undefined) {
-                          const tunnelName =
-                            values.name?.trim() ||
-                            cleanDomain ||
-                            `${apiTypeFromProvider(values.provider)}-${values.port}`;
-                          const created = await tunnelApi.create({
-                            name: tunnelName,
-                            tunnel_type: apiTypeFromProvider(values.provider),
-                            local_port: Number(values.port),
-                            local_host: cleanHost,
-                            protocol: values.protocol,
-                            connect_mode: values.connectMode || "manual",
-                            manual_mode: values.manualMode || "quick",
-                            cloud_connection_id: values.cloudConnectionId ?? null,
-                            cloud_account_id: values.cloudAccountId || "",
-                            cloud_zone_id: values.cloudZoneId || "",
-                            cloud_tunnel_id: values.cloudTunnelId || "",
-                            custom_domain: cleanDomain,
-                            ...(values.authToken?.trim() ? { auth_token: values.authToken.trim() } : {}),
-                            ...(values.provider === "FRP"
-                              ? {
-                                  frp_admin_id: values.frpAdminId ?? null,
-                                  frp_server_addr: values.frpServerAddr || "127.0.0.1",
-                                  frp_server_port: Number(values.frpServerPort || 7000),
-                                  frp_protocol: values.frpProtocol || "tcp",
-                                  frp_remote_port: values.frpRemotePort ? Number(values.frpRemotePort) : null,
-                                  frp_subdomain: values.frpSubdomain || "",
-                                  ...(values.frpSecretKey?.trim() ? { frp_secret_key: values.frpSecretKey.trim() } : {}),
-                                  frp_use_encryption: values.frpUseEncryption !== false,
-                                  frp_use_compression: values.frpUseCompression !== false,
-                                  frp_custom_toml: values.frpCustomToml || "",
-                                }
-                              : {}),
-                            execution_mode: values.executionMode || "native",
-                            https_enabled: values.https,
-                            websocket: values.websocket,
-                            auto_start: values.auto,
-                            timeout: Number(values.timeout),
-                            start_now: true,
-                          });
-                          await loadAll(true);
-                          broadcastSync("tunnel", "created");
-                          setForm(undefined);
-                          record(
-                            created.tunnel?.remote_url || tunnelName,
-                            `Tunnel connected (${values.connectMode === "auto_cloud" ? "Auto Cloud" : "Manual"})`
-                          );
-                        } else {
-                          const tokenToSend =
-                            values.connectMode === "manual" &&
-                            values.manualMode === "quick" &&
-                            values.provider !== "FRP"
-                              ? ""
-                              : values.authToken?.trim() || undefined;
-                          await tunnelApi.update(String(editing), {
-                            name:
-                              values.name?.trim() ||
-                              cleanDomain ||
-                              `${apiTypeFromProvider(values.provider)}-${values.port}`,
-                            tunnel_type: apiTypeFromProvider(values.provider),
-                            local_port: Number(values.port),
-                            local_host: cleanHost,
-                            protocol: values.protocol,
-                            connect_mode: values.connectMode || "manual",
-                            manual_mode: values.manualMode || "quick",
-                            cloud_connection_id: values.cloudConnectionId ?? null,
-                            cloud_account_id: values.cloudAccountId || "",
-                            cloud_zone_id: values.cloudZoneId || "",
-                            cloud_tunnel_id: values.cloudTunnelId || "",
-                            custom_domain: cleanDomain,
-                            ...(tokenToSend !== undefined ? { auth_token: tokenToSend } : {}),
-                            ...(values.provider === "FRP"
-                              ? {
-                                  frp_admin_id: values.frpAdminId ?? null,
-                                  frp_server_addr: values.frpServerAddr || "127.0.0.1",
-                                  frp_server_port: Number(values.frpServerPort || 7000),
-                                  frp_protocol: values.frpProtocol || "tcp",
-                                  frp_remote_port: values.frpRemotePort ? Number(values.frpRemotePort) : null,
-                                  frp_subdomain: values.frpSubdomain || "",
-                                  ...(values.frpSecretKey?.trim() ? { frp_secret_key: values.frpSecretKey.trim() } : {}),
-                                  frp_use_encryption: values.frpUseEncryption !== false,
-                                  frp_use_compression: values.frpUseCompression !== false,
-                                  frp_custom_toml: values.frpCustomToml || "",
-                                }
-                              : {}),
-                            execution_mode: values.executionMode || "native",
-                            https_enabled: values.https,
-                            websocket: values.websocket,
-                            auto_start: values.auto,
-                            timeout: Number(values.timeout),
-                          });
-                          await loadAll(true);
-                          broadcastSync("tunnel", "updated");
-                          setForm(undefined);
-                          record(cleanDomain || values.name || `tunnel-${editing}`, "Tunnel settings saved");
-                        }
-                      } catch (err: any) {
-                        setError(err?.message || "Failed to save tunnel");
-                      } finally {
-                        setSaving(false);
-                      }
-                      return;
-                    }
-
-                    // Test mode: offline React state update
-                    setTunnels((current) =>
-                      editing === undefined
-                        ? [
-                            ...current,
-                            {
-                              ...values,
-                              domain:
-                                cleanDomain ||
-                                (values.provider === "FRP"
-                                  ? `${values.frpProtocol || "tcp"}://${values.frpServerAddr || "127.0.0.1"}:${values.frpRemotePort || values.port}`
-                                  : `${values.provider.toLowerCase()}-${values.port}.local`),
-                              id: Math.max(0, ...current.map((t) => t.id)) + 1,
-                              running: false,
-                            },
-                          ]
-                        : current.map((tunnel) =>
-                            tunnel.id === editing
-                              ? {
-                                  ...tunnel,
-                                  ...values,
-                                  running: tunnel.provider === values.provider ? tunnel.running : false,
-                                }
-                              : tunnel
-                          )
-                    );
-                    setForm(undefined);
-                    record(cleanDomain || values.host, editing === undefined ? "Tunnel created" : "Tunnel settings saved");
-                  }}
-                >
+                {editing === undefined && !isTestMode && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={saving}
+                    onClick={() => submitTunnelForm(false)}
+                  >
+                    Save Offline
+                  </Button>
+                )}
+                <Button disabled={saving} onClick={() => submitTunnelForm(true)}>
                   {saving && <Loader2 className="size-4 animate-spin" />}
                   {editing === undefined ? "Create & Connect" : "Save Changes"}
                 </Button>
