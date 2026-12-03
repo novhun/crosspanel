@@ -436,6 +436,517 @@ services:
       - "{port}:8080"
     command: sh -c "while true; do sleep 3600; done"
 """
+        },
+        "dotnet": {
+            "name": ".NET SDK (C# / ASP.NET)",
+            "category": "Runtime",
+            "description": "Official Microsoft .NET 8 SDK & ASP.NET Core container.",
+            "default_port": 5000,
+            "default_env": {"ASPNETCORE_ENVIRONMENT": "Production"},
+            "compose": """version: '3.8'
+services:
+  dotnet:
+    image: mcr.microsoft.com/dotnet/sdk:8.0
+    container_name: {app_name}_dotnet
+    restart: always
+    ports:
+      - "{port}:5000"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "python": {
+            "name": "Python Runtime",
+            "category": "Runtime",
+            "description": "Python 3.12 runtime container environment.",
+            "default_port": 8000,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  python:
+    image: python:3.12-slim
+    container_name: {app_name}_python
+    restart: always
+    ports:
+      - "{port}:8000"
+    command: python -m http.server 8000
+"""
+        },
+        "java": {
+            "name": "Java (OpenJDK 21)",
+            "category": "Runtime",
+            "description": "Eclipse Temurin OpenJDK 21 runtime & Spring Boot container.",
+            "default_port": 8080,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  java:
+    image: eclipse-temurin:21-jdk-alpine
+    container_name: {app_name}_java
+    restart: always
+    ports:
+      - "{port}:8080"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "ruby": {
+            "name": "Ruby Runtime",
+            "category": "Runtime",
+            "description": "Ruby 3.3 runtime container for Rails & Sinatra apps.",
+            "default_port": 3000,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  ruby:
+    image: ruby:3.3-alpine
+    container_name: {app_name}_ruby
+    restart: always
+    ports:
+      - "{port}:3000"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "bun": {
+            "name": "Bun Runtime",
+            "category": "Runtime",
+            "description": "All-in-one fast JavaScript & TypeScript runtime and bundler.",
+            "default_port": 3000,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  bun:
+    image: oven/bun:1-alpine
+    container_name: {app_name}_bun
+    restart: always
+    ports:
+      - "{port}:3000"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "deno": {
+            "name": "Deno Runtime",
+            "category": "Runtime",
+            "description": "Secure TypeScript & JavaScript runtime.",
+            "default_port": 8000,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  deno:
+    image: denoland/deno:alpine
+    container_name: {app_name}_deno
+    restart: always
+    ports:
+      - "{port}:8000"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "apache": {
+            "name": "Apache HTTP Server",
+            "category": "Web",
+            "description": "Apache HTTP web server container.",
+            "default_port": 80,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  apache:
+    image: httpd:2.4-alpine
+    container_name: {app_name}_apache
+    restart: always
+    ports:
+      - "{port}:80"
+"""
+        },
+        "caddy": {
+            "name": "Caddy Server",
+            "category": "Web",
+            "description": "Automatic HTTPS web server and reverse proxy.",
+            "default_port": 80,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: {app_name}_caddy
+    restart: always
+    ports:
+      - "{port}:80"
+"""
+        },
+        "traefik": {
+            "name": "Traefik Proxy",
+            "category": "Web",
+            "description": "Modern cloud-native edge router and reverse proxy.",
+            "default_port": 8080,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  traefik:
+    image: traefik:v3.2
+    container_name: {app_name}_traefik
+    restart: always
+    command: --api.insecure=true --providers.docker=false
+    ports:
+      - "{port}:8080"
+"""
+        },
+        "mariadb": {
+            "name": "MariaDB",
+            "category": "Database",
+            "description": "Community-developed relational fork of MySQL.",
+            "default_port": 3306,
+            "default_env": {"MARIADB_ROOT_PASSWORD": "crosspanel_mariadb_pass"},
+            "compose": """version: '3.8'
+services:
+  mariadb:
+    image: mariadb:11
+    container_name: {app_name}_mariadb
+    restart: always
+    ports:
+      - "{port}:3306"
+    environment:
+      MARIADB_ROOT_PASSWORD: {MARIADB_ROOT_PASSWORD}
+    volumes:
+      - {app_name}_mariadb_data:/var/lib/mysql
+
+volumes:
+  {app_name}_mariadb_data:
+"""
+        },
+        "sqlite": {
+            "name": "SQLite",
+            "category": "Database",
+            "description": "Embedded serverless SQL database engine.",
+            "default_port": 0,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  sqlite:
+    image: keinos/sqlite3:latest
+    container_name: {app_name}_sqlite
+    restart: always
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "memcached": {
+            "name": "Memcached",
+            "category": "Cache",
+            "description": "Distributed high-performance memory object caching system.",
+            "default_port": 11211,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  memcached:
+    image: memcached:1.6-alpine
+    container_name: {app_name}_memcached
+    restart: always
+    ports:
+      - "{port}:11211"
+"""
+        },
+        "rabbitmq": {
+            "name": "RabbitMQ",
+            "category": "Queue",
+            "description": "Message broker & AMQP streaming server with management UI.",
+            "default_port": 15672,
+            "default_env": {"RABBITMQ_DEFAULT_USER": "admin", "RABBITMQ_DEFAULT_PASS": "crosspanel_rmq"},
+            "compose": """version: '3.8'
+services:
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: {app_name}_rabbitmq
+    restart: always
+    ports:
+      - "{port}:15672"
+      - "5672:5672"
+    environment:
+      RABBITMQ_DEFAULT_USER: {RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: {RABBITMQ_DEFAULT_PASS}
+"""
+        },
+        "grafana": {
+            "name": "Grafana",
+            "category": "Monitoring",
+            "description": "Observability dashboards, alerts, and time-series visualization.",
+            "default_port": 3000,
+            "default_env": {"GF_SECURITY_ADMIN_PASSWORD": "admin"},
+            "compose": """version: '3.8'
+services:
+  grafana:
+    image: grafana/grafana:latest
+    container_name: {app_name}_grafana
+    restart: always
+    ports:
+      - "{port}:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: {GF_SECURITY_ADMIN_PASSWORD}
+    volumes:
+      - {app_name}_grafana_data:/var/lib/grafana
+
+volumes:
+  {app_name}_grafana_data:
+"""
+        },
+        "prometheus": {
+            "name": "Prometheus",
+            "category": "Monitoring",
+            "description": "Systems monitoring and alerting time-series database.",
+            "default_port": 9090,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: {app_name}_prometheus
+    restart: always
+    ports:
+      - "{port}:9090"
+"""
+        },
+        "portainer": {
+            "name": "Portainer CE",
+            "category": "Containers",
+            "description": "Visual Docker & container stack management interface.",
+            "default_port": 9443,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: {app_name}_portainer
+    restart: always
+    ports:
+      - "{port}:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - {app_name}_portainer_data:/data
+
+volumes:
+  {app_name}_portainer_data:
+"""
+        },
+        "n8n": {
+            "name": "n8n Automation",
+            "category": "Automation",
+            "description": "Self-hosted workflow automation & API integration engine.",
+            "default_port": 5678,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    container_name: {app_name}_n8n
+    restart: always
+    ports:
+      - "{port}:5678"
+    volumes:
+      - {app_name}_n8n_data:/home/node/.n8n
+
+volumes:
+  {app_name}_n8n_data:
+"""
+        },
+        "minio": {
+            "name": "MinIO Object Storage",
+            "category": "Storage",
+            "description": "High-performance S3-compatible object storage server & console.",
+            "default_port": 9000,
+            "default_env": {"MINIO_ROOT_USER": "admin", "MINIO_ROOT_PASSWORD": "crosspanel_minio"},
+            "compose": """version: '3.8'
+services:
+  minio:
+    image: minio/minio:latest
+    container_name: {app_name}_minio
+    restart: always
+    command: server /data --console-address ":9001"
+    ports:
+      - "{port}:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: {MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: {MINIO_ROOT_PASSWORD}
+    volumes:
+      - {app_name}_minio_data:/data
+
+volumes:
+  {app_name}_minio_data:
+"""
+        },
+        "uptime-kuma": {
+            "name": "Uptime Kuma",
+            "category": "Monitoring",
+            "description": "Self-hosted uptime monitoring dashboard for HTTP, TCP & DNS.",
+            "default_port": 3001,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  uptime-kuma:
+    image: louislam/uptime-kuma:1
+    container_name: {app_name}_uptime_kuma
+    restart: always
+    ports:
+      - "{port}:3001"
+    volumes:
+      - {app_name}_kuma_data:/app/data
+
+volumes:
+  {app_name}_kuma_data:
+"""
+        },
+        "gitea": {
+            "name": "Gitea Git Server",
+            "category": "Git & DevOps",
+            "description": "Lightweight self-hosted Git service with CI/CD & packages.",
+            "default_port": 3000,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  gitea:
+    image: gitea/gitea:latest
+    container_name: {app_name}_gitea
+    restart: always
+    ports:
+      - "{port}:3000"
+    volumes:
+      - {app_name}_gitea_data:/data
+
+volumes:
+  {app_name}_gitea_data:
+"""
+        },
+        "ghost": {
+            "name": "Ghost CMS",
+            "category": "CMS",
+            "description": "Modern headless publishing & blog CMS built on Node.js.",
+            "default_port": 2368,
+            "default_env": {"NODE_ENV": "development"},
+            "compose": """version: '3.8'
+services:
+  ghost:
+    image: ghost:5-alpine
+    container_name: {app_name}_ghost
+    restart: always
+    ports:
+      - "{port}:2368"
+    environment:
+      NODE_ENV: {NODE_ENV}
+    volumes:
+      - {app_name}_ghost_data:/var/lib/ghost/content
+
+volumes:
+  {app_name}_ghost_data:
+"""
+        },
+        "nestjs": {
+            "name": "NestJS API",
+            "category": "Backend API",
+            "description": "Progressive Node.js framework for enterprise TypeScript APIs.",
+            "default_port": 3000,
+            "default_env": {"NODE_ENV": "production"},
+            "compose": """version: '3.8'
+services:
+  nestjs:
+    image: node:20-alpine
+    container_name: {app_name}_nestjs
+    restart: always
+    ports:
+      - "{port}:3000"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "svelte": {
+            "name": "SvelteKit App",
+            "category": "Frontend",
+            "description": "Cybernetically enhanced frontend & SvelteKit compiler.",
+            "default_port": 5173,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  svelte:
+    image: node:20-alpine
+    container_name: {app_name}_svelte
+    restart: always
+    ports:
+      - "{port}:5173"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "spring": {
+            "name": "Spring Boot",
+            "category": "Backend API",
+            "description": "Production-ready Java Spring Boot web framework container.",
+            "default_port": 8080,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  spring:
+    image: eclipse-temurin:21-jdk-alpine
+    container_name: {app_name}_spring
+    restart: always
+    ports:
+      - "{port}:8080"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "cloudflared": {
+            "name": "Cloudflare Tunnel",
+            "category": "DevOps",
+            "description": "Cloudflare Argo Tunnel client container.",
+            "default_port": 0,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: {app_name}_cloudflared
+    restart: always
+    command: tunnel --no-autoupdate --version
+"""
+        },
+        "pm2": {
+            "name": "PM2 Process Runtime",
+            "category": "DevOps",
+            "description": "Node.js production process manager container.",
+            "default_port": 9615,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  pm2:
+    image: keymetrics/pm2:latest-alpine
+    container_name: {app_name}_pm2
+    restart: always
+    ports:
+      - "{port}:9615"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "ffmpeg": {
+            "name": "FFmpeg Media Engine",
+            "category": "Tools",
+            "description": "Cross-platform audio/video transcoding container.",
+            "default_port": 0,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  ffmpeg:
+    image: linuxserver/ffmpeg:latest
+    container_name: {app_name}_ffmpeg
+    restart: always
+    entrypoint: sh -c "while true; do sleep 3600; done"
+"""
+        },
+        "supervisor": {
+            "name": "Supervisor",
+            "category": "DevOps",
+            "description": "Process control system container.",
+            "default_port": 9001,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  supervisor:
+    image: ubuntu:24.04
+    container_name: {app_name}_supervisor
+    restart: always
+    command: sh -c "while true; do sleep 3600; done"
+"""
         }
     }
 

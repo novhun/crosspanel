@@ -52,6 +52,7 @@ class DeployedApp(Base):
     auto_deploy = Column(Boolean, default=True)
     builds_count = Column(Integer, default=1)
     last_commit = Column(String(100), default="")
+    git_connection_id = Column(Integer, nullable=True)
     settings_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -79,6 +80,23 @@ class TunnelConfig(Base):
     name = Column(String(100), nullable=False)
     tunnel_type = Column(String(50), default="cloudflare") # cloudflare, ngrok
     local_port = Column(Integer, nullable=False)
+    local_host = Column(String(120), nullable=True, default="127.0.0.1")
+    protocol = Column(String(20), nullable=True, default="HTTP") # HTTP, HTTPS
+    connect_mode = Column(String(30), nullable=True, default="manual") # auto_cloud, manual
+    manual_mode = Column(String(30), nullable=True, default="quick") # quick, token
+    cloud_connection_id = Column(Integer, nullable=True)
+    cloud_account_id = Column(String(120), nullable=True)
+    cloud_zone_id = Column(String(120), nullable=True)
+    cloud_tunnel_id = Column(String(120), nullable=True)
+    cloud_dns_record_id = Column(String(120), nullable=True)
+    auth_token = Column(Text, nullable=True)
+    custom_domain = Column(String(255), nullable=True)
+    execution_mode = Column(String(20), nullable=True, default="native") # native, docker
+    https_enabled = Column(Boolean, nullable=True, default=True)
+    websocket = Column(Boolean, nullable=True, default=True)
+    auto_start = Column(Boolean, nullable=True, default=True)
+    timeout = Column(Integer, nullable=True, default=30)
+    last_error = Column(Text, nullable=True)
     remote_url = Column(String(255), nullable=True)
     status = Column(String(50), default="inactive") # active, inactive, error
     pid = Column(Integer, nullable=True)
@@ -290,4 +308,24 @@ class CloudWebhook(Base):
     last_status = Column(String(40), default="ready")
     last_message = Column(String(255), default="")
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class GitConnection(Base):
+    __tablename__ = "git_connections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    provider = Column(String(30), nullable=False, default="github")  # github, gitlab
+    account_login = Column(String(120), nullable=False, default="")
+    display_name = Column(String(150), default="")
+    avatar_url = Column(String(500), default="")
+    email = Column(String(150), default="")
+    base_url = Column(String(255), default="https://api.github.com")
+    auth_method = Column(String(20), default="pat")  # oauth, pat
+    access_token = Column(Text, default="")
+    scopes = Column(String(255), default="")
+    status = Column(String(30), default="connected")  # connected, error
+    last_error = Column(String(255), default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
 

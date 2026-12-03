@@ -55,14 +55,30 @@ PROVIDER_PRESETS: List[Dict[str, Any]] = [
         "id": "cloudflare",
         "name": "Cloudflare API v4",
         "category": "dns",
-        "description": "Manage Cloudflare DNS zones, create A/CNAME/TXT records for CrossPanel websites, and purge edge cache.",
+        "description": "Manage Cloudflare DNS zones, auto-provision Zero Trust Named Tunnels + CNAME records, create DNS records, and purge edge cache.",
         "default_base_url": "https://api.cloudflare.com/client/v4",
         "auth_type": "bearer",
         "auth_header": "Authorization",
-        "token_hint": "Cloudflare API Token (Zone:Read, DNS:Edit, Cache Purge)",
+        "token_hint": "Cloudflare API Token (Zone:Read/DNS:Edit + Account:Cloudflare Tunnel:Edit)",
         "sample_endpoints": [
             {"label": "Verify Token", "method": "GET", "path": "/user/tokens/verify"},
+            {"label": "List Accounts", "method": "GET", "path": "/accounts?per_page=20"},
             {"label": "List DNS Zones", "method": "GET", "path": "/zones?per_page=50"},
+        ],
+    },
+    {
+        "id": "ngrok",
+        "name": "Ngrok API",
+        "category": "dns",
+        "description": "Connect Ngrok REST API to auto-fetch tunnel authtokens, reserve custom domains, and launch managed Ngrok tunnels.",
+        "default_base_url": "https://api.ngrok.com",
+        "auth_type": "bearer",
+        "auth_header": "Authorization",
+        "token_hint": "Ngrok API Key (from dashboard.ngrok.com/api)",
+        "sample_endpoints": [
+            {"label": "Reserved Domains", "method": "GET", "path": "/reserved_domains?limit=50"},
+            {"label": "Online Endpoints", "method": "GET", "path": "/endpoints?limit=50"},
+            {"label": "Tunnel Credentials", "method": "GET", "path": "/credentials?limit=25"},
         ],
     },
     {
@@ -453,6 +469,8 @@ def _validate_base_url(url: str, provider: str = "") -> str:
 
 def _build_headers(conn: CloudConnection, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": "CrossPanel/2.0"}
+    if (conn.provider or "").lower() == "ngrok" or "ngrok.com" in (conn.base_url or "").lower():
+        headers["Ngrok-Version"] = "2"
     token = _normalize_token(conn.api_token or "")
     auth_type = (conn.auth_type or "bearer").lower()
     header_name = (conn.auth_header or "Authorization").strip()
@@ -700,7 +718,6 @@ async def _execute_local_panel_feature(
         if feat == "tunnel":
             from app.controllers import tunnel_controller
             from app.schemas.deploy_schemas import TunnelCreateRequest
-            from app.services.tunnel_service import TunnelService
 
             if act == "list":
                 tunnels = await tunnel_controller.list_tunnels(db)
@@ -710,21 +727,31 @@ async def _execute_local_panel_feature(
                 t_type = str(opts.get("tunnel_type") or "cloudflare").lower()
                 local_port = int(opts.get("local_port") or 80)
                 auth_tok = str(opts.get("auth_token") or "")
+                conn_id_val = int(opts["cloud_connection_id"]) if opts.get("cloud_connection_id") else None
                 out = await tunnel_controller.create_tunnel(
-                    TunnelCreateRequest(name=name, tunnel_type=t_type, local_port=local_port, auth_token=auth_tok),
+                    TunnelCreateRequest(
+                        name=name,
+                        tunnel_type=t_type,
+                        local_port=local_port,
+                        auth_token=auth_tok,
+                        connect_mode=str(opts.get("connect_mode") or ("auto_cloud" if conn_id_val else "manual")),
+                        cloud_connection_id=conn_id_val,
+                    ),
                     db,
                 )
-                return {"success": True, "message": f"Tunnel '{name}' started ({out['tunnel']['remote_url']})", "data": out}
+                tun = out.get("tunnel") or {}
+                return {"success": True, "message": f"Tunnel '{name}' started ({tun.get('remote_url') or 'pending'})", "data": out}
+            if act == "start":
+                if not tgt:
+                    return {"success": False, "message": "Tunnel ID or name is required."}
+                out = await tunnel_controller.start_tunnel(tgt, db)
+                tun = out.get("tunnel") or {}
+                return {"success": bool(out.get("success", True)), "message": out.get("message") or f"Tunnel '{tgt}' started ({tun.get('remote_url') or ''})", "data": out}
             if act == "stop":
                 if not tgt:
                     return {"success": False, "message": "Tunnel ID or name is required."}
-                await TunnelService.stop_tunnel(tgt)
-                if tgt.isdigit():
-                    rec = await db.get(TunnelConfig, int(tgt))
-                    if rec:
-                        rec.status = "inactive"
-                        await db.commit()
-                return {"success": True, "message": f"Tunnel '{tgt}' stopped."}
+                out = await tunnel_controller.stop_tunnel(tgt, db)
+                return {"success": True, "message": out.get("message") or f"Tunnel '{tgt}' stopped.", "data": out}
             return {"success": False, "message": f"Unsupported tunnel action '{act}'."}
 
         if feat == "firewall":
@@ -1004,7 +1031,7 @@ async def get_local_panel_capabilities(db: AsyncSession = Depends(get_db)) -> Di
                 "id": "tunnel",
                 "label": "Network Tunnels",
                 "description": "Launch, inspect, or stop Cloudflare/ngrok ingress tunnels.",
-                "actions": ["list", "create", "stop"],
+                "actions": ["list", "create", "start", "stop"],
                 "requires_target": False,
                 "target_label": "Tunnel ID or name (optional for list)",
                 "targets": tunnel_targets,
@@ -1143,7 +1170,8 @@ async def test_cloud_connection(conn_id: int, db: AsyncSession = Depends(get_db)
     prov = (row.provider or "custom").lower()
     test_paths: Dict[str, List[str]] = {
         "crosspanel": ["/system/status", "/service/list"],
-        "cloudflare": ["/user/tokens/verify", "/zones?per_page=1"],
+        "cloudflare": ["/user/tokens/verify", "/accounts?per_page=1", "/zones?per_page=1"],
+        "ngrok": ["/reserved_domains?limit=1", "/endpoints?limit=1", "/credentials?limit=1"],
         "digitalocean": ["/account", "/droplets?per_page=1", "/regions?per_page=1"],
         "hetzner": ["/servers?per_page=1", "/locations"],
         "vultr": ["/account", "/instances?per_page=1"],
@@ -1282,6 +1310,30 @@ async def fetch_cloud_resources(conn_id: int, db: AsyncSession = Depends(get_db)
                 "status": z.get("status", "active"),
                 "detail": f"Plan: {(z.get('plan') or {}).get('name', 'Free')}",
                 "actions": ["inspect_dns", "point_website_dns", "purge_cache"],
+            })
+
+    elif prov == "ngrok":
+        rd_res = await _cloud_http(row, "GET", "/reserved_domains?limit=50")
+        ep_res = await _cloud_http(row, "GET", "/endpoints?limit=50")
+        if not rd_res["ok"] and not ep_res["ok"]:
+            raise HTTPException(status_code=502, detail=_extract_api_error(rd_res, "Ngrok API error"))
+        for dom in (rd_res.get("data") or {}).get("reserved_domains", []) if isinstance(rd_res.get("data"), dict) else []:
+            items.append({
+                "id": str(dom.get("id")),
+                "name": dom.get("domain"),
+                "kind": "reserved_domain",
+                "status": "reserved",
+                "detail": f"Region: {dom.get('region') or 'auto'} · CNAME: {dom.get('cname_target') or '-'}",
+                "actions": [],
+            })
+        for ep in (ep_res.get("data") or {}).get("endpoints", []) if isinstance(ep_res.get("data"), dict) else []:
+            items.append({
+                "id": str(ep.get("id")),
+                "name": ep.get("url") or ep.get("hostport"),
+                "kind": "endpoint",
+                "status": "online",
+                "detail": f"{ep.get('proto', 'https')} · {ep.get('type', 'ephemeral')}",
+                "actions": [],
             })
 
     elif prov == "digitalocean":

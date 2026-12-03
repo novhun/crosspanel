@@ -7,7 +7,7 @@ export interface WebsiteItem {
   root: string;
   runtime: string;
   engine: string;
-  mode?: "Native" | "Docker";
+  mode?: "Native" | "Docker" | undefined;
   port: string;
   target: string;
   proxyPath: string;
@@ -20,12 +20,12 @@ export interface WebsiteItem {
   notes: string;
   active: boolean;
   envEnabled: boolean;
-  envContent?: string;
+  envContent?: string | undefined;
   envVars: string;
   database: string;
   serverConfigs: Record<string, string>;
-  sourceApp?: string | null;
-  isWordPress?: boolean;
+  sourceApp?: string | null | undefined;
+  isWordPress?: boolean | undefined;
 }
 
 export interface WordPressInfo {

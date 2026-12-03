@@ -34,6 +34,7 @@ export const runtimes: { name: string; versions: string[]; note: string }[] = [
   { name: "Python", versions: ["3.10", "3.11", "3.12"], note: "pip / requirements.txt, gunicorn, uvicorn" },
   { name: "PHP", versions: ["8.1", "8.2", "8.3"], note: "Composer, PHP-FPM, Laravel & WordPress" },
   { name: "Go", versions: ["1.21", "1.22", "1.23"], note: "go build, single binary output" },
+  { name: "C# (.NET)", versions: ["8.0", "9.0", "10.0"], note: "dotnet restore/publish, ASP.NET Core & Kestrel web apps" },
   { name: "Java", versions: ["17", "21"], note: "Maven / Gradle, Spring Boot jars" },
   { name: "Ruby", versions: ["3.2", "3.3"], note: "Bundler, Rails & Sinatra" },
   { name: "Static site", versions: ["—"], note: "HTML/CSS/JS, Hugo, Astro, Vite build output" },

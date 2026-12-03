@@ -6,7 +6,13 @@ import type {
   DeployProjectSettingsPayload,
   DeployTemplate,
   DeployVariableItem,
+  GitBranchItem,
+  GitConnectionItem,
   GitDeployPayload,
+  GitOAuthProviderConfig,
+  GitProviderName,
+  GitProvidersResponse,
+  GitRepoItem,
 } from "@/types/deploy.types";
 
 const BASE_URL = (import.meta.env["VITE_API_URL"] as string) || "/api";
@@ -123,12 +129,21 @@ export const deployApi = {
       settings: DeployProjectSettingsPayload;
     }>(`/deploy/apps/${appId}/settings`, payload),
 
-  updateEnv: (appId: number, variables: DeployVariableItem[]) =>
-    apiClient.put<{
+  updateEnv: (
+    appId: number,
+    input: DeployVariableItem[] | { variables?: DeployVariableItem[]; rawEnv?: string; restart?: boolean },
+    opts?: { restart?: boolean }
+  ) => {
+    const body = Array.isArray(input)
+      ? { variables: input, ...(opts?.restart ? { restart: true } : {}) }
+      : input;
+    return apiClient.put<{
       success: boolean;
       message: string;
+      app?: DeployedApp;
       settings: DeployProjectSettingsPayload;
-    }>(`/deploy/apps/${appId}/env`, { variables }),
+    }>(`/deploy/apps/${appId}/env`, body);
+  },
 
   controlApp: (appId: number, action: "start" | "stop" | "restart") =>
     apiClient.post<{
@@ -145,4 +160,56 @@ export const deployApi = {
 
   getAppLogs: (appId: number, lines = 120) =>
     apiClient.get<{ logs: string }>(`/deploy/apps/${appId}/logs?lines=${lines}`),
+
+  getGitProviders: () => apiClient.get<GitProvidersResponse>("/deploy/git-providers"),
+
+  connectGitProvider: (payload: { provider: GitProviderName; token: string; base_url?: string }) =>
+    apiClient.post<{ success: boolean; message: string; connection: GitConnectionItem }>(
+      "/deploy/git-providers/connect",
+      payload
+    ),
+
+  importGitFromCloud: () =>
+    apiClient.post<{ success: boolean; message: string; connections: GitConnectionItem[]; errors: string[] }>(
+      "/deploy/git-providers/import-cloud"
+    ),
+
+  verifyGitProvider: (connId: number) =>
+    apiClient.post<{ success: boolean; connection: GitConnectionItem }>(
+      `/deploy/git-providers/${connId}/verify`
+    ),
+
+  disconnectGitProvider: (connId: number) =>
+    apiClient.delete<{ success: boolean; message: string }>(`/deploy/git-providers/${connId}`),
+
+  getGitRepos: (connId: number, search = "") =>
+    apiClient.get<GitRepoItem[]>(
+      `/deploy/git-providers/${connId}/repos${search ? `?search=${encodeURIComponent(search)}` : ""}`
+    ),
+
+  getGitBranches: (connId: number, repo: string) =>
+    apiClient.get<GitBranchItem[]>(
+      `/deploy/git-providers/${connId}/branches?repo=${encodeURIComponent(repo)}`
+    ),
+
+  updateGitOAuthConfig: (payload: {
+    provider: GitProviderName;
+    client_id: string;
+    client_secret?: string;
+    base_url?: string;
+  }) =>
+    apiClient.put<{ success: boolean; message: string; config: GitOAuthProviderConfig }>(
+      "/deploy/git-providers/oauth/config",
+      payload
+    ),
+
+  startGitOAuth: (payload: {
+    provider: GitProviderName;
+    redirect_origin: string;
+    base_url?: string;
+  }) =>
+    apiClient.post<{ authorize_url: string; redirect_uri: string; state: string }>(
+      "/deploy/git-providers/oauth/start",
+      payload
+    ),
 };

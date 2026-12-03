@@ -11,6 +11,7 @@ export function AppVersionActions({
   onInstallPreview,
   onInstall,
   onUninstall,
+  allowNative = true,
   allowDocker = true,
   installed = false,
   nativeInstalled,
@@ -25,6 +26,7 @@ export function AppVersionActions({
   onInstallPreview?: ((version: string, mode?: "native" | "docker") => void) | undefined;
   onInstall?: ((version: string, mode: "native" | "docker") => Promise<void> | void) | undefined;
   onUninstall?: ((mode: "native" | "docker") => Promise<void> | void) | undefined;
+  allowNative?: boolean | undefined;
   allowDocker?: boolean | undefined;
   installed?: boolean | undefined;
   nativeInstalled?: boolean | undefined;
@@ -36,14 +38,15 @@ export function AppVersionActions({
 }) {
   const [selected, setSelected] = useState(versions[0] ?? "custom");
   const [custom, setCustom] = useState("");
-  const [mode, setMode] = useState<"native" | "docker">(defaultMode);
+  const effectiveDefault = !allowNative && allowDocker ? "docker" : defaultMode;
+  const [mode, setMode] = useState<"native" | "docker">(effectiveDefault);
   const [isInstalling, setIsInstalling] = useState(false);
   const [isUninstalling, setIsUninstalling] = useState(false);
   const version = selected === "custom" ? custom.trim() : selected;
 
   useEffect(() => {
-    setMode(defaultMode);
-  }, [defaultMode]);
+    setMode(!allowNative && allowDocker ? "docker" : defaultMode);
+  }, [allowNative, allowDocker, defaultMode]);
 
   const isModeInstalled =
     mode === "docker"
@@ -110,9 +113,13 @@ export function AppVersionActions({
           <div className="grid grid-cols-2 gap-1 rounded-lg border border-border p-0.5 bg-background/50 text-xs">
             <button
               type="button"
+              disabled={!allowNative}
+              title={!allowNative ? `${name} runs in Docker container mode` : undefined}
               onClick={() => setMode("native")}
               className={`flex items-center justify-center gap-1.5 rounded-md py-1 font-medium transition-colors ${
-                mode === "native"
+                !allowNative
+                  ? "cursor-not-allowed opacity-40 text-muted-foreground"
+                  : mode === "native"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "text-muted-foreground hover:text-foreground"
               }`}

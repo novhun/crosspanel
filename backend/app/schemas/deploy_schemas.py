@@ -30,7 +30,43 @@ class TunnelCreateRequest(BaseModel):
     name: str
     tunnel_type: str = "cloudflare" # cloudflare, ngrok
     local_port: int
+    local_host: Optional[str] = "127.0.0.1"
+    protocol: Optional[str] = "HTTP"
+    connect_mode: Optional[str] = "manual" # auto_cloud, manual
+    manual_mode: Optional[str] = "quick" # quick, token
+    cloud_connection_id: Optional[int] = None
+    cloud_account_id: Optional[str] = ""
+    cloud_zone_id: Optional[str] = ""
+    cloud_tunnel_id: Optional[str] = ""
+    custom_domain: Optional[str] = ""
     auth_token: Optional[str] = None
+    execution_mode: Optional[str] = "native" # native, docker
+    https_enabled: Optional[bool] = True
+    websocket: Optional[bool] = True
+    auto_start: Optional[bool] = True
+    timeout: Optional[int] = 30
+    start_now: Optional[bool] = True
+
+
+class TunnelUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    tunnel_type: Optional[str] = None
+    local_port: Optional[int] = None
+    local_host: Optional[str] = None
+    protocol: Optional[str] = None
+    connect_mode: Optional[str] = None
+    manual_mode: Optional[str] = None
+    cloud_connection_id: Optional[int] = None
+    cloud_account_id: Optional[str] = None
+    cloud_zone_id: Optional[str] = None
+    cloud_tunnel_id: Optional[str] = None
+    custom_domain: Optional[str] = None
+    auth_token: Optional[str] = None
+    execution_mode: Optional[str] = None
+    https_enabled: Optional[bool] = None
+    websocket: Optional[bool] = None
+    auto_start: Optional[bool] = None
+    timeout: Optional[int] = None
 
 class AppResponse(BaseModel):
     id: int

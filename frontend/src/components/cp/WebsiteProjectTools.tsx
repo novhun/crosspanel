@@ -16,8 +16,58 @@ export const emptyProjectSettings: WebsiteProjectSettings = {
 };
 export const sampleDatabases = ["None", "wordpress · MariaDB", "app_data · PostgreSQL", "staging · MongoDB"];
 
-export function WebsiteEnvironment({ value, onChange }: { value: WebsiteProjectSettings; onChange: (value: WebsiteProjectSettings) => void }) {
-  return <div className="space-y-4"><div className="flex items-center justify-between gap-3"><label htmlFor="website-env" className="text-sm">Use .env file</label><Switch id="website-env" checked={value.envEnabled} onCheckedChange={(envEnabled) => onChange({ ...value, envEnabled })} /></div>{value.envEnabled && <label className="block space-y-2 text-sm"><span>{isTestMode ? ".env preview" : ".env file"}</span><textarea aria-label="Environment file" rows={9} spellCheck={false} className={`${inputCls} h-auto py-3 font-mono text-xs leading-6`} value={value.envContent} onChange={(e) => onChange({ ...value, envContent: e.target.value })} /></label>}<p className="text-xs text-muted-foreground">{isTestMode ? "Demo values only. Do not enter passwords, tokens or real credentials. No .env file is read or written." : "Saved directly to the website's .env file when you click Save Changes."}</p></div>;
+export function WebsiteEnvironment({
+  value,
+  onChange,
+  sourceApp,
+}: {
+  value: WebsiteProjectSettings;
+  onChange: (value: WebsiteProjectSettings) => void;
+  sourceApp?: string | null | undefined;
+}) {
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <label htmlFor="website-env" className="text-sm">
+          Use .env file
+        </label>
+        <Switch
+          id="website-env"
+          checked={value.envEnabled}
+          onCheckedChange={(envEnabled) => onChange({ ...value, envEnabled })}
+        />
+      </div>
+      {!isTestMode && sourceApp && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan/30 bg-cyan/5 px-3 py-2 text-xs">
+          <span>
+            Synced in real time with Deployment project{" "}
+            <strong className="font-mono text-cyan">{sourceApp}</strong> (.env &amp; DB).
+          </span>
+          <Link to="/deployments" className="inline-flex items-center gap-1 text-cyan hover:underline">
+            Open Deployments <ExternalLink className="size-3" />
+          </Link>
+        </div>
+      )}
+      {value.envEnabled && (
+        <label className="block space-y-2 text-sm">
+          <span>{isTestMode ? ".env preview" : ".env file"}</span>
+          <textarea
+            aria-label="Environment file"
+            rows={9}
+            spellCheck={false}
+            className={`${inputCls} h-auto py-3 font-mono text-xs leading-6`}
+            value={value.envContent}
+            onChange={(e) => onChange({ ...value, envContent: e.target.value })}
+          />
+        </label>
+      )}
+      <p className="text-xs text-muted-foreground">
+        {isTestMode
+          ? "Demo values only. Do not enter passwords, tokens or real credentials. No .env file is read or written."
+          : "Saved directly to the project's .env file and synced immediately with Deployments when you click Save Changes."}
+      </p>
+    </div>
+  );
 }
 
 export function WebsiteDatabase({

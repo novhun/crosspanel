@@ -37,4 +37,16 @@ describe("Applications previews", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
   });
+  it("lists All-OS badge and expanded cross-platform applications", () => {
+    render(<ApplicationsWorkspace />);
+    expect(screen.getByText(/All OS: Linux · macOS · Windows/i)).toBeInTheDocument();
+    expect(screen.getByText("51 applications")).toBeInTheDocument();
+    for (const name of [".NET SDK (C#)", "Caddy", "Grafana", "Portainer", "n8n"]) {
+      expect(screen.getByText(name)).toBeInTheDocument();
+    }
+    fireEvent.change(screen.getByLabelText("Application category"), { target: { value: "Monitoring" } });
+    expect(screen.getByRole("heading", { name: "Grafana" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Prometheus" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Uptime Kuma" })).toBeInTheDocument();
+  });
 });

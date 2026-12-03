@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { tunnelApi } from "@/api/tunnel.api";
-import { TunnelCreatePayload } from "@/types/tunnel.types";
+import type { TunnelCreatePayload } from "@/types/tunnel.types";
 import { toast } from "sonner";
 
 export function useTunnels() {
@@ -16,7 +16,7 @@ export function useTunnels() {
     mutationFn: (payload: TunnelCreatePayload) => tunnelApi.create(payload),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["tunnels"] });
-      toast.success(`Tunnel created successfully: ${data.remote_url || data.name}`);
+      toast.success(`Tunnel created successfully: ${data.tunnel?.remote_url || data.tunnel?.name}`);
     },
     onError: (error: unknown) => {
       toast.error(`Failed to create tunnel: ${(error as Error)?.message || "Unknown error"}`);
@@ -24,7 +24,7 @@ export function useTunnels() {
   });
 
   const stopMutation = useMutation({
-    mutationFn: (name: string) => tunnelApi.stop(name),
+    mutationFn: (idOrName: string) => tunnelApi.stop(idOrName),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["tunnels"] });
       toast.success("Tunnel stopped successfully");

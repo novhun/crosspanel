@@ -239,9 +239,324 @@ const apps = [
     port: "8080",
     featured: false,
   },
+  {
+    name: ".NET SDK (C#)",
+    skill: "dotnet",
+    category: "Runtime",
+    description: "Microsoft C# & .NET Core SDK for ASP.NET Core web APIs, Blazor apps, and Kestrel hosting.",
+    versions: ["9.0", "8.0 LTS", "6.0"],
+    runtime: "C# · dotnet CLI",
+    port: "5000",
+    featured: true,
+  },
+  {
+    name: "Python",
+    skill: "python",
+    category: "Runtime",
+    description: "Python 3 interpreter, pip, and venv toolchain for APIs, automation, and AI workloads.",
+    versions: ["3.13", "3.12", "3.11"],
+    runtime: "Python · pip",
+    port: "8000",
+    featured: false,
+  },
+  {
+    name: "Java (OpenJDK)",
+    skill: "java",
+    category: "Runtime",
+    description: "Open-source Eclipse Temurin / OpenJDK Java Development Kit for JVM & enterprise services.",
+    versions: ["21 LTS", "17 LTS", "23"],
+    runtime: "JVM · OpenJDK",
+    port: "8080",
+    featured: false,
+  },
+  {
+    name: "Ruby",
+    skill: "ruby",
+    category: "Runtime",
+    description: "Dynamic, expressive language powering Rails, Sinatra, Jekyll, and DevOps scripts.",
+    versions: ["3.3", "3.2", "3.1"],
+    runtime: "Ruby · Bundler",
+    port: "3000",
+    featured: false,
+  },
+  {
+    name: "Bun",
+    skill: "bun",
+    category: "Runtime",
+    description: "Incredibly fast all-in-one JavaScript & TypeScript runtime, bundler, and package manager.",
+    versions: ["1.2", "1.1"],
+    runtime: "Bun · Zig/JSC",
+    port: "3000",
+    featured: true,
+  },
+  {
+    name: "Deno",
+    skill: "deno",
+    category: "Runtime",
+    description: "Modern secure TypeScript & JavaScript runtime with built-in toolchain and Web APIs.",
+    versions: ["2.1", "2.0", "1.46"],
+    runtime: "Deno · TypeScript",
+    port: "8000",
+    featured: false,
+  },
+  {
+    name: "NestJS",
+    skill: "nestjs",
+    category: "Node",
+    description: "Progressive Node.js framework for building efficient, reliable, scalable server-side APIs.",
+    versions: ["11", "10.4", "10.0"],
+    runtime: "Node.js · TypeScript",
+    port: "3000",
+    featured: false,
+  },
+  {
+    name: "SvelteKit",
+    skill: "svelte",
+    category: "Frontend",
+    description: "Full-stack Svelte application framework with rapid Vite builds and SSR adapters.",
+    versions: ["2.9", "2.5"],
+    runtime: "Node.js · Vite",
+    port: "5173",
+    featured: false,
+  },
+  {
+    name: "Spring Boot",
+    skill: "spring",
+    category: "Backend",
+    description: "Stand-alone, production-grade Java Spring web services and REST APIs.",
+    versions: ["3.4", "3.3"],
+    runtime: "Java 21 · Docker",
+    port: "8080",
+    featured: false,
+    dockerOnly: true,
+  },
+  {
+    name: "Apache HTTP",
+    skill: "apache",
+    category: "Web",
+    description: "Trusted modular HTTP web server supporting PHP, SSL virtual hosts, and .htaccess.",
+    versions: ["2.4.62", "2.4.58"],
+    runtime: "Web server",
+    port: "80",
+    featured: false,
+  },
+  {
+    name: "Caddy",
+    skill: "caddy",
+    category: "Web",
+    description: "Modern web server and reverse proxy with automatic Let's Encrypt HTTPS certificates.",
+    versions: ["2.9", "2.8", "2.7"],
+    runtime: "Auto-HTTPS proxy",
+    port: "80",
+    featured: true,
+  },
+  {
+    name: "Traefik",
+    skill: "traefik",
+    category: "Web",
+    description: "Cloud-native edge router that discovers services and manages dynamic TLS routing.",
+    versions: ["3.2", "3.1", "2.11"],
+    runtime: "Edge Router",
+    port: "8080",
+    featured: false,
+  },
+  {
+    name: "MariaDB",
+    skill: "mariadb",
+    category: "Database",
+    description: "High-speed, drop-in open-source relational SQL server compatible with MySQL workloads.",
+    versions: ["11.4", "10.11 LTS", "10.6"],
+    runtime: "SQL Server",
+    port: "3306",
+    featured: true,
+  },
+  {
+    name: "SQLite",
+    skill: "sqlite",
+    category: "Database",
+    description: "Self-contained serverless transactional SQL engine ideal for edge and local apps.",
+    versions: ["3.47", "3.46", "3.45"],
+    runtime: "Embedded SQL",
+    port: "0",
+    featured: false,
+  },
+  {
+    name: "Memcached",
+    skill: "memcached",
+    category: "Cache",
+    description: "Distributed in-memory key-value object store for speeding up dynamic database-driven sites.",
+    versions: ["1.6.32", "1.6.28"],
+    runtime: "Memory Cache",
+    port: "11211",
+    featured: false,
+  },
+  {
+    name: "RabbitMQ",
+    skill: "rabbitmq",
+    category: "Queue",
+    description: "Reliable AMQP message broker with built-in management console for async job queues.",
+    versions: ["4.0", "3.13"],
+    runtime: "AMQP Broker",
+    port: "15672",
+    featured: false,
+  },
+  {
+    name: "phpMyAdmin",
+    skill: "phpmyadmin",
+    category: "Database",
+    description: "Web-based administration tool for managing MySQL and MariaDB tables, queries, and exports.",
+    versions: ["5.2.1", "5.2"],
+    runtime: "PHP · Docker",
+    port: "8081",
+    featured: false,
+    dockerOnly: true,
+  },
+  {
+    name: "Git",
+    skill: "git",
+    category: "DevOps",
+    description: "Distributed version control system required for repository cloning, branches, and webhooks.",
+    versions: ["2.47", "2.46", "2.45"],
+    runtime: "CLI · Cross-OS",
+    port: "0",
+    featured: false,
+  },
+  {
+    name: "Cloudflared",
+    skill: "cloudflared",
+    category: "DevOps",
+    description: "Cloudflare Tunnel daemon exposing local services securely without opening firewall ports.",
+    versions: ["2024.11", "2024.10"],
+    runtime: "Zero-Trust Tunnel",
+    port: "0",
+    featured: true,
+  },
+  {
+    name: "PM2",
+    skill: "pm2",
+    category: "DevOps",
+    description: "Production process manager for Node.js, Bun, and Python scripts with zero-downtime reloads.",
+    versions: ["5.4", "5.3"],
+    runtime: "Node.js · Daemon",
+    port: "9615",
+    featured: false,
+  },
+  {
+    name: "FFmpeg",
+    skill: "ffmpeg",
+    category: "Tools",
+    description: "Complete cross-platform media processing suite to convert, stream, and transcode video/audio.",
+    versions: ["7.1", "7.0", "6.1"],
+    runtime: "Media CLI",
+    port: "0",
+    featured: false,
+  },
+  {
+    name: "Supervisor",
+    skill: "supervisor",
+    category: "DevOps",
+    description: "Client/server process control system to monitor and auto-restart background worker processes.",
+    versions: ["4.2", "4.1"],
+    runtime: "Process Daemon",
+    port: "9001",
+    featured: false,
+  },
+  {
+    name: "Grafana",
+    skill: "grafana",
+    category: "Monitoring",
+    description: "Observability platform for system metrics, Prometheus queries, logs, and alerting.",
+    versions: ["11.3", "11.2", "10.4"],
+    runtime: "Observability UI",
+    port: "3000",
+    featured: true,
+  },
+  {
+    name: "Prometheus",
+    skill: "prometheus",
+    category: "Monitoring",
+    description: "Open-source systems monitoring and alerting time-series database for scraping exporters.",
+    versions: ["3.0", "2.55", "2.53"],
+    runtime: "TSDB Scraper",
+    port: "9090",
+    featured: false,
+  },
+  {
+    name: "MinIO",
+    skill: "minio",
+    category: "Storage",
+    description: "High-performance S3-compatible private object storage server with web admin console.",
+    versions: ["2024.11", "2024.10"],
+    runtime: "S3 Object Store",
+    port: "9000",
+    featured: false,
+  },
+  {
+    name: "Gitea",
+    skill: "gitea",
+    category: "DevOps",
+    description: "Fast, painless self-hosted Git service with pull requests, actions CI, and package registry.",
+    versions: ["1.22", "1.21"],
+    runtime: "Go · Self-Hosted",
+    port: "3000",
+    featured: false,
+  },
+  {
+    name: "n8n",
+    skill: "n8n",
+    category: "Automation",
+    description: "Fair-code workflow automation tool connecting webhooks, APIs, databases, and AI agents.",
+    versions: ["1.69", "1.66"],
+    runtime: "Node.js · Workflows",
+    port: "5678",
+    featured: true,
+  },
+  {
+    name: "Portainer",
+    skill: "portainer",
+    category: "Containers",
+    description: "Visual Docker management dashboard to inspect stacks, containers, volumes, and networks.",
+    versions: ["2.24 LTS", "2.21"],
+    runtime: "Docker UI",
+    port: "9443",
+    featured: true,
+    dockerOnly: true,
+  },
+  {
+    name: "Uptime Kuma",
+    skill: "uptime-kuma",
+    category: "Monitoring",
+    description: "Self-hosted status page & uptime monitor for HTTP(S), TCP, ping, and Discord/Slack alerts.",
+    versions: ["1.23", "1.22"],
+    runtime: "Node.js · Docker",
+    port: "3001",
+    featured: true,
+    dockerOnly: true,
+  },
+  {
+    name: "Ghost CMS",
+    skill: "ghost",
+    category: "CMS",
+    description: "Modern independent publishing & membership newsletter CMS powered by Node.js.",
+    versions: ["5.99", "5.95"],
+    runtime: "Node.js · Docker",
+    port: "2368",
+    featured: false,
+    dockerOnly: true,
+  },
 ];
 
-type App = (typeof apps)[number];
+type App = {
+  name: string;
+  skill: string;
+  category: string;
+  description: string;
+  versions: string[];
+  runtime: string;
+  port: string;
+  featured: boolean;
+  dockerOnly?: boolean;
+};
 
 type InstalledAppRow = {
   dbId?: number;
@@ -433,16 +748,25 @@ export function ApplicationsWorkspace() {
   };
 
   const osType = Object.values(catalogMap)[0]?.os_type;
+  const hostOsLabel =
+    osType === "darwin"
+      ? "macOS (Homebrew)"
+      : osType === "windows"
+      ? "Windows (winget / choco)"
+      : osType === "linux"
+      ? "Linux (apt / dnf / pacman)"
+      : "Linux · macOS · Windows";
 
   return (
     <>
       <PageHeader
         title="Application Library"
-        desc="1-Click deploy via Docker containers or real multi-OS native installers (Linux / macOS / Windows)"
+        desc="1-Click deploy via Docker containers or real multi-OS native installers (Linux apt/dnf/pacman · macOS Homebrew · Windows winget/choco)"
         action={
           <div className="flex flex-wrap items-center gap-3">
+            <Pill tone="muted">All OS: Linux · macOS · Windows</Pill>
             <Pill tone={isLive ? "success" : "muted"}>
-              {isLive ? `● Connected (${osType ? osType.toUpperCase() : "Live Engine"})` : "● Preset Templates"}
+              {isLive ? `● Connected (${hostOsLabel})` : "● Preset Templates"}
             </Pill>
             {import.meta.env.MODE !== "test" && (
               <Button variant="outline" size="sm" onClick={() => { loadLiveApps(); toast.success("Application status refreshed"); }}>
@@ -539,6 +863,7 @@ export function ApplicationsWorkspace() {
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
             {visible.map((app) => {
               const cat = catalogMap[app.name];
+              const allowNative = cat ? cat.native_supported !== false : !app.dockerOnly;
               return (
                 <article
                   key={app.name}
@@ -575,6 +900,7 @@ export function ApplicationsWorkspace() {
                       <Server className="size-3 text-cyan" />
                       {app.runtime}
                     </span>
+                    {!allowNative && <Pill tone="primary">Docker Container</Pill>}
                     {isLive && cat?.native_installed && (
                       <Pill tone="success">
                         <Cpu className="size-3 mr-1 inline" />Native
@@ -595,12 +921,19 @@ export function ApplicationsWorkspace() {
                   <AppVersionActions
                     name={app.name}
                     versions={app.versions}
+                    allowNative={allowNative}
                     allowDocker={cat ? cat.docker_supported : app.name !== "Docker"}
                     installed={cat?.installed}
                     nativeInstalled={cat?.native_installed}
                     dockerInstalled={cat?.docker_installed}
                     dockerAvailable={cat?.docker_available ?? true}
-                    defaultMode={cat?.docker_installed && !cat?.native_installed ? "docker" : "native"}
+                    defaultMode={
+                      !allowNative
+                        ? "docker"
+                        : cat?.docker_installed && !cat?.native_installed
+                        ? "docker"
+                        : "native"
+                    }
                     installCommand={cat?.install_command}
                     uninstallCommand={cat?.uninstall_command}
                     onInstall={async (version, mode) => handleInstallCatalogApp(app, version, mode)}
@@ -899,6 +1232,7 @@ export function ApplicationsWorkspace() {
                 key={details.name}
                 name={details.name}
                 versions={details.versions}
+                allowNative={catalogMap[details.name]?.native_supported !== false && !details.dockerOnly}
                 allowDocker={catalogMap[details.name]?.docker_supported ?? details.name !== "Docker"}
                 installed={catalogMap[details.name]?.installed}
                 nativeInstalled={catalogMap[details.name]?.native_installed}

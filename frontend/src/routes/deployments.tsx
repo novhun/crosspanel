@@ -1,4 +1,4 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   Boxes,
@@ -9,11 +9,15 @@ import {
   Eye,
   EyeOff,
   FileArchive,
+  FileCode2,
+  FolderGit2,
   GitBranch,
   Github,
   Globe,
   KeyRound,
   Loader2,
+  Lock,
+  LogIn,
   Play,
   Plus,
   RefreshCw,
@@ -31,6 +35,7 @@ import {
 import { toast } from "sonner";
 import { Btn, PageHeader, Panel, Pill, Table, inputCls } from "@/components/cp/ui";
 import { SkillIcon } from "@/components/cp/SkillIcon";
+import { GitProvidersPanel } from "@/components/cp/GitProvidersPanel";
 import { meta } from "@/components/cp/meta";
 import {
   demoHistory,
@@ -46,8 +51,17 @@ import {
   type DeployStatus,
 } from "@/components/cp/deploy-data";
 import { cn } from "@/lib/utils";
+import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
 import { deployApi } from "@/api/deploy.api";
-import type { DeployedApp, DeploymentHistoryRecord, DeployVariableItem } from "@/types/deploy.types";
+import type {
+  DeployedApp,
+  DeploymentHistoryRecord,
+  DeployVariableItem,
+  GitBranchItem,
+  GitConnectionItem,
+  GitProvidersResponse,
+  GitRepoItem,
+} from "@/types/deploy.types";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 
@@ -55,14 +69,39 @@ export const Route = createFileRoute("/deployments")({
   head: () =>
     meta(
       "Deployments",
-      "Deploy projects from Git, ZIP upload, or webhook with Node.js, Python, PHP, Go, Java, Ruby, static sites, and Docker."
+      "Deploy projects from GitHub, GitLab, ZIP upload, or webhook with Node.js, Python, PHP, Go, C# .NET Core, Java, Ruby, static sites, and Docker."
     ),
   component: Page,
 });
 
 const isTestMode = import.meta.env.MODE === "test";
-const tabs = ["Projects", "New Deployment", "Environment", "History"] as const;
+const tabs = ["Projects", "New Deployment", "Git Accounts", "Environment", "History"] as const;
 type Tab = (typeof tabs)[number];
+
+const emptyGitProviders: GitProvidersResponse = {
+  connections: [],
+  oauth: {
+    github: {
+      provider: "github",
+      configured: false,
+      client_id: "",
+      has_client_secret: false,
+      client_secret_masked: "",
+      base_url: "https://github.com",
+      api_url: "https://api.github.com",
+    },
+    gitlab: {
+      provider: "gitlab",
+      configured: false,
+      client_id: "",
+      has_client_secret: false,
+      client_secret_masked: "",
+      base_url: "https://gitlab.com",
+      api_url: "https://gitlab.com/api/v4",
+    },
+  },
+  cloud_importable: 0,
+};
 
 const methodIcon: Record<DeployMethod, typeof GitBranch> = {
   "Git push": GitBranch,
@@ -75,6 +114,7 @@ function runtimeSkillKey(runtime: string): string {
   if (r.includes("node")) return "nodejs";
   if (r.includes("python")) return "python";
   if (r.includes("php")) return "php";
+  if (r.includes("c#") || r.includes(".net") || r.includes("dotnet")) return "dotnet";
   if (r.includes("go")) return "go";
   if (r.includes("docker")) return "docker";
   if (r.includes("static")) return "html";
@@ -134,25 +174,65 @@ function parseAppVariables(app: DeployedApp): DeployVariableItem[] {
   return [];
 }
 
+function varsToEnvText(vars: DeployVariableItem[], env: "Production" | "Preview"): string {
+  return vars
+    .filter((v) => v.environment === env && v.name.trim())
+    .map((v) => {
+      const val = v.value ?? "";
+      return /[\s#"'\n]/.test(val) ? `${v.name.trim()}="${val.replace(/"/g, '\\"')}"` : `${v.name.trim()}=${val}`;
+    })
+    .join("\n");
+}
+
+function envTextToVars(raw: string, env: "Production" | "Preview", prefix: string): DeployVariableItem[] {
+  const out: DeployVariableItem[] = [];
+  raw.split(/\r?\n/).forEach((line, idx) => {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) return;
+    const cleaned = t.startsWith("export ") ? t.slice(7).trim() : t;
+    const eqIdx = cleaned.indexOf("=");
+    if (eqIdx <= 0) return;
+    const key = cleaned.slice(0, eqIdx).trim();
+    let val = cleaned.slice(eqIdx + 1).trim();
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+      val = val.slice(1, -1).replace(/\\"/g, '"');
+    }
+    if (key) {
+      out.push({ id: `${prefix}-${idx}-${key}`, name: key, value: val, environment: env });
+    }
+  });
+  return out;
+}
+
 function Page() {
   const [tab, setTab] = useState<Tab>("Projects");
   const [liveApps, setLiveApps] = useState<DeployedApp[]>([]);
   const [historyRecords, setHistoryRecords] = useState<DeploymentHistoryRecord[]>([]);
+  const [gitData, setGitData] = useState<GitProvidersResponse>(emptyGitProviders);
+  const [preferredConnId, setPreferredConnId] = useState<number | null>(null);
+  const [envTabAppId, setEnvTabAppId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
 
   const loadAll = async () => {
     if (isTestMode) return;
     setLoading(true);
     try {
-      const [appsRes, histRes] = await Promise.allSettled([
+      const [appsRes, histRes, gitRes] = await Promise.allSettled([
         deployApi.getApps(),
         deployApi.getHistory(),
+        deployApi.getGitProviders(),
       ]);
       if (appsRes.status === "fulfilled" && Array.isArray(appsRes.value)) {
         setLiveApps(appsRes.value);
       }
       if (histRes.status === "fulfilled" && Array.isArray(histRes.value)) {
         setHistoryRecords(histRes.value);
+      }
+      if (gitRes.status === "fulfilled" && gitRes.value && Array.isArray(gitRes.value.connections)) {
+        setGitData(gitRes.value);
+        if (!preferredConnId && gitRes.value.connections[0]) {
+          setPreferredConnId(gitRes.value.connections[0].id);
+        }
       }
     } finally {
       setLoading(false);
@@ -163,6 +243,10 @@ function Page() {
     loadAll();
   }, []);
 
+  useCrossPanelSync(() => {
+    loadAll();
+  });
+
   const projectsList = isTestMode ? demoProjects : liveApps.map(mapDeployedAppToProject);
   const stats = projectStats(projectsList);
 
@@ -170,12 +254,26 @@ function Page() {
     <>
       <PageHeader
         title="Deployments"
-        desc="Host and deploy projects from Git, ZIP upload, or webhook — synced to CrossPanel processes, containers, websites, and .env."
+        desc="Host and deploy projects from GitHub, GitLab, ZIP upload, or webhook — synced in real time to CrossPanel processes, .env files, and Website."
         action={
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {!isTestMode && <Pill tone="success">● Real-Time Sync</Pill>}
             <Btn variant="ghost" onClick={loadAll} disabled={loading}>
               <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
               Refresh
+            </Btn>
+            <Btn
+              variant="ghost"
+              className="border border-border"
+              onClick={() => setTab("Git Accounts")}
+            >
+              <SkillIcon name="github" size={15} />
+              <SkillIcon name="gitlab" size={15} />
+              <span>
+                {gitData.connections.length > 0
+                  ? `Git Accounts (${gitData.connections.length})`
+                  : "Login GitHub / GitLab"}
+              </span>
             </Btn>
             <Btn onClick={() => setTab("New Deployment")}>
               <Plus className="h-4 w-4" />
@@ -221,18 +319,43 @@ function Page() {
       </div>
 
       {tab === "Projects" && (
-        <ProjectsTab projectsList={projectsList} onRefresh={loadAll} />
+        <ProjectsTab
+          projectsList={projectsList}
+          liveApps={liveApps}
+          onRefresh={loadAll}
+          onOpenEnv={(appId) => {
+            setEnvTabAppId(appId);
+            setTab("Environment");
+          }}
+        />
       )}
       {tab === "New Deployment" && (
         <NewDeploymentTab
+          gitData={gitData}
+          preferredConnId={preferredConnId}
+          onOpenGitAccounts={() => setTab("Git Accounts")}
+          onRefreshGit={loadAll}
           onCreated={() => {
             loadAll();
             setTab("Projects");
           }}
         />
       )}
+      {tab === "Git Accounts" && (
+        <GitProvidersPanel
+          connections={gitData.connections}
+          oauth={gitData.oauth}
+          cloudImportable={gitData.cloud_importable}
+          isTestMode={isTestMode}
+          onRefresh={loadAll}
+          onSelectAccount={(conn) => {
+            setPreferredConnId(conn.id);
+            setTab("New Deployment");
+          }}
+        />
+      )}
       {tab === "Environment" && (
-        <EnvironmentTab liveApps={liveApps} onSaved={loadAll} />
+        <EnvironmentTab liveApps={liveApps} initialAppId={envTabAppId} onSaved={loadAll} />
       )}
       {tab === "History" && (
         <HistoryTab historyRecords={historyRecords} />
@@ -243,10 +366,14 @@ function Page() {
 
 function ProjectsTab({
   projectsList,
+  liveApps,
   onRefresh,
+  onOpenEnv,
 }: {
   projectsList: DeployProject[];
+  liveApps: DeployedApp[];
   onRefresh: () => void;
+  onOpenEnv: (appId: number) => void;
 }) {
   const navigate = useNavigate();
   const [query, setQuery] = useState("");
@@ -254,6 +381,11 @@ function ProjectsTab({
   const [engineFilter, setEngineFilter] = useState<"All" | "Native" | "Docker">("All");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [logDialog, setLogDialog] = useState<{ title: string; logs: string } | null>(null);
+
+  const envCountByAppId: Record<number, number> = {};
+  for (const a of liveApps) {
+    envCountByAppId[a.id] = parseAppVariables(a).filter((v) => v.environment === "Production").length;
+  }
 
   const projects = filterProjects(projectsList, query, status).filter((p) => {
     if (engineFilter === "All") return true;
@@ -275,6 +407,7 @@ function ProjectsTab({
         const res = await deployApi.controlApp(project.id, action);
         toast.success(res.message || `${project.name} ${action}ed`);
       }
+      broadcastSync("deployment", action);
       onRefresh();
     } catch (err: any) {
       toast.error((err?.detail as any)?.detail || err?.message || `Failed to ${action} ${project.name}`);
@@ -302,6 +435,7 @@ function ProjectsTab({
     try {
       const res = await deployApi.deleteApp(project.id);
       toast.success(res.message || `Deleted ${project.name}`);
+      broadcastSync("deployment", "deleted");
       onRefresh();
     } catch (err: any) {
       toast.error((err?.detail as any)?.detail || err?.message || "Failed to delete deployment");
@@ -453,6 +587,27 @@ function ProjectsTab({
                   Logs
                 </Btn>
 
+                <Btn
+                  variant="ghost"
+                  className="px-2.5 py-1.5 text-xs"
+                  title="Edit per-project .env file (syncs to Website)"
+                  onClick={() => onOpenEnv(p.id)}
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-cyan" />
+                  .env{!isTestMode ? ` (${envCountByAppId[p.id] ?? 0})` : ""}
+                </Btn>
+
+                {!isTestMode && (
+                  <Link
+                    to="/website"
+                    className="inline-flex items-center gap-1 rounded-lg border border-border px-2.5 py-1.5 text-xs text-muted-foreground hover:text-cyan"
+                    title="View synced host in Website"
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    Website
+                  </Link>
+                )}
+
                 {p.webhookUrl && (
                   <Button
                     size="sm"
@@ -523,22 +678,114 @@ function ProjectsTab({
   );
 }
 
-function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
+function NewDeploymentTab({
+  gitData,
+  preferredConnId,
+  onOpenGitAccounts,
+  onRefreshGit,
+  onCreated,
+}: {
+  gitData: GitProvidersResponse;
+  preferredConnId: number | null;
+  onOpenGitAccounts: () => void;
+  onRefreshGit: () => void;
+  onCreated: () => void;
+}) {
   const [engineMode, setEngineMode] = useState<"native" | "docker">("native");
   const [runtime, setRuntime] = useState(runtimes[0]?.name ?? "Node.js");
   const [version, setVersion] = useState(runtimes[0]?.versions[0] ?? "20");
   const [method, setMethod] = useState<DeployMethod>("Git push");
   const [provider, setProvider] = useState<"GitHub" | "GitLab">("GitHub");
   const [name, setName] = useState("");
+  const [nameDirty, setNameDirty] = useState(false);
   const [domain, setDomain] = useState("");
+  const [domainDirty, setDomainDirty] = useState(false);
   const [repo, setRepo] = useState("");
   const [branch, setBranch] = useState("main");
   const [port, setPort] = useState("3000");
   const [installCommand, setInstallCommand] = useState("");
   const [buildCommand, setBuildCommand] = useState("");
   const [startCommand, setStartCommand] = useState("");
+  const [envText, setEnvText] = useState("");
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const [selectedConnId, setSelectedConnId] = useState<number | null>(
+    preferredConnId ?? gitData.connections[0]?.id ?? null
+  );
+  const [repos, setRepos] = useState<GitRepoItem[]>([]);
+  const [reposLoading, setReposLoading] = useState(false);
+  const [repoSearch, setRepoSearch] = useState("");
+  const [selectedRepoSlug, setSelectedRepoSlug] = useState<string | null>(null);
+  const [branches, setBranches] = useState<GitBranchItem[]>([]);
+  const [branchesLoading, setBranchesLoading] = useState(false);
+  const [importingCloud, setImportingCloud] = useState(false);
+
+  useEffect(() => {
+    if (preferredConnId && gitData.connections.some((c) => c.id === preferredConnId)) {
+      setSelectedConnId(preferredConnId);
+    } else if (!selectedConnId && gitData.connections[0]) {
+      setSelectedConnId(gitData.connections[0].id);
+    }
+  }, [preferredConnId, gitData.connections, selectedConnId]);
+
+  const loadRepos = async (connId: number) => {
+    if (isTestMode) return;
+    setReposLoading(true);
+    try {
+      const list = await deployApi.getGitRepos(connId);
+      setRepos(Array.isArray(list) ? list : []);
+    } catch (err: any) {
+      setRepos([]);
+      toast.error((err?.detail as any)?.detail || err?.message || "Could not load repositories");
+    } finally {
+      setReposLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (selectedConnId && method !== "Upload ZIP") {
+      loadRepos(selectedConnId);
+    } else {
+      setRepos([]);
+    }
+  }, [selectedConnId, method]);
+
+  const activeConn: GitConnectionItem | undefined = gitData.connections.find(
+    (c) => c.id === selectedConnId
+  );
+
+  async function pickRepository(item: GitRepoItem) {
+    if (!activeConn) return;
+    setSelectedRepoSlug(item.full_name);
+    setProvider(activeConn.provider === "gitlab" ? "GitLab" : "GitHub");
+    setRepo(item.clone_url || item.full_name);
+    setBranch(item.default_branch || "main");
+
+    const sanitizedName = item.name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-|-$/g, "");
+    if (!nameDirty && sanitizedName) {
+      setName(sanitizedName);
+      if (!domainDirty) {
+        setDomain(`${sanitizedName}.localhost`);
+      }
+    }
+    if (item.suggested_runtime && engineMode === "native") {
+      setRuntime(item.suggested_runtime);
+      setVersion(versionsFor(item.suggested_runtime)[0] ?? "latest");
+    }
+
+    if (!isTestMode) {
+      setBranchesLoading(true);
+      try {
+        const branchList = await deployApi.getGitBranches(activeConn.id, item.full_name);
+        setBranches(Array.isArray(branchList) ? branchList : []);
+      } catch {
+        setBranches([]);
+      } finally {
+        setBranchesLoading(false);
+      }
+    }
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -565,9 +812,11 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
         fd.append("install_command", installCommand.trim());
         fd.append("build_command", buildCommand.trim());
         fd.append("start_command", startCommand.trim());
+        if (envText.trim()) fd.append("env_vars", envText.trim());
         const res = await deployApi.deployZip(fd);
         if (res.success) toast.success(res.message);
         else toast.error(res.message);
+        broadcastSync("deployment", "created");
         onCreated();
         return;
       }
@@ -577,8 +826,8 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
         ? cleanRepo.includes("://") || cleanRepo.endsWith(".git")
           ? cleanRepo
           : provider === "GitLab"
-          ? `https://gitlab.com/${cleanRepo}.git`
-          : `https://github.com/${cleanRepo}.git`
+          ? `${activeConn?.provider === "gitlab" ? activeConn.web_url : "https://gitlab.com"}/${cleanRepo}.git`
+          : `${activeConn?.provider === "github" ? activeConn.web_url : "https://github.com"}/${cleanRepo}.git`
         : "";
 
       const res = await deployApi.deployGit({
@@ -590,16 +839,19 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
         runtime,
         runtime_version: version,
         deploy_method: method,
+        ...(selectedConnId ? { git_connection_id: selectedConnId } : {}),
         ...(domain.trim() ? { domain: domain.trim() } : {}),
         ...(installCommand.trim() ? { install_command: installCommand.trim() } : {}),
         ...(buildCommand.trim() ? { build_command: buildCommand.trim() } : {}),
         ...(startCommand.trim() ? { start_command: startCommand.trim() } : {}),
+        ...(envText.trim() ? { env_text: envText.trim() } : {}),
       });
       if (res.success) {
         toast.success(res.message || `Deployed ${name.trim()}`);
       } else {
         toast.error(res.message || "Deployment finished with build errors (check Logs)");
       }
+      broadcastSync("deployment", "created");
       onCreated();
     } catch (err: any) {
       toast.error((err?.detail as any)?.detail || err?.message || "Deployment failed");
@@ -607,6 +859,12 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
       setSubmitting(false);
     }
   }
+
+  const filteredRepos = repos.filter((r) => {
+    const q = repoSearch.trim().toLowerCase();
+    if (!q) return true;
+    return r.full_name.toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q);
+  });
 
   return (
     <div className="grid gap-5 lg:grid-cols-3">
@@ -691,7 +949,10 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
               className={inputCls}
               placeholder="my-app"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                setNameDirty(true);
+              }}
             />
           </label>
           <label className="block space-y-1.5 text-sm">
@@ -712,7 +973,10 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
               className={inputCls}
               placeholder="my-app.localhost"
               value={domain}
-              onChange={(e) => setDomain(e.target.value)}
+              onChange={(e) => {
+                setDomain(e.target.value);
+                setDomainDirty(true);
+              }}
             />
           </label>
 
@@ -732,6 +996,162 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
             </label>
           ) : (
             <>
+              <div className="space-y-3 rounded-xl border border-border bg-secondary/25 p-3.5 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FolderGit2 className="h-4 w-4 text-cyan" />
+                    <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Import from GitHub / GitLab Account
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {gitData.connections.length === 0 && gitData.cloud_importable > 0 && (
+                      <Btn
+                        type="button"
+                        variant="ghost"
+                        className="border border-cyan/40 px-2.5 py-1 text-xs text-cyan"
+                        disabled={importingCloud}
+                        onClick={async () => {
+                          setImportingCloud(true);
+                          try {
+                            const res = await deployApi.importGitFromCloud();
+                            toast.success(res.message);
+                            onRefreshGit();
+                          } catch (err: any) {
+                            toast.error((err?.detail as any)?.detail || err?.message || "Import failed");
+                          } finally {
+                            setImportingCloud(false);
+                          }
+                        }}
+                      >
+                        Import from Cloud ({gitData.cloud_importable})
+                      </Btn>
+                    )}
+                    <Btn
+                      type="button"
+                      variant="ghost"
+                      className="border border-border px-2.5 py-1 text-xs"
+                      onClick={onOpenGitAccounts}
+                    >
+                      <LogIn className="h-3.5 w-3.5 text-cyan" />
+                      {gitData.connections.length > 0 ? "Manage Git Accounts" : "Login to GitHub / GitLab"}
+                    </Btn>
+                  </div>
+                </div>
+
+                {gitData.connections.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    Sign in to your GitHub or GitLab account to browse private/public repositories & branches with 1 click, or enter a public repo URL manually below.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {gitData.connections.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setSelectedConnId(c.id)}
+                          className={cn(
+                            "inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition",
+                            selectedConnId === c.id
+                              ? "border-cyan/60 bg-cyan/15 text-foreground"
+                              : "border-border bg-card/60 text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          <SkillIcon name={c.provider} size={14} />
+                          <span>@{c.account_login}</span>
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedConnId(null);
+                          setSelectedRepoSlug(null);
+                          setBranches([]);
+                        }}
+                        className={cn(
+                          "rounded-lg border px-2.5 py-1.5 text-xs transition",
+                          selectedConnId === null
+                            ? "border-primary/60 bg-primary/15 text-foreground"
+                            : "border-border text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        Manual URL
+                      </button>
+                      {activeConn && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="ml-auto h-7 px-2 text-xs"
+                          onClick={() => loadRepos(activeConn.id)}
+                          disabled={reposLoading}
+                        >
+                          <RefreshCw className={cn("mr-1 h-3 w-3", reposLoading && "animate-spin")} />
+                          Refresh Repos
+                        </Button>
+                      )}
+                    </div>
+
+                    {activeConn && (
+                      <div className="space-y-2">
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                          <input
+                            className={cn(inputCls, "h-8 pl-8 text-xs")}
+                            placeholder={`Filter @${activeConn.account_login} repositories...`}
+                            value={repoSearch}
+                            onChange={(e) => setRepoSearch(e.target.value)}
+                          />
+                        </div>
+
+                        {reposLoading ? (
+                          <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
+                            <Loader2 className="h-4 w-4 animate-spin text-cyan" />
+                            Loading repositories from {activeConn.provider === "gitlab" ? "GitLab" : "GitHub"}...
+                          </div>
+                        ) : (
+                          <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                            {filteredRepos.map((r) => (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => pickRepository(r)}
+                                className={cn(
+                                  "flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition",
+                                  selectedRepoSlug === r.full_name
+                                    ? "border-cyan/60 bg-cyan/10"
+                                    : "border-border/70 bg-card/50 hover:bg-accent"
+                                )}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    {r.private && <Lock className="h-3 w-3 shrink-0 text-warning" />}
+                                    <span className="truncate font-mono font-semibold">{r.full_name}</span>
+                                  </div>
+                                  {r.description && (
+                                    <p className="truncate text-[11px] text-muted-foreground">{r.description}</p>
+                                  )}
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  {r.language && <Pill tone="primary">{r.language}</Pill>}
+                                  <Pill tone="muted">{r.default_branch}</Pill>
+                                </div>
+                              </button>
+                            ))}
+                            {filteredRepos.length === 0 && (
+                              <p className="py-3 text-center text-xs text-muted-foreground">
+                                No repositories match your filter.
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <label className="block space-y-1.5 text-sm">
                 <span className="text-muted-foreground">Git provider</span>
                 <select
@@ -756,13 +1176,30 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
                 />
               </label>
               <label className="block space-y-1.5 text-sm">
-                <span className="text-muted-foreground">Branch</span>
-                <input
-                  className={`${inputCls} font-mono`}
-                  placeholder="main"
-                  value={branch}
-                  onChange={(e) => setBranch(e.target.value)}
-                />
+                <span className="flex items-center justify-between text-muted-foreground">
+                  <span>Branch</span>
+                  {branchesLoading && <Loader2 className="h-3 w-3 animate-spin text-cyan" />}
+                </span>
+                {branches.length > 0 ? (
+                  <select
+                    className={`${inputCls} font-mono`}
+                    value={branch}
+                    onChange={(e) => setBranch(e.target.value)}
+                  >
+                    {branches.map((b) => (
+                      <option key={b.name} value={b.name}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className={`${inputCls} font-mono`}
+                    placeholder="main"
+                    value={branch}
+                    onChange={(e) => setBranch(e.target.value)}
+                  />
+                )}
               </label>
             </>
           )}
@@ -774,8 +1211,12 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
               className={inputCls}
               value={runtime}
               onChange={(e) => {
-                setRuntime(e.target.value);
-                setVersion(versionsFor(e.target.value)[0] ?? "");
+                const nextRuntime = e.target.value;
+                setRuntime(nextRuntime);
+                setVersion(versionsFor(nextRuntime)[0] ?? "");
+                if (/c#|\.net|dotnet/i.test(nextRuntime) && port === "3000") {
+                  setPort("5000");
+                }
               }}
             >
               {runtimes.map((r) => (
@@ -801,7 +1242,11 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
             <span className="text-muted-foreground">Install command (optional)</span>
             <input
               className={cn(inputCls, "font-mono text-xs")}
-              placeholder="npm install or pip install -r requirements.txt"
+              placeholder={
+                /c#|\.net|dotnet/i.test(runtime)
+                  ? "dotnet restore"
+                  : "npm install or pip install -r requirements.txt"
+              }
               value={installCommand}
               onChange={(e) => setInstallCommand(e.target.value)}
             />
@@ -810,7 +1255,9 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
             <span className="text-muted-foreground">Build command (optional)</span>
             <input
               className={cn(inputCls, "font-mono text-xs")}
-              placeholder="npm run build"
+              placeholder={
+                /c#|\.net|dotnet/i.test(runtime) ? "dotnet publish -c Release -o ./out" : "npm run build"
+              }
               value={buildCommand}
               onChange={(e) => setBuildCommand(e.target.value)}
             />
@@ -819,9 +1266,30 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
             <span className="text-muted-foreground">Start command (auto-detected if blank)</span>
             <input
               className={cn(inputCls, "font-mono text-xs")}
-              placeholder="npm start or python3 -m uvicorn main:app --host 0.0.0.0 --port 3000"
+              placeholder={
+                /c#|\.net|dotnet/i.test(runtime)
+                  ? `dotnet ./out/App.dll --urls http://0.0.0.0:${port || "5000"} (auto-detected from .csproj/.runtimeconfig.json)`
+                  : "npm start or python3 -m uvicorn main:app --host 0.0.0.0 --port 3000"
+              }
               value={startCommand}
               onChange={(e) => setStartCommand(e.target.value)}
+            />
+          </label>
+
+          <label className="block space-y-1.5 text-sm sm:col-span-2">
+            <span className="flex items-center justify-between text-muted-foreground">
+              <span className="flex items-center gap-1.5">
+                <KeyRound className="h-3.5 w-3.5 text-cyan" />
+                Project <code className="font-mono">.env</code> Variables (optional — auto-written &amp; synced to Website)
+              </span>
+            </span>
+            <textarea
+              rows={4}
+              spellCheck={false}
+              className={cn(inputCls, "h-auto py-2.5 font-mono text-xs leading-5")}
+              placeholder={"NODE_ENV=production\nDATABASE_URL=postgres://...\nAPI_KEY=your_key"}
+              value={envText}
+              onChange={(e) => setEnvText(e.target.value)}
             />
           </label>
 
@@ -862,38 +1330,73 @@ function NewDeploymentTab({ onCreated }: { onCreated: () => void }) {
 
 function EnvironmentTab({
   liveApps,
+  initialAppId,
   onSaved,
 }: {
   liveApps: DeployedApp[];
+  initialAppId: number | null;
   onSaved: () => void;
 }) {
-  const [selectedAppId, setSelectedAppId] = useState<number | null>(liveApps[0]?.id ?? null);
+  const [selectedAppId, setSelectedAppId] = useState<number | null>(
+    initialAppId ?? liveApps[0]?.id ?? null
+  );
   const [env, setEnv] = useState<"Production" | "Preview">("Production");
+  const [editorMode, setEditorMode] = useState<"kv" | "raw">("kv");
   const [show, setShow] = useState(false);
   const [allVars, setAllVars] = useState<DeployVariableItem[]>([]);
+  const [rawText, setRawText] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (!selectedAppId && liveApps.length > 0 && liveApps[0]) {
+    if (initialAppId && liveApps.some((a) => a.id === initialAppId)) {
+      setSelectedAppId(initialAppId);
+    } else if (!selectedAppId && liveApps.length > 0 && liveApps[0]) {
       setSelectedAppId(liveApps[0].id);
     }
-  }, [liveApps, selectedAppId]);
+  }, [initialAppId, liveApps, selectedAppId]);
 
   useEffect(() => {
     const app = liveApps.find((a) => a.id === selectedAppId);
     if (app) {
-      setAllVars(parseAppVariables(app));
+      const parsed = parseAppVariables(app);
+      setAllVars(parsed);
+      setRawText(varsToEnvText(parsed, env));
     }
-  }, [selectedAppId, liveApps]);
+  }, [selectedAppId, liveApps, env]);
 
+  const selectedApp = liveApps.find((a) => a.id === selectedAppId);
   const visibleVars = allVars.filter((v) => v.environment === env);
 
-  async function handleSaveEnv() {
+  function switchEditorMode(next: "kv" | "raw") {
+    if (next === editorMode) return;
+    if (next === "raw") {
+      setRawText(varsToEnvText(allVars, env));
+    } else {
+      const parsedEnvVars = envTextToVars(rawText, env, `env-${selectedAppId || 0}-${env}`);
+      setAllVars((prev) => [...prev.filter((v) => v.environment !== env), ...parsedEnvVars]);
+    }
+    setEditorMode(next);
+  }
+
+  async function handleSaveEnv(restart = false) {
     if (isTestMode || !selectedAppId) return;
     setSaving(true);
     try {
-      const cleaned = allVars.filter((v) => v.name.trim());
-      const res = await deployApi.updateEnv(selectedAppId, cleaned);
+      let res;
+      if (editorMode === "raw" && env === "Production") {
+        res = await deployApi.updateEnv(selectedAppId, { rawEnv: rawText, restart });
+      } else {
+        const nextAll =
+          editorMode === "raw"
+            ? [
+                ...allVars.filter((v) => v.environment !== env),
+                ...envTextToVars(rawText, env, `env-${selectedAppId}-${env}`),
+              ]
+            : allVars;
+        const cleaned = nextAll.filter((v) => v.name.trim());
+        res = await deployApi.updateEnv(selectedAppId, cleaned, { restart });
+      }
+      broadcastSync("deployment", "env_updated");
       toast.success(res.message);
       onSaved();
     } catch (err: any) {
@@ -905,20 +1408,20 @@ function EnvironmentTab({
 
   return (
     <Panel
-      title="Environment Variables (.env Sync)"
+      title="Per-Project .env Editor (Synced to Website & Disk)"
       icon={KeyRound}
       action={
         <div className="flex flex-wrap items-center gap-2">
           {!isTestMode && liveApps.length > 0 && (
             <select
               aria-label="Project environment selector"
-              className={`${inputCls} h-9 w-48 text-xs`}
+              className={`${inputCls} h-9 w-52 text-xs`}
               value={selectedAppId ?? ""}
               onChange={(e) => setSelectedAppId(Number(e.target.value))}
             >
               {liveApps.map((a) => (
                 <option key={a.id} value={a.id}>
-                  {a.name}
+                  {a.name} ({parseAppVariables(a).filter((v) => v.environment === "Production").length} vars)
                 </option>
               ))}
             </select>
@@ -938,21 +1441,82 @@ function EnvironmentTab({
               </button>
             ))}
           </div>
-          <Button size="sm" variant="outline" onClick={() => setShow(!show)} aria-label="Toggle variable visibility">
-            {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-          </Button>
+          <div className="flex rounded-lg border border-border p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => switchEditorMode("kv")}
+              className={cn(
+                "rounded-md px-2.5 py-1",
+                editorMode === "kv" && "bg-cyan font-semibold text-primary-foreground"
+              )}
+            >
+              Key / Value
+            </button>
+            <button
+              type="button"
+              onClick={() => switchEditorMode("raw")}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-md px-2.5 py-1",
+                editorMode === "raw" && "bg-cyan font-semibold text-primary-foreground"
+              )}
+            >
+              <FileCode2 className="h-3 w-3" />
+              Raw .env
+            </button>
+          </div>
+          {editorMode === "kv" && (
+            <Button size="sm" variant="outline" onClick={() => setShow(!show)} aria-label="Toggle variable visibility">
+              {show ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+            </Button>
+          )}
         </div>
       }
     >
-      <p className="mb-3 text-xs text-muted-foreground">
-        Persisted to CrossPanel database and synced directly to <code className="font-mono">.env</code> in the project workspace for{" "}
-        {env.toLowerCase()} builds.
-      </p>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan/25 bg-cyan/5 px-3 py-2 text-xs">
+        <span className="text-muted-foreground">
+          Each project maintains its own <code className="font-mono text-cyan">.env</code> file on disk, synced in real time with{" "}
+          {selectedApp?.domain ? (
+            <strong className="font-mono text-foreground">{selectedApp.domain}</strong>
+          ) : (
+            "its Website entry"
+          )}
+          .
+        </span>
+        {!isTestMode && (
+          <Link to="/website" className="inline-flex items-center gap-1 font-medium text-cyan hover:underline">
+            View on Website Page <ExternalLink className="h-3 w-3" />
+          </Link>
+        )}
+      </div>
 
       {!isTestMode && liveApps.length === 0 ? (
         <p className="py-10 text-center text-sm text-muted-foreground">
           Deploy a project first to manage its environment variables.
         </p>
+      ) : editorMode === "raw" ? (
+        <div className="space-y-3">
+          <textarea
+            aria-label="Raw .env content"
+            rows={10}
+            spellCheck={false}
+            placeholder={"NODE_ENV=production\nPORT=3000\nDATABASE_URL=postgres://..."}
+            className={cn(inputCls, "h-auto py-3 font-mono text-xs leading-6")}
+            value={rawText}
+            onChange={(e) => setRawText(e.target.value)}
+          />
+          {!isTestMode && selectedAppId && (
+            <div className="flex flex-wrap justify-end gap-2">
+              <Btn variant="ghost" onClick={() => handleSaveEnv(false)} disabled={saving}>
+                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                Save .env &amp; Sync Website
+              </Btn>
+              <Btn onClick={() => handleSaveEnv(true)} disabled={saving}>
+                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                Save &amp; Restart Process
+              </Btn>
+            </div>
+          )}
+        </div>
       ) : (
         <div className="space-y-2.5">
           {visibleVars.map((item) => (
@@ -1007,10 +1571,16 @@ function EnvironmentTab({
               Add Variable
             </Btn>
             {!isTestMode && selectedAppId && (
-              <Btn onClick={handleSaveEnv} disabled={saving}>
-                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-                Save Environment
-              </Btn>
+              <>
+                <Btn variant="ghost" onClick={() => handleSaveEnv(false)} disabled={saving}>
+                  {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                  Save .env &amp; Sync Website
+                </Btn>
+                <Btn onClick={() => handleSaveEnv(true)} disabled={saving}>
+                  {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                  Save &amp; Restart Process
+                </Btn>
+              </>
             )}
           </div>
         </div>

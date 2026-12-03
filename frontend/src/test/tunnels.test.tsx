@@ -28,4 +28,32 @@ describe("Tunnel previews", () => {
     fireEvent.change(screen.getByLabelText("Tunnel status filter"), { target: { value: "Offline" } });
     expect(screen.getAllByRole("article")).toHaveLength(1);
   });
+  it("switches between Auto Cloud Connect and Manual Connect modes in modal", () => {
+    render(<TunnelsWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "New Tunnel" }));
+
+    const modeGroup = within(screen.getByRole("group", { name: "Connection option" }));
+    const autoBtn = modeGroup.getByRole("button", { name: /Auto \(API Cloud Connect\)/i });
+    const manualBtn = modeGroup.getByRole("button", { name: /Manual Connect/i });
+    expect(manualBtn).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(autoBtn);
+    expect(autoBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Cloud Connect profile")).toBeInTheDocument();
+
+    fireEvent.click(manualBtn);
+    expect(manualBtn).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: /Manual Connector Token/i }));
+    fireEvent.change(screen.getByLabelText("Manual connector token"), { target: { value: "eyJ-test-token-123" } });
+    fireEvent.change(screen.getByLabelText("Public domain"), { target: { value: "manual.crosspanel.dev" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create & Connect" }));
+
+    expect(screen.getByRole("article", { name: "manual.crosspanel.dev tunnel" })).toHaveTextContent("Manual · Token");
+  });
+  it("filters tunnels by Auto Cloud vs Manual connection mode", () => {
+    render(<TunnelsWorkspace />);
+    fireEvent.change(screen.getByLabelText("Tunnel connection mode filter"), { target: { value: "auto_cloud" } });
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(screen.getByRole("article", { name: "app.crosspanel.dev tunnel" })).toBeInTheDocument();
+  });
 });

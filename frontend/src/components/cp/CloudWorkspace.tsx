@@ -50,6 +50,7 @@ import {
 } from "@/api/cloud.api";
 import { tasksApi, type QueueTask } from "@/api/tasks.api";
 import { websiteApi, type WebsiteItem } from "@/api/website.api";
+import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
 
 const isTestMode = import.meta.env.MODE === "test";
 
@@ -95,14 +96,30 @@ const defaultPresets: CloudProviderPreset[] = [
     id: "cloudflare",
     name: "Cloudflare API v4",
     category: "dns",
-    description: "Manage DNS zones, create A/CNAME/TXT records for CrossPanel websites, and purge edge cache.",
+    description: "Manage DNS zones, auto-provision Zero Trust Named Tunnels + CNAME records, and purge edge cache.",
     default_base_url: "https://api.cloudflare.com/client/v4",
     auth_type: "bearer",
     auth_header: "Authorization",
-    token_hint: "Cloudflare API Token",
+    token_hint: "Cloudflare API Token (Zone:Read/DNS:Edit + Account:Cloudflare Tunnel:Edit)",
     sample_endpoints: [
       { label: "Verify Token", method: "GET", path: "/user/tokens/verify" },
+      { label: "List Accounts", method: "GET", path: "/accounts?per_page=20" },
       { label: "List DNS Zones", method: "GET", path: "/zones?per_page=50" },
+    ],
+  },
+  {
+    id: "ngrok",
+    name: "Ngrok API",
+    category: "dns",
+    description: "Connect Ngrok REST API to auto-fetch tunnel authtokens, reserve custom domains, and launch managed Ngrok tunnels.",
+    default_base_url: "https://api.ngrok.com",
+    auth_type: "bearer",
+    auth_header: "Authorization",
+    token_hint: "Ngrok API Key (from dashboard.ngrok.com/api)",
+    sample_endpoints: [
+      { label: "Reserved Domains", method: "GET", path: "/reserved_domains?limit=50" },
+      { label: "Online Endpoints", method: "GET", path: "/endpoints?limit=50" },
+      { label: "Tunnel Credentials", method: "GET", path: "/credentials?limit=25" },
     ],
   },
   {
@@ -399,6 +416,10 @@ export function CloudWorkspace() {
     loadAll();
   }, []);
 
+  useCrossPanelSync(() => {
+    loadAll();
+  });
+
   const selectedConn = connections.find((c) => c.id === selectedConnId) || connections[0] || null;
   const hookFeatureSpec = capabilities.find((f) => f.id === hookForm.feature) || capabilities[0]!;
 
@@ -463,11 +484,13 @@ export function CloudWorkspace() {
       if (editingId !== null) {
         const updated = await cloudApi.updateConnection(editingId, form);
         setConnections((prev) => prev.map((c) => (c.id === editingId ? updated : c)));
+        broadcastSync("cloud", "updated");
         toast.success(`Updated ${updated.name}`);
       } else {
         const created = await cloudApi.createConnection(form);
         setConnections((prev) => [created, ...prev]);
         setSelectedConnId(created.id);
+        broadcastSync("cloud", "created");
         toast.success(`Connected profile ${created.name} saved`);
       }
       setModalOpen(false);
@@ -499,6 +522,7 @@ export function CloudWorkspace() {
     try {
       await cloudApi.deleteConnection(c.id);
       setConnections((prev) => prev.filter((item) => item.id !== c.id));
+      broadcastSync("cloud", "deleted");
       toast.success(`Removed ${c.name}`);
     } catch (err: any) {
       toast.error(err?.message || "Failed to delete connection");

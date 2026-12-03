@@ -12,6 +12,7 @@ export interface CatalogAppStatus {
   name: string;
   slug: string;
   native_kind: string;
+  native_supported?: boolean;
   native_installed: boolean;
   native_running: boolean;
   native_version: string;
@@ -23,6 +24,8 @@ export interface CatalogAppStatus {
   running: boolean;
   install_command: string;
   uninstall_command: string;
+  package_manager?: string;
+  supported_os?: string[];
   os_type: string;
 }
 
@@ -77,10 +80,70 @@ export interface DeployedApp {
   webhook_token?: string;
   webhook_url?: string;
   auto_deploy?: boolean;
+  git_connection_id?: number | null;
   settings?: DeployProjectSettingsPayload;
   compose_content?: string;
   created_at?: string;
   updated_at?: string;
+}
+
+export type GitProviderName = "github" | "gitlab";
+
+export interface GitConnectionItem {
+  id: number;
+  provider: GitProviderName;
+  account_login: string;
+  display_name: string;
+  avatar_url: string;
+  email: string;
+  base_url: string;
+  web_url: string;
+  auth_method: "oauth" | "pat" | string;
+  masked_token: string;
+  scopes: string;
+  status: "connected" | "error" | string;
+  last_error: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface GitOAuthProviderConfig {
+  provider: GitProviderName;
+  configured: boolean;
+  client_id: string;
+  has_client_secret: boolean;
+  client_secret_masked: string;
+  base_url: string;
+  api_url: string;
+}
+
+export interface GitProvidersResponse {
+  connections: GitConnectionItem[];
+  oauth: {
+    github: GitOAuthProviderConfig;
+    gitlab: GitOAuthProviderConfig;
+  };
+  cloud_importable: number;
+}
+
+export interface GitRepoItem {
+  id: string;
+  full_name: string;
+  name: string;
+  clone_url: string;
+  html_url: string;
+  default_branch: string;
+  private: boolean;
+  language: string | null;
+  suggested_runtime: string;
+  description: string;
+  updated_at: string;
+}
+
+export interface GitBranchItem {
+  name: string;
+  protected: boolean;
+  default: boolean;
 }
 
 export interface DeploymentHistoryRecord {
@@ -113,5 +176,7 @@ export interface GitDeployPayload {
   start_command?: string;
   output_directory?: string;
   env_vars?: Record<string, string>;
+  env_text?: string;
   auto_deploy?: boolean;
+  git_connection_id?: number;
 }

@@ -252,13 +252,278 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "default_port": 8080,
         "serverless": True,
     },
+    "dotnet": {
+        "display_name": ".NET Core SDK (C#)",
+        "kind": "runtime",
+        "apt_pkg": "dotnet-sdk-8.0",
+        "dnf_pkg": "dotnet-sdk-8.0",
+        "pacman_pkg": "dotnet-sdk",
+        "brew_pkg": "dotnet",
+        "winget_id": "Microsoft.DotNet.SDK.8",
+        "choco_pkg": "dotnet-sdk",
+        "service_names": [],
+        "binaries": ["dotnet", "dotnet.exe"],
+        "binary_globs_win": [r"C:\Program Files\dotnet\dotnet.exe"],
+        "default_port": 5000,
+        "serverless": True,
+    },
+    "python": {
+        "display_name": "Python",
+        "kind": "runtime",
+        "apt_pkg": "python3 python3-pip python3-venv",
+        "apt_check_pkg": "python3",
+        "dnf_pkg": "python3 python3-pip",
+        "dnf_check_pkg": "python3",
+        "pacman_pkg": "python python-pip",
+        "brew_pkg": "python@3.12",
+        "winget_id": "Python.Python.3.12",
+        "choco_pkg": "python",
+        "service_names": [],
+        "binaries": ["python3", "python", "python.exe"],
+        "binary_globs_win": [r"C:\Program Files\Python*\python.exe", r"C:\Users\*\AppData\Local\Programs\Python\Python*\python.exe"],
+        "default_port": 8000,
+        "serverless": True,
+    },
+    "java": {
+        "display_name": "Java (OpenJDK)",
+        "kind": "runtime",
+        "apt_pkg": "openjdk-21-jdk",
+        "dnf_pkg": "java-21-openjdk-devel",
+        "pacman_pkg": "jdk21-openjdk",
+        "brew_pkg": "openjdk@21",
+        "winget_id": "EclipseAdoptium.Temurin.21.JDK",
+        "choco_pkg": "temurin21",
+        "service_names": [],
+        "binaries": ["java", "javac", "java.exe"],
+        "binary_globs_win": [r"C:\Program Files\Eclipse Adoptium\jdk-*\bin\java.exe", r"C:\Program Files\Java\jdk-*\bin\java.exe"],
+        "default_port": 8080,
+        "serverless": True,
+    },
+    "ruby": {
+        "display_name": "Ruby",
+        "kind": "runtime",
+        "apt_pkg": "ruby-full",
+        "dnf_pkg": "ruby ruby-devel",
+        "pacman_pkg": "ruby",
+        "brew_pkg": "ruby",
+        "winget_id": "RubyInstallerTeam.RubyWithDevKit.3.3",
+        "choco_pkg": "ruby",
+        "service_names": [],
+        "binaries": ["ruby", "bundle", "ruby.exe"],
+        "binary_globs_win": [r"C:\Ruby*\bin\ruby.exe"],
+        "default_port": 3000,
+        "serverless": True,
+    },
+    "bun": {
+        "display_name": "Bun",
+        "kind": "runtime",
+        "linux_install_cmd": "curl -fsSL https://bun.sh/install | bash",
+        "linux_uninstall_cmd": "rm -rf ~/.bun",
+        "pacman_pkg": "bun-bin",
+        "brew_tap": "oven-sh/bun",
+        "brew_pkg": "bun",
+        "winget_id": "Oven-sh.Bun",
+        "choco_pkg": "bun",
+        "service_names": [],
+        "binaries": ["bun", "bun.exe"],
+        "binary_globs_win": [r"C:\Users\*\.bun\bin\bun.exe"],
+        "default_port": 3000,
+        "serverless": True,
+    },
+    "deno": {
+        "display_name": "Deno",
+        "kind": "runtime",
+        "linux_install_cmd": "curl -fsSL https://deno.land/install.sh | sh -s -- -y",
+        "linux_uninstall_cmd": "rm -rf ~/.deno",
+        "pacman_pkg": "deno",
+        "brew_pkg": "deno",
+        "winget_id": "DenoLand.Deno",
+        "choco_pkg": "deno",
+        "service_names": [],
+        "binaries": ["deno", "deno.exe"],
+        "binary_globs_win": [r"C:\Users\*\.deno\bin\deno.exe"],
+        "default_port": 8000,
+        "serverless": True,
+    },
+    "caddy": {
+        "display_name": "Caddy",
+        "kind": "service",
+        "apt_pkg": "caddy",
+        "dnf_pkg": "caddy",
+        "pacman_pkg": "caddy",
+        "brew_pkg": "caddy",
+        "winget_id": "CaddyServer.Caddy",
+        "choco_pkg": "caddy",
+        "service_names": ["caddy"],
+        "binaries": ["caddy", "caddy.exe"],
+        "default_port": 80,
+    },
+    "traefik": {
+        "display_name": "Traefik",
+        "kind": "service",
+        "linux_install_cmd": 'ARCH=$(uname -m | sed "s/x86_64/amd64/;s/aarch64/arm64/") && VER=$(curl -fsSL https://api.github.com/repos/traefik/traefik/releases/latest | grep -oE "\\"tag_name\\": \\"v[^\\"]+\\"" | cut -d\\"" -f4) && curl -fsSL "https://github.com/traefik/traefik/releases/download/${VER}/traefik_${VER}_linux_${ARCH}.tar.gz" | tar -xz -C /usr/local/bin traefik',
+        "linux_uninstall_cmd": "rm -f /usr/local/bin/traefik",
+        "pacman_pkg": "traefik",
+        "brew_pkg": "traefik",
+        "winget_id": "TraefikLabs.Traefik",
+        "choco_pkg": "traefik",
+        "service_names": ["traefik"],
+        "binaries": ["traefik", "traefik.exe"],
+        "default_port": 8080,
+    },
+    "git": {
+        "display_name": "Git",
+        "kind": "tool",
+        "apt_pkg": "git",
+        "dnf_pkg": "git",
+        "pacman_pkg": "git",
+        "brew_pkg": "git",
+        "winget_id": "Git.Git",
+        "choco_pkg": "git",
+        "service_names": [],
+        "binaries": ["git", "git.exe"],
+        "binary_globs_win": [r"C:\Program Files\Git\cmd\git.exe"],
+        "default_port": 0,
+        "serverless": True,
+    },
+    "cloudflared": {
+        "display_name": "Cloudflared",
+        "kind": "tool",
+        "apt_pkg": "cloudflared",
+        "pacman_pkg": "cloudflared",
+        "linux_install_cmd": 'ARCH=$(uname -m | sed "s/x86_64/amd64/;s/aarch64/arm64/") && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${ARCH}" -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared',
+        "linux_uninstall_cmd": "rm -f /usr/local/bin/cloudflared",
+        "brew_pkg": "cloudflared",
+        "winget_id": "Cloudflare.cloudflared",
+        "choco_pkg": "cloudflared",
+        "service_names": ["cloudflared"],
+        "binaries": ["cloudflared", "cloudflared.exe"],
+        "default_port": 0,
+        "serverless": True,
+    },
+    "ngrok": {
+        "display_name": "Ngrok",
+        "kind": "tool",
+        "linux_install_cmd": 'ARCH=$(uname -m | sed "s/x86_64/amd64/;s/aarch64/arm64/") && curl -fsSL "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-${ARCH}.tgz" | tar -xz -C /usr/local/bin && chmod +x /usr/local/bin/ngrok',
+        "linux_uninstall_cmd": "rm -f /usr/local/bin/ngrok",
+        "brew_pkg": "ngrok",
+        "brew_cask": True,
+        "winget_id": "Ngrok.Ngrok",
+        "choco_pkg": "ngrok",
+        "service_names": [],
+        "binaries": ["ngrok", "ngrok.exe"],
+        "default_port": 0,
+        "serverless": True,
+    },
+    "ffmpeg": {
+        "display_name": "FFmpeg",
+        "kind": "tool",
+        "apt_pkg": "ffmpeg",
+        "dnf_pkg": "ffmpeg",
+        "pacman_pkg": "ffmpeg",
+        "brew_pkg": "ffmpeg",
+        "winget_id": "Gyan.FFmpeg",
+        "choco_pkg": "ffmpeg",
+        "service_names": [],
+        "binaries": ["ffmpeg", "ffprobe", "ffmpeg.exe"],
+        "default_port": 0,
+        "serverless": True,
+    },
+    "rabbitmq": {
+        "display_name": "RabbitMQ",
+        "kind": "service",
+        "apt_pkg": "rabbitmq-server",
+        "dnf_pkg": "rabbitmq-server",
+        "pacman_pkg": "rabbitmq",
+        "brew_pkg": "rabbitmq",
+        "winget_id": "RabbitMQ.RabbitMQServer",
+        "choco_pkg": "rabbitmq",
+        "service_names": ["rabbitmq-server", "rabbitmq", "RabbitMQ"],
+        "binaries": ["rabbitmq-server", "rabbitmqctl", "rabbitmq-server.bat"],
+        "default_port": 15672,
+    },
+    "grafana": {
+        "display_name": "Grafana",
+        "kind": "monitoring",
+        "apt_pkg": "grafana",
+        "dnf_pkg": "grafana",
+        "pacman_pkg": "grafana",
+        "brew_pkg": "grafana",
+        "winget_id": "GrafanaLabs.Grafana.OSS",
+        "choco_pkg": "grafana",
+        "service_names": ["grafana-server", "grafana", "Grafana"],
+        "binaries": ["grafana-server", "grafana", "grafana-server.exe"],
+        "default_port": 3000,
+    },
+    "prometheus": {
+        "display_name": "Prometheus",
+        "kind": "monitoring",
+        "apt_pkg": "prometheus",
+        "dnf_pkg": "prometheus",
+        "pacman_pkg": "prometheus",
+        "brew_pkg": "prometheus",
+        "winget_id": "Prometheus.Prometheus",
+        "choco_pkg": "prometheus",
+        "service_names": ["prometheus"],
+        "binaries": ["prometheus", "prometheus.exe"],
+        "default_port": 9090,
+    },
+    "minio": {
+        "display_name": "MinIO",
+        "kind": "storage",
+        "pacman_pkg": "minio",
+        "linux_install_cmd": 'ARCH=$(uname -m | sed "s/x86_64/amd64/;s/aarch64/arm64/") && curl -fsSL "https://dl.min.io/server/minio/release/linux-${ARCH}/minio" -o /usr/local/bin/minio && chmod +x /usr/local/bin/minio',
+        "linux_uninstall_cmd": "rm -f /usr/local/bin/minio",
+        "brew_tap": "minio/stable",
+        "brew_pkg": "minio",
+        "choco_pkg": "minio",
+        "service_names": ["minio"],
+        "binaries": ["minio", "minio.exe"],
+        "default_port": 9000,
+    },
+    "gitea": {
+        "display_name": "Gitea",
+        "kind": "app",
+        "pacman_pkg": "gitea",
+        "linux_install_cmd": 'ARCH=$(uname -m | sed "s/x86_64/amd64/;s/aarch64/arm64/") && curl -fsSL "https://dl.gitea.com/gitea/1.22.4/gitea-1.22.4-linux-${ARCH}" -o /usr/local/bin/gitea && chmod +x /usr/local/bin/gitea',
+        "linux_uninstall_cmd": "rm -f /usr/local/bin/gitea",
+        "brew_pkg": "gitea",
+        "winget_id": "Gitea.Gitea",
+        "choco_pkg": "gitea",
+        "service_names": ["gitea"],
+        "binaries": ["gitea", "gitea.exe"],
+        "default_port": 3000,
+    },
+    "pm2": {
+        "display_name": "PM2",
+        "kind": "tool",
+        "npm_global_pkg": "pm2",
+        "service_names": [],
+        "binaries": ["pm2", "pm2.cmd"],
+        "default_port": 9615,
+        "serverless": True,
+    },
+    "n8n": {
+        "display_name": "n8n",
+        "kind": "app",
+        "npm_global_pkg": "n8n",
+        "service_names": [],
+        "binaries": ["n8n", "n8n.cmd"],
+        "default_port": 5678,
+        "serverless": True,
+    },
 }
 
 
 class PackageManagerService:
     @staticmethod
     def find_binary(names: List[str], win_globs: Optional[List[str]] = None) -> Optional[str]:
-        extra = ":/usr/sbin:/sbin:/usr/local/sbin:/opt/homebrew/bin:/opt/homebrew/sbin"
+        extra = (
+            ":/usr/sbin:/sbin:/usr/local/sbin:/opt/homebrew/bin:/opt/homebrew/sbin"
+            ":/opt/homebrew/opt/openjdk@21/bin:/opt/homebrew/opt/ruby/bin"
+            ":/usr/local/share/dotnet:/usr/share/dotnet"
+            f":{os.path.expanduser('~/.dotnet')}:{os.path.expanduser('~/.bun/bin')}:{os.path.expanduser('~/.deno/bin')}:{os.path.expanduser('~/.cargo/bin')}"
+        )
         search_path = os.environ.get("PATH", "") + extra
         for name in names:
             hit = shutil.which(name, path=search_path)
@@ -406,8 +671,12 @@ class PackageManagerService:
     @classmethod
     def _build_commands(cls, spec: Dict[str, Any], os_name: str, active_service: str, pkg_override: Optional[str] = None) -> Tuple[str, str, str]:
         """Return (display_install_cmd, display_uninstall_cmd, manager_name)."""
+        if spec.get("npm_global_pkg"):
+            npm_pkg = spec["npm_global_pkg"]
+            return f"npm install -g {npm_pkg}", f"npm uninstall -g {npm_pkg}", "npm"
+
         if os_name == "linux":
-            if shutil.which("apt-get"):
+            if shutil.which("apt-get") and (pkg_override or spec.get("apt_pkg")):
                 pkg = pkg_override or spec.get("apt_pkg", "")
                 install_cmd = f"sudo apt-get update && sudo apt-get install -y {pkg}" if pkg else ""
                 uninstall_cmd = (
@@ -417,16 +686,18 @@ class PackageManagerService:
                     else ""
                 )
                 return install_cmd, uninstall_cmd, "apt"
-            if shutil.which("dnf"):
-                pkg = pkg_override or spec.get("dnf_pkg", spec.get("apt_pkg", ""))
+            if shutil.which("dnf") and (pkg_override or spec.get("dnf_pkg")):
+                pkg = pkg_override or spec.get("dnf_pkg", "")
                 install_cmd = f"sudo dnf install -y {pkg}" if pkg else ""
                 uninstall_cmd = f"sudo systemctl stop {active_service} 2>/dev/null || true; sudo dnf remove -y {pkg}" if pkg else ""
                 return install_cmd, uninstall_cmd, "dnf"
-            if shutil.which("pacman"):
+            if shutil.which("pacman") and (pkg_override or spec.get("pacman_pkg")):
                 pkg = pkg_override or spec.get("pacman_pkg", "")
                 install_cmd = f"sudo pacman -Sy --noconfirm {pkg}" if pkg else ""
                 uninstall_cmd = f"sudo systemctl stop {active_service} 2>/dev/null || true; sudo pacman -Rns --noconfirm {pkg}" if pkg else ""
                 return install_cmd, uninstall_cmd, "pacman"
+            if spec.get("linux_install_cmd"):
+                return spec["linux_install_cmd"], spec.get("linux_uninstall_cmd", ""), "curl-installer"
             pkg = pkg_override or spec.get("dnf_pkg", spec.get("apt_pkg", ""))
             return (f"sudo yum install -y {pkg}" if pkg else ""), (f"sudo yum remove -y {pkg}" if pkg else ""), "yum"
 
@@ -654,16 +925,29 @@ class PackageManagerService:
         if not install_cmd:
             return {"success": False, "requires_terminal": False, "message": f"Native installer not available for {name} on {os_name}."}
 
+        if spec.get("npm_global_pkg"):
+            npm_bin = cls.find_binary(["npm", "npm.cmd"])
+            if not npm_bin:
+                return {"success": False, "requires_terminal": False, "message": "Node.js / npm is required to install this package globally."}
+            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd)
+            after = await cls.detect_package(key)
+            res["installed"] = after["installed"] or res.get("success", False)
+            res["version"] = after["version"]
+            res["manager"] = "npm"
+            return res
+
         if os_name == "linux":
-            if shutil.which("apt-get"):
+            if shutil.which("apt-get") and spec.get("apt_pkg"):
                 pkg = spec.get("apt_pkg", "")
                 inner_cmd = f"DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y {pkg}"
-            elif shutil.which("dnf"):
+            elif shutil.which("dnf") and spec.get("dnf_pkg"):
                 pkg = spec.get("dnf_pkg", "")
                 inner_cmd = f"dnf install -y {pkg}"
-            elif shutil.which("pacman"):
+            elif shutil.which("pacman") and spec.get("pacman_pkg"):
                 pkg = spec.get("pacman_pkg", "")
                 inner_cmd = f"pacman -Sy --noconfirm {pkg}"
+            elif spec.get("linux_install_cmd"):
+                inner_cmd = spec["linux_install_cmd"]
             else:
                 inner_cmd = install_cmd.replace("sudo ", "")
 
@@ -730,8 +1014,15 @@ class PackageManagerService:
         if not uninstall_cmd:
             return {"success": False, "requires_terminal": False, "message": f"Native uninstaller not available for {name} on {os_name}."}
 
+        if spec.get("npm_global_pkg"):
+            res = await cls.run_privileged(uninstall_cmd, display_cmd=uninstall_cmd)
+            after = await cls.detect_package(key)
+            res["installed"] = after["installed"]
+            res["manager"] = "npm"
+            return res
+
         if os_name == "linux":
-            if shutil.which("apt-get"):
+            if shutil.which("apt-get") and (pkg_override or spec.get("apt_pkg")):
                 pkg = pkg_override or spec.get("apt_pkg", "")
                 inner_cmd = (
                     f"systemctl stop {active_service} 2>/dev/null || true; "
@@ -739,12 +1030,14 @@ class PackageManagerService:
                     f"DEBIAN_FRONTEND=noninteractive apt-get remove --purge -y {pkg} && "
                     f"DEBIAN_FRONTEND=noninteractive apt-get autoremove -y"
                 )
-            elif shutil.which("dnf"):
+            elif shutil.which("dnf") and (pkg_override or spec.get("dnf_pkg")):
                 pkg = pkg_override or spec.get("dnf_pkg", "")
                 inner_cmd = f"systemctl stop {active_service} 2>/dev/null || true; dnf remove -y {pkg}"
-            elif shutil.which("pacman"):
+            elif shutil.which("pacman") and (pkg_override or spec.get("pacman_pkg")):
                 pkg = pkg_override or spec.get("pacman_pkg", "")
                 inner_cmd = f"systemctl stop {active_service} 2>/dev/null || true; pacman -Rns --noconfirm {pkg}"
+            elif spec.get("linux_uninstall_cmd"):
+                inner_cmd = spec["linux_uninstall_cmd"]
             else:
                 inner_cmd = uninstall_cmd.replace("sudo ", "")
             res = await cls.run_privileged(inner_cmd, display_cmd=uninstall_cmd)

@@ -12,14 +12,15 @@ export type ProjectSettings = {
 export function defaultProjectSettings(project: DeployProject): ProjectSettings {
   const node = project.runtime === "Node.js";
   const python = project.runtime === "Python";
+  const dotnet = /c#|\.net|dotnet/i.test(project.runtime);
   return {
     name: project.name, domain: project.domain, repo: project.repo, branch: project.branch,
     runtime: project.runtime, version: project.version, rootDirectory: "./",
-    installCommand: node ? "npm ci" : python ? "pip install -r requirements.txt" : project.runtime === "PHP" ? "composer install" : "",
-    buildCommand: node ? "npm run build" : project.runtime === "Docker" ? "docker build -t app ." : "",
+    installCommand: node ? "npm ci" : python ? "pip install -r requirements.txt" : project.runtime === "PHP" ? "composer install" : dotnet ? "dotnet restore" : "",
+    buildCommand: node ? "npm run build" : dotnet ? "dotnet publish -c Release -o ./out" : project.runtime === "Docker" ? "docker build -t app ." : "",
     startCommand: node ? "npm start" : python ? "gunicorn app:app" : "",
-    outputDirectory: node ? "dist" : "./", autoDeploy: project.method === "Git push",
-    https: true, redirectHttps: true, port: python ? "8000" : "3000", cpu: "1", memory: "1024",
+    outputDirectory: node ? "dist" : dotnet ? "./out" : "./", autoDeploy: project.method === "Git push",
+    https: true, redirectHttps: true, port: python ? "8000" : dotnet ? "5000" : "3000", cpu: "1", memory: "1024",
     instances: "1", healthPath: "/", restart: "On failure",
     variables: [{ id: "sample-mode", name: "APP_MODE", value: "demo", environment: "Production" }],
   };

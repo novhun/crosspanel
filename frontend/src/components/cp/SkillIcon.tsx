@@ -29,6 +29,16 @@ const SKILL_ICON_MAP: Record<string, string> = {
   vuejs: "vue",
   golang: "go",
   go: "go",
+  "c# (.net)": "dotnet",
+  "c#": "cs",
+  csharp: "cs",
+  ".net": "dotnet",
+  ".net core": "dotnet",
+  dotnet: "dotnet",
+  "asp.net": "dotnet",
+  "asp.net core": "dotnet",
+  java: "java",
+  ruby: "ruby",
   rust: "rust",
   python: "python",
   javascript: "js",
@@ -50,6 +60,7 @@ const SKILL_ICON_MAP: Record<string, string> = {
   jenkins: "jenkins",
   ansible: "ansible",
   cloudflare: "cloudflare",
+  cloudflared: "cloudflare",
   vercel: "vercel",
   netlify: "netlify",
   discord: "discord",
@@ -61,6 +72,14 @@ const SKILL_ICON_MAP: Record<string, string> = {
   bash: "bash",
   apple: "apple",
   windows: "windows",
+  bun: "bun",
+  deno: "deno",
+  grafana: "grafana",
+  prometheus: "prometheus",
+  nestjs: "nestjs",
+  svelte: "svelte",
+  spring: "spring",
+  sqlite: "sqlite",
 };
 
 const LOCAL_ICON_MAP: Record<string, string> = {
@@ -68,6 +87,7 @@ const LOCAL_ICON_MAP: Record<string, string> = {
 };
 
 const CLOUD_BRAND_MAP: Record<string, { slug: string; color: string; domain: string }> = {
+  ngrok: { slug: "ngrok", color: "1F1E37", domain: "ngrok.com" },
   digitalocean: { slug: "digitalocean", color: "0080FF", domain: "digitalocean.com" },
   hetzner: { slug: "hetzner", color: "D50C2D", domain: "hetzner.com" },
   vultr: { slug: "vultr", color: "007BFC", domain: "vultr.com" },
@@ -79,6 +99,21 @@ const CLOUD_BRAND_MAP: Record<string, { slug: string; color: string; domain: str
   dokploy: { slug: "dokploy", color: "38BDF8", domain: "dokploy.com" },
   railway: { slug: "railway", color: "A855F7", domain: "railway.app" },
   slack: { slug: "slack", color: "E01E5A", domain: "slack.com" },
+  apache: { slug: "apache", color: "D22128", domain: "httpd.apache.org" },
+  caddy: { slug: "caddy", color: "1F88C0", domain: "caddyserver.com" },
+  traefik: { slug: "traefikproxy", color: "24A1C1", domain: "traefik.io" },
+  mariadb: { slug: "mariadb", color: "003545", domain: "mariadb.org" },
+  memcached: { slug: "memcached", color: "00A98F", domain: "memcached.org" },
+  phpmyadmin: { slug: "phpmyadmin", color: "6C78AF", domain: "phpmyadmin.net" },
+  rabbitmq: { slug: "rabbitmq", color: "FF6600", domain: "rabbitmq.com" },
+  pm2: { slug: "pm2", color: "2B037A", domain: "pm2.keymetrics.io" },
+  ffmpeg: { slug: "ffmpeg", color: "007808", domain: "ffmpeg.org" },
+  n8n: { slug: "n8n", color: "EA4B71", domain: "n8n.io" },
+  minio: { slug: "minio", color: "C72E49", domain: "min.io" },
+  "uptime-kuma": { slug: "uptimekuma", color: "5CDD8B", domain: "uptime.kuma.pet" },
+  gitea: { slug: "gitea", color: "609926", domain: "about.gitea.com" },
+  ghost: { slug: "ghost", color: "15171A", domain: "ghost.org" },
+  supervisor: { slug: "supervisord", color: "38BDF8", domain: "supervisord.org" },
 };
 
 interface SkillIconProps {

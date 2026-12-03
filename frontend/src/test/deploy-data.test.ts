@@ -30,8 +30,9 @@ describe("deploy-data", () => {
 
   it("offers hosting runtimes for common stacks", () => {
     const names = runtimes.map((r) => r.name);
-    for (const expected of ["Node.js", "Python", "PHP", "Go", "Java", "Ruby", "Static site", "Docker"]) {
+    for (const expected of ["Node.js", "Python", "PHP", "Go", "C# (.NET)", "Java", "Ruby", "Static site", "Docker"]) {
       expect(names).toContain(expected);
     }
+    expect(versionsFor("C# (.NET)")).toEqual(["8.0", "9.0", "10.0"]);
   });
 });

@@ -11,9 +11,10 @@ import { serverConfigPreview, validServerPort } from "./website-server-config";
 import { emptyProjectSettings, WebsiteEnvironment, WebsiteDatabase, WebsiteFolderPreview, type WebsiteProjectSettings } from "./WebsiteProjectTools";
 import { websiteApi, type WordPressInfo } from "@/api/website.api";
 import { databaseApi } from "@/api/database.api";
+import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
 
 type ProxySettings = { projectType: string; target: string; proxyPath: string; host: string; websocket: boolean; timeout: string; port: string; serverConfigs: Record<string, string> };
-type Website = ProxySettings & WebsiteProjectSettings & { id: number; domain: string; root: string; runtime: string; ssl: boolean; active: boolean; engine: string; redirect: boolean; index: string; notes: string; mode?: "Native" | "Docker"; isWordPress?: boolean };
+type Website = ProxySettings & WebsiteProjectSettings & { id: number; domain: string; root: string; runtime: string; ssl: boolean; active: boolean; engine: string; redirect: boolean; index: string; notes: string; mode?: "Native" | "Docker" | undefined; isWordPress?: boolean | undefined; sourceApp?: string | null | undefined; envVars?: string | undefined };
 const proxyDefaults: ProxySettings & WebsiteProjectSettings = { ...emptyProjectSettings, projectType: "Website", target: "", proxyPath: "/", host: "", websocket: true, timeout: "60", port: "80", serverConfigs: {} };
 const initialSites: Website[] = [
   { ...proxyDefaults, id: 1, domain: "app.crosspanel.dev", root: "/var/www/app", runtime: "Static", ssl: true, active: true, engine: "Nginx", redirect: true, index: "index.html", notes: "Production frontend", mode: "Native" },
@@ -59,10 +60,11 @@ export function WebsiteWorkspace() {
     }
   };
 
-  const handleDbAutoLogin = async (opts: { site_id?: number; engine?: string; database?: string; host?: string; username?: string }) => {
+  const handleDbAutoLogin = async (opts: { site_id?: number | undefined; engine?: string | undefined; database?: string | undefined; host?: string | undefined; username?: string | undefined }) => {
     const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
     try {
-      const res = await databaseApi.autoLogin(opts);
+      const cleanOpts = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) as Parameters<typeof databaseApi.autoLogin>[0];
+      const res = await databaseApi.autoLogin(cleanOpts);
       toast.success(res.message || `Opening ${res.tool}...`);
       if (popup) {
         popup.location.href = res.url;
@@ -103,23 +105,29 @@ export function WebsiteWorkspace() {
     }
   };
 
+  const loadSites = async (silent = false) => {
+    if (isTestMode) return;
+    if (!silent) setLoading(true);
+    try {
+      const list = await websiteApi.list();
+      if (Array.isArray(list)) {
+        setSites(list as Website[]);
+      }
+    } catch {
+      // Keep current list if backend offline
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (isTestMode) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const list = await websiteApi.list();
-        if (!cancelled && Array.isArray(list)) {
-          setSites(list as Website[]);
-        }
-      } catch {
-        // Keep empty list if backend offline
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => { cancelled = true; };
+    loadSites(false);
   }, []);
+
+  useCrossPanelSync(() => {
+    loadSites(true);
+  });
 
   const visible = sites.filter((s) => `${s.domain} ${s.runtime} ${s.notes} ${s.target}`.toLowerCase().includes(query.trim().toLowerCase()) && (status === "All statuses" || (status === "Active") === s.active) && (runtime === "All runtimes" || runtime === (s.projectType === "Proxy Project" ? "Reverse Proxy" : s.runtime)) && (projectType === "All projects" || s.projectType === projectType) && (engineMode === "All engines" || (engineMode === "Native OS" ? s.mode !== "Docker" : s.mode === "Docker")));
   function edit(site?: Website, type = "Website") {
@@ -149,18 +157,38 @@ export function WebsiteWorkspace() {
     }
     try {
       const { id: _ignored, ...payload } = values;
+      const syncPayload = { ...payload, envVars: values.envContent };
       const saved = editing === undefined
-        ? await websiteApi.create({ ...payload, active: true })
-        : await websiteApi.update(editing, payload);
+        ? await websiteApi.create({ ...syncPayload, active: true })
+        : await websiteApi.update(editing, syncPayload);
       setSites((current) => editing === undefined ? [saved as Website, ...current] : current.map((s) => s.id === editing ? (saved as Website) : s));
       setOpen(false);
-      toast.success(editing === undefined ? "Website created and saved" : "Website settings saved");
+      broadcastSync("website", editing === undefined ? "created" : "updated");
+      toast.success(editing === undefined ? "Website created and saved" : "Website settings saved & synced");
     } catch (err: any) {
       setError(err?.message || "Failed to save website");
     }
   }
   return <>
-    <PageHeader title="Website" desc="Web hosting, proxy projects & HTTPS" action={<div className="flex flex-wrap gap-2"><Button variant="outline" onClick={() => edit(undefined, "Proxy Project")}><Network />Add Proxy Project</Button><Button onClick={() => edit()}><Plus />Add Website</Button></div>} />
+    <PageHeader
+      title="Website"
+      desc="Web hosting, proxy projects, HTTPS & real-time .env sync with Deployments"
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          {!isTestMode && (
+            <>
+              <Pill tone="success">● Real-Time Sync</Pill>
+              <Button variant="ghost" size="sm" onClick={() => loadSites(false)}>
+                <RotateCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+                Refresh
+              </Button>
+            </>
+          )}
+          <Button variant="outline" onClick={() => edit(undefined, "Proxy Project")}><Network />Add Proxy Project</Button>
+          <Button onClick={() => edit()}><Plus />Add Website</Button>
+        </div>
+      }
+    />
     <div className="mb-6 grid grid-cols-3 divide-x divide-border border-y border-border py-4">{[{ label: "Websites", value: sites.length, icon: Globe, tone: "text-cyan" }, { label: "Active previews", value: sites.filter((s) => s.active).length, icon: Power, tone: "text-success" }, { label: "HTTPS previews", value: sites.filter((s) => s.ssl).length, icon: ShieldCheck, tone: "text-warning" }].map(({ label, value, icon: Icon, tone }) => <div key={label} className="flex min-w-0 items-center gap-3 px-2 first:pl-0 sm:px-5"><Icon className={cn("hidden size-5 shrink-0 sm:block", tone)} /><div><div className="font-display text-2xl font-semibold">{value.toString().padStart(2, "0")}</div><div className="mt-1 text-xs text-muted-foreground">{label}</div></div></div>)}</div>
     <div className="mb-4 flex flex-wrap gap-2" aria-label="Project types">{["All projects", "Website", "Proxy Project"].map((type) => <Button key={type} variant={projectType === type ? "secondary" : "ghost"} size="sm" aria-pressed={projectType === type} onClick={() => setProjectType(type)}>{type === "Proxy Project" && <Network />}{type}</Button>)}</div>
     <div className="mb-5 flex flex-wrap gap-3"><div className="relative min-w-0 flex-[1_1_220px]"><Search className="absolute left-3 top-3 size-4 text-muted-foreground" /><input aria-label="Search websites" className={cn(inputCls, "pl-10")} placeholder="Search domains, runtimes or targets…" value={query} onChange={(e) => setQuery(e.target.value)} /></div><select aria-label="Website status" className={cn(inputCls, "w-auto flex-[1_1_140px] sm:flex-none")} value={status} onChange={(e) => setStatus(e.target.value)}>{["All statuses", "Active", "Stopped"].map((v) => <option key={v}>{v}</option>)}</select><select aria-label="Website runtime" className={cn(inputCls, "w-auto flex-[1_1_140px] sm:flex-none")} value={runtime} onChange={(e) => setRuntime(e.target.value)}>{["All runtimes", ...runtimes, "Reverse Proxy"].map((v) => <option key={v}>{v}</option>)}</select><select aria-label="Website engine mode" className={cn(inputCls, "w-auto flex-[1_1_140px] sm:flex-none")} value={engineMode} onChange={(e) => setEngineMode(e.target.value)}>{["All engines", "Native OS", "Docker Container"].map((v) => <option key={v}>{v}</option>)}</select></div>
@@ -169,8 +197,23 @@ export function WebsiteWorkspace() {
       <div className="flex flex-wrap items-start gap-3"><div className={cn("grid size-11 shrink-0 place-items-center rounded-lg", site.active ? "bg-cyan/10 text-cyan" : "bg-muted text-muted-foreground")}><Globe className="size-5" /></div><div className="min-w-0 flex-[1_1_180px]"><div className="flex items-center gap-2"><h3 className="break-all font-display font-semibold">{site.domain}</h3><Pill tone={site.mode === "Docker" ? "primary" : "success"}>{site.mode === "Docker" ? "Docker" : "Native OS"}</Pill></div><p className="mt-1 text-xs text-muted-foreground">{site.notes || "Website preview"}</p></div><Pill tone={site.active ? "success" : "muted"}>{site.active ? "Active" : "Stopped"}</Pill></div>
       <div className="my-5 grid grid-cols-2 gap-4 text-sm"><div><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><Code2 className="size-3.5" />{site.projectType === "Proxy Project" ? "Project type" : "Runtime"}</span>{site.projectType === "Proxy Project" ? "Reverse Proxy" : site.runtime}</div><div><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><Server className="size-3.5" />Web server & Mode</span>{site.engine} · {site.mode === "Docker" ? "Docker" : "Native (No Docker)"}</div><div className="col-span-2"><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><FolderOpen className="size-3.5" />{site.projectType === "Proxy Project" ? "Proxy target" : "Document root"}</span><span className="break-all font-mono text-xs">{site.projectType === "Proxy Project" ? site.target : site.root}</span></div>{site.projectType === "Proxy Project" && <div className="col-span-2 flex flex-wrap gap-3 text-xs text-muted-foreground"><span>Path: {site.proxyPath}</span><span>WebSocket: {site.websocket ? "On" : "Off"}</span><span>Timeout: {site.timeout}s</span></div>}</div>
       <div className={cn("mb-4 flex items-center justify-between gap-2 rounded-md px-3 py-2 text-xs", site.ssl ? "bg-success/5 text-success" : "bg-warning/5 text-warning")}><span className="flex items-center gap-2"><ShieldCheck className="size-4" />{site.ssl ? "HTTPS enabled" : "HTTP only"}</span><span>{site.redirect ? "HTTPS redirect" : "No redirect"}</span></div>
-      <div className="mb-4 flex flex-wrap gap-3 text-xs text-muted-foreground"><span>.env: {site.envEnabled ? "Preview enabled" : "Not configured"}</span><span>Database: {site.database}</span></div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button>{site.isWordPress && !isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openWordPressModal(site)}><Globe className="h-3.5 w-3.5" />WordPress</Button>}{!isTestMode && (site.isWordPress || (site.database && site.database !== "None")) && <Button variant="outline" size="sm" onClick={() => { const parts = (site.database || "").split(" · "); handleDbAutoLogin({ site_id: site.id, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }}><Database className="h-3.5 w-3.5" />DB Admin</Button>}<Button variant="ghost" size="sm" onClick={async () => { if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website"); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${site.domain} switched to ${newMode} mode`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode"); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button>{isTestMode ? <Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button> : <Button size="sm" variant="ghost" onClick={() => openLogsModal(site)}><FileCode2 />Logs</Button>}{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
+      <div className="mb-4 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+        <span>
+          .env:{" "}
+          {site.envEnabled
+            ? isTestMode
+              ? "Preview enabled"
+              : `Synced (${(site.envContent || site.envVars || "").split(/\r?\n/).filter((l: string) => { const t = l.trim(); return t && !t.startsWith("#") && t.includes("="); }).length} vars)`
+            : "Not configured"}
+        </span>
+        <span>Database: {site.database}</span>
+        {!isTestMode && site.sourceApp && (
+          <Link to="/deployments" className="inline-flex items-center gap-1 rounded-full bg-cyan/10 px-2 py-0.5 text-[11px] font-medium text-cyan hover:underline">
+            Deploy: {site.sourceApp} <ArrowUpRight className="h-3 w-3" />
+          </Link>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button>{site.isWordPress && !isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openWordPressModal(site)}><Globe className="h-3.5 w-3.5" />WordPress</Button>}{!isTestMode && (site.isWordPress || (site.database && site.database !== "None")) && <Button variant="outline" size="sm" onClick={() => { const parts = (site.database || "").split(" · "); handleDbAutoLogin({ site_id: site.id, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }}><Database className="h-3.5 w-3.5" />DB Admin</Button>}<Button variant="ghost" size="sm" onClick={async () => { if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "toggled"); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website"); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, envVars: payload.envVars ?? payload.envContent ?? "", mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "mode_switched"); toast.success(`${site.domain} switched to ${newMode} mode`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode"); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button>{isTestMode ? <Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button> : <Button size="sm" variant="ghost" onClick={() => openLogsModal(site)}><FileCode2 />Logs</Button>}{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
     </article>)}</div>
     {visible.length === 0 && <div className="py-16 text-center"><Globe className="mx-auto mb-4 size-8 text-muted-foreground" /><h3 className="font-semibold">{loading ? "Loading websites..." : "No websites found"}</h3><Button variant="outline" className="mt-4" onClick={() => { setQuery(""); setStatus("All statuses"); setRuntime("All runtimes"); setProjectType("All projects"); setEngineMode("All engines"); }}>Clear filters</Button></div>}
 
@@ -186,13 +229,13 @@ export function WebsiteWorkspace() {
           <label className="block space-y-2 text-sm"><span>{form.engine} configuration</span><textarea aria-label="Server configuration" spellCheck={false} rows={12} className={cn(inputCls, "h-auto resize-y py-3 font-mono text-xs leading-6")} value={form.serverConfigs[form.engine] ?? serverConfigPreview(form)} onChange={(e) => setForm({ ...form, serverConfigs: { ...form.serverConfigs, [form.engine]: e.target.value } })} /></label>
           <p className="text-xs text-muted-foreground">{isTestMode ? "Demo only · Not syntax checked, applied or reloaded. HTTPS and runtime settings are not included in this basic template." : "Edit and click Apply & Reload to write the vhost config to disk and validate/reload your web server."}</p>
         </>}
-        {section === "Environment" && <WebsiteEnvironment value={form} onChange={(value) => setForm({ ...form, ...value })} />}
+        {section === "Environment" && <WebsiteEnvironment value={form} sourceApp={form.sourceApp} onChange={(value) => setForm({ ...form, ...value })} />}
         {section === "Database" && <WebsiteDatabase value={form} onChange={(value) => setForm({ ...form, ...value })} onOpenDbAdmin={(dbSel) => { const parts = (dbSel || "").split(" · "); handleDbAutoLogin({ site_id: editing, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }} />}
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex justify-end gap-2 border-t border-border pt-4"><Button type="button" variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button type="submit">{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Save Changes"}</Button></div>
       </form>
     </DialogContent></Dialog>
-    <Dialog open={removing !== null} onOpenChange={(value) => { if (!value) setRemoving(null); }}><DialogContent className="w-[calc(100%-2rem)] rounded-lg"><DialogHeader><DialogTitle>{isTestMode ? "Delete website preview?" : "Delete website?"}</DialogTitle><DialogDescription>{isTestMode ? `${removing?.domain} will be removed from this demo list only. No website files, domains or databases will be deleted.` : `Remove ${removing?.domain} from CrossPanel website configuration?`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); preview("website removed"); return; } try { await websiteApi.remove(removing.id); setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); toast.success("Website removed"); } catch (err: any) { toast.error(err?.message || "Failed to remove website"); } }}><Trash2 />{isTestMode ? "Delete preview" : "Delete"}</Button></div></DialogContent></Dialog>
+    <Dialog open={removing !== null} onOpenChange={(value) => { if (!value) setRemoving(null); }}><DialogContent className="w-[calc(100%-2rem)] rounded-lg"><DialogHeader><DialogTitle>{isTestMode ? "Delete website preview?" : "Delete website?"}</DialogTitle><DialogDescription>{isTestMode ? `${removing?.domain} will be removed from this demo list only. No website files, domains or databases will be deleted.` : `Remove ${removing?.domain} from CrossPanel website configuration?`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); preview("website removed"); return; } try { await websiteApi.remove(removing.id); setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); broadcastSync("website", "deleted"); toast.success("Website removed"); } catch (err: any) { toast.error(err?.message || "Failed to remove website"); } }}><Trash2 />{isTestMode ? "Delete preview" : "Delete"}</Button></div></DialogContent></Dialog>
     <Dialog open={folder !== null} onOpenChange={(value) => { if (!value) setFolder(null); }}><DialogContent className="max-h-[85dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>Project folder</DialogTitle><DialogDescription>{folder?.domain} · {isTestMode ? "Sample files only, no server files accessed" : "Real project directory"}</DialogDescription></DialogHeader>{folder && <WebsiteFolderPreview root={folder.root} runtime={folder.runtime} envEnabled={folder.envEnabled} />}</DialogContent></Dialog>
 
     <Dialog open={wpModal !== null} onOpenChange={(value) => { if (!value) setWpModal(null); }}>

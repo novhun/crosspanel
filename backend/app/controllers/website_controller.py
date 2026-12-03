@@ -18,6 +18,12 @@ from app.core.config import settings
 from app.db.database import get_db
 from app.models.settings import DeployedApp, SSLCertificate, SubAccount, Website
 from app.models.user import User
+from app.services.env_sync_service import (
+    emit_sync_event,
+    extract_app_env_dict,
+    format_env_text,
+    sync_website_to_deployed_app,
+)
 
 router = APIRouter(prefix="/websites", tags=["Website Management"])
 
@@ -156,6 +162,14 @@ async def ensure_website_for_app(
     q = await db.execute(
         select(Website).where((Website.source_app == app_name) | (Website.domain == domain))
     )
+    app_q = await db.execute(select(DeployedApp).where(DeployedApp.name == app_name))
+    linked_app = app_q.scalar_one_or_none()
+    env_text = ""
+    if linked_app:
+        prod_env, _ = extract_app_env_dict(linked_app)
+        env_text = format_env_text(prod_env)
+    env_enabled = bool(env_text.strip())
+
     row = q.scalar_one_or_none()
     if row:
         row.active = active
@@ -164,6 +178,9 @@ async def ensure_website_for_app(
         row.root = doc_root
         row.target = f"http://127.0.0.1:{port}"
         row.source_app = app_name
+        if env_enabled and not row.env_enabled:
+            row.env_enabled = True
+            row.env_vars = env_text
     else:
         row = Website(
             domain=domain,
@@ -183,8 +200,8 @@ async def ensure_website_for_app(
             index=meta["index"],
             notes=f"Auto-configured from {app_name} ({mode_label})",
             active=active,
-            env_enabled=False,
-            env_vars="",
+            env_enabled=env_enabled,
+            env_vars=env_text,
             database="None",
             server_configs="{}",
             source_app=app_name,
@@ -244,6 +261,7 @@ async def create_website(
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="This domain already exists.")
 
+    env_text = payload.envContent if payload.envContent or not payload.envVars else payload.envVars
     row = Website(
         domain=domain,
         project_type=payload.projectType,
@@ -263,14 +281,17 @@ async def create_website(
         notes=payload.notes.strip(),
         active=payload.active,
         env_enabled=payload.envEnabled,
-        env_vars=payload.envVars,
+        env_vars=env_text,
         database=payload.database,
         server_configs=json.dumps(payload.serverConfigs or {}),
         source_app=payload.sourceApp,
     )
     db.add(row)
+    _write_env_file(row.root or "", bool(payload.envEnabled), env_text)
+    await sync_website_to_deployed_app(db, row, env_text, bool(payload.envEnabled))
     await db.commit()
     await db.refresh(row)
+    emit_sync_event("website", "created", project_name=row.source_app or "", domain=row.domain)
     return _serialize_website(row)
 
 
@@ -310,13 +331,15 @@ async def update_website(
     row.notes = payload.notes.strip()
     row.active = payload.active
     row.env_enabled = payload.envEnabled
-    env_text = payload.envContent if payload.envContent else payload.envVars
+    env_text = payload.envContent if (payload.envContent != payload.envVars or not payload.envVars) else payload.envVars
     row.env_vars = env_text
     row.database = payload.database
     row.server_configs = json.dumps(payload.serverConfigs or {})
     _write_env_file(row.root or "", bool(payload.envEnabled), env_text)
+    await sync_website_to_deployed_app(db, row, env_text, bool(payload.envEnabled))
     await db.commit()
     await db.refresh(row)
+    emit_sync_event("website", "updated", project_name=row.source_app or "", domain=row.domain)
     return _serialize_website(row)
 
 
@@ -776,6 +799,7 @@ async def toggle_website(
                     await DockerService.stop_container(app_row.container_id)
     await db.commit()
     await db.refresh(row)
+    emit_sync_event("website", "toggled", project_name=row.source_app or "", domain=row.domain)
     return _serialize_website(row)
 
 
@@ -789,6 +813,9 @@ async def delete_website(
     row = res.scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="Website not found")
+    dom = row.domain
+    src = row.source_app or ""
     await db.delete(row)
     await db.commit()
+    emit_sync_event("website", "deleted", project_name=src, domain=dom)
     return {"success": True, "id": site_id}

@@ -25,6 +25,7 @@ import { Btn, Pill, inputCls } from "./ui";
 import { runtimes, versionsFor, statusTone, type DeployProject } from "./deploy-data";
 import { defaultProjectSettings, projectSettingsStore, validateProjectSettings, type ProjectSettings } from "./project-settings-data";
 import { deployApi } from "@/api/deploy.api";
+import { broadcastSync } from "@/lib/sync";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -151,6 +152,7 @@ export function ProjectSettingsWorkspace({
         if (rRes.success) toast.success(rRes.message);
         else toast.error(rRes.message);
       }
+      broadcastSync("deployment", andRedeploy ? "redeployed" : "settings_updated");
       if (onReload) await onReload();
     } catch (err: any) {
       toast.error((err?.detail as any)?.detail || err?.message || "Failed to save settings");

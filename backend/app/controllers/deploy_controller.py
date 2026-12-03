@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -12,15 +13,42 @@ import urllib.request
 import zipfile
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.core.config import settings
 from app.db.database import get_db
-from app.models.settings import DeployedApp, DeploymentRecord, Website
+from app.models.settings import CloudConnection, DeployedApp, DeploymentRecord, GitConnection, Website
+from app.models.user import User
+from app.services.auth_service import AuthService
 from app.services.docker_service import DockerService
+from app.services.env_sync_service import (
+    emit_sync_event,
+    extract_app_env_dict,
+    format_env_text,
+    get_sync_state,
+    parse_env_text,
+    subscribe_sync_events,
+    unsubscribe_sync_events,
+    write_project_env_files,
+)
+from app.services.git_provider_service import (
+    build_oauth_start_url,
+    complete_oauth_callback,
+    get_oauth_config,
+    list_provider_repos,
+    list_repo_branches,
+    render_oauth_callback_html,
+    run_git_with_connection,
+    save_oauth_config,
+    serialize_git_connection,
+    upsert_git_connection,
+    verify_provider_token,
+)
 from app.services.package_manager import PACKAGE_CATALOG, PackageManagerService, get_os_type
 from app.services.task_queue import TaskQueueManager
 
@@ -72,7 +100,28 @@ class GitDeployRequest(BaseModel):
     start_command: Optional[str] = None
     output_directory: Optional[str] = "./"
     env_vars: Optional[Dict[str, str]] = None
+    env_text: Optional[str] = None
     auto_deploy: Optional[bool] = True
+    git_connection_id: Optional[int] = None
+
+
+class GitProviderConnectRequest(BaseModel):
+    provider: str
+    token: str
+    base_url: Optional[str] = None
+
+
+class GitOAuthConfigRequest(BaseModel):
+    provider: str
+    client_id: str
+    client_secret: Optional[str] = None
+    base_url: Optional[str] = None
+
+
+class GitOAuthStartRequest(BaseModel):
+    provider: str
+    redirect_origin: str
+    base_url: Optional[str] = None
 
 
 class DeployVariablePayload(BaseModel):
@@ -107,7 +156,9 @@ class ProjectSettingsUpdateRequest(BaseModel):
 
 
 class ProjectEnvUpdateRequest(BaseModel):
-    variables: List[DeployVariablePayload]
+    variables: Optional[List[DeployVariablePayload]] = None
+    rawEnv: Optional[str] = None
+    restart: bool = False
 
 
 # Maps every Application Library app name -> native strategy + docker template key
@@ -133,6 +184,36 @@ APP_CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
     "Flask": {"slug": "flask", "native_kind": "python_venv", "packages": ["flask"], "docker_template": "flask", "default_port": 5000},
     "Golang": {"slug": "golang", "native_kind": "os_package", "pkg_key": "golang", "docker_template": "golang", "default_port": 8082},
     "Rust": {"slug": "rust", "native_kind": "os_package", "pkg_key": "rust", "docker_template": "rust", "default_port": 8083},
+    ".NET SDK (C#)": {"slug": "dotnet", "native_kind": "os_package", "pkg_key": "dotnet", "docker_template": "dotnet", "default_port": 5000},
+    "Python": {"slug": "python", "native_kind": "os_package", "pkg_key": "python", "docker_template": "python", "default_port": 8000},
+    "Java (OpenJDK)": {"slug": "java", "native_kind": "os_package", "pkg_key": "java", "docker_template": "java", "default_port": 8080},
+    "Ruby": {"slug": "ruby", "native_kind": "os_package", "pkg_key": "ruby", "docker_template": "ruby", "default_port": 3000},
+    "Bun": {"slug": "bun", "native_kind": "os_package", "pkg_key": "bun", "docker_template": "bun", "default_port": 3000},
+    "Deno": {"slug": "deno", "native_kind": "os_package", "pkg_key": "deno", "docker_template": "deno", "default_port": 8000},
+    "Apache HTTP": {"slug": "apache", "native_kind": "os_package", "pkg_key": "apache", "docker_template": "apache", "default_port": 80},
+    "Caddy": {"slug": "caddy", "native_kind": "os_package", "pkg_key": "caddy", "docker_template": "caddy", "default_port": 80},
+    "Traefik": {"slug": "traefik", "native_kind": "os_package", "pkg_key": "traefik", "docker_template": "traefik", "default_port": 8080},
+    "MariaDB": {"slug": "mariadb", "native_kind": "os_package", "pkg_key": "mariadb", "docker_template": "mariadb", "default_port": 3306},
+    "SQLite": {"slug": "sqlite", "native_kind": "os_package", "pkg_key": "sqlite", "docker_template": "sqlite", "default_port": 0},
+    "Memcached": {"slug": "memcached", "native_kind": "os_package", "pkg_key": "memcached", "docker_template": "memcached", "default_port": 11211},
+    "RabbitMQ": {"slug": "rabbitmq", "native_kind": "os_package", "pkg_key": "rabbitmq", "docker_template": "rabbitmq", "default_port": 15672},
+    "phpMyAdmin": {"slug": "phpmyadmin", "native_kind": "docker_only", "docker_template": "phpmyadmin", "default_port": 8081, "native_supported": False},
+    "Git": {"slug": "git", "native_kind": "os_package", "pkg_key": "git", "docker_template": None, "default_port": 0},
+    "Cloudflared": {"slug": "cloudflared", "native_kind": "os_package", "pkg_key": "cloudflared", "docker_template": "cloudflared", "default_port": 0},
+    "PM2": {"slug": "pm2", "native_kind": "os_package", "pkg_key": "pm2", "docker_template": "pm2", "default_port": 9615},
+    "FFmpeg": {"slug": "ffmpeg", "native_kind": "os_package", "pkg_key": "ffmpeg", "docker_template": "ffmpeg", "default_port": 0},
+    "Supervisor": {"slug": "supervisor", "native_kind": "os_package", "pkg_key": "supervisor", "docker_template": "supervisor", "default_port": 9001},
+    "Grafana": {"slug": "grafana", "native_kind": "os_package", "pkg_key": "grafana", "docker_template": "grafana", "default_port": 3000},
+    "Prometheus": {"slug": "prometheus", "native_kind": "os_package", "pkg_key": "prometheus", "docker_template": "prometheus", "default_port": 9090},
+    "MinIO": {"slug": "minio", "native_kind": "os_package", "pkg_key": "minio", "docker_template": "minio", "default_port": 9000},
+    "Gitea": {"slug": "gitea", "native_kind": "os_package", "pkg_key": "gitea", "docker_template": "gitea", "default_port": 3000},
+    "n8n": {"slug": "n8n", "native_kind": "os_package", "pkg_key": "n8n", "docker_template": "n8n", "default_port": 5678},
+    "Portainer": {"slug": "portainer", "native_kind": "docker_only", "docker_template": "portainer", "default_port": 9443, "native_supported": False},
+    "Uptime Kuma": {"slug": "uptime-kuma", "native_kind": "docker_only", "docker_template": "uptime-kuma", "default_port": 3001, "native_supported": False},
+    "Ghost CMS": {"slug": "ghost", "native_kind": "docker_only", "docker_template": "ghost", "default_port": 2368, "native_supported": False},
+    "NestJS": {"slug": "nestjs", "native_kind": "node_project", "npm_packages": ["express"], "docker_template": "nestjs", "default_port": 3000},
+    "SvelteKit": {"slug": "svelte", "native_kind": "node_project", "npm_packages": ["vite"], "docker_template": "svelte", "default_port": 5173},
+    "Spring Boot": {"slug": "spring", "native_kind": "docker_only", "docker_template": "spring", "default_port": 8080, "native_supported": False},
 }
 
 
@@ -163,6 +244,82 @@ def _resolve_spec(app_name: str) -> Dict[str, Any]:
     return {"name": app_name, "slug": slug, "native_kind": "project_dir", "docker_template": slug, "default_port": 8080}
 
 
+def _is_dotnet_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("c#", ".net", "dotnet", "csharp", "aspnet"))
+
+
+def _find_dotnet_csproj(work_dir: str) -> Optional[str]:
+    skip = {".git", "bin", "obj", "node_modules", "out", ".crosspanel_dotnet_out", "publish"}
+    fallback: Optional[str] = None
+    for root, dirs, files in os.walk(work_dir):
+        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".")]
+        for fname in sorted(files):
+            if fname.endswith(".csproj"):
+                full = os.path.join(root, fname)
+                try:
+                    txt = open(full, "r", encoding="utf-8", errors="ignore").read(4096)
+                    if "Microsoft.NET.Sdk.Web" in txt or "<OutputType>Exe</OutputType>" in txt:
+                        return full
+                except Exception:
+                    pass
+                if fallback is None:
+                    fallback = full
+    return fallback
+
+
+def _find_dotnet_entry_dll(work_dir: str, output_dir: str = "./") -> Optional[str]:
+    out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir != "./" else work_dir
+    search_dirs = [
+        out_target,
+        os.path.join(work_dir, "out"),
+        os.path.join(work_dir, ".crosspanel_dotnet_out"),
+        os.path.join(work_dir, "publish"),
+        work_dir,
+    ]
+    checked = set()
+    for base_dir in search_dirs:
+        real_dir = os.path.realpath(base_dir)
+        if real_dir in checked or not os.path.isdir(real_dir):
+            continue
+        checked.add(real_dir)
+        for fname in sorted(os.listdir(real_dir)):
+            if fname.endswith(".runtimeconfig.json"):
+                stem = fname[:-len(".runtimeconfig.json")]
+                dll_cand = os.path.join(real_dir, f"{stem}.dll")
+                if os.path.isfile(dll_cand):
+                    return dll_cand
+    return None
+
+
+def _read_csproj_assembly_name(csproj_path: str) -> str:
+    stem = os.path.splitext(os.path.basename(csproj_path))[0]
+    try:
+        content = open(csproj_path, "r", encoding="utf-8", errors="ignore").read()
+        m = re.search(r"<AssemblyName>\s*([^<]+?)\s*</AssemblyName>", content)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return stem
+
+
+def _build_runtime_env(env_map: Dict[str, str]) -> Dict[str, str]:
+    merged = {**os.environ, **env_map}
+    if os.name != "nt":
+        extra_paths = [
+            "/usr/local/share/dotnet",
+            "/usr/share/dotnet",
+            os.path.expanduser("~/.dotnet"),
+            "/opt/homebrew/bin",
+        ]
+        curr = merged.get("PATH", "")
+        additions = [p for p in extra_paths if p not in curr.split(":")]
+        if additions:
+            merged["PATH"] = ":".join([curr, *additions]) if curr else ":".join(additions)
+    return merged
+
+
 def _infer_runtime(template_name: str, mode: str, explicit_runtime: Optional[str] = None) -> str:
     if explicit_runtime and explicit_runtime.strip():
         return explicit_runtime.strip()
@@ -175,6 +332,8 @@ def _infer_runtime(template_name: str, mode: str, explicit_runtime: Optional[str
         return "PHP"
     if low in ("golang", "go"):
         return "Go"
+    if low in ("dotnet", ".net", ".net core", "c#", "csharp", "c# (.net)", "aspnet", "asp.net"):
+        return "C# (.NET)"
     if low in ("nginx", "static", "static site"):
         return "Static site"
     return "Node.js"
@@ -190,6 +349,8 @@ def _default_commands_for_runtime(runtime: str, port: int, output_dir: str = "./
         return {"install": "composer install", "build": "", "start": f"php -S 0.0.0.0:{port}"}
     if rt == "go":
         return {"install": "go mod download", "build": "go build -o app .", "start": "./app"}
+    if _is_dotnet_runtime(rt):
+        return {"install": "dotnet restore", "build": "dotnet publish -c Release -o ./out", "start": ""}
     if rt == "static site":
         serve_dir = output_dir.strip() or "."
         return {"install": "", "build": "", "start": f"python3 -m http.server {port} --directory {serve_dir}"}
@@ -207,41 +368,30 @@ def _parse_settings_json(row: DeployedApp) -> Dict[str, Any]:
 
 
 def _parse_env_dict(row: DeployedApp) -> Dict[str, str]:
-    out: Dict[str, str] = {}
-    try:
-        raw = json.loads(row.env_vars or "{}")
-        if isinstance(raw, dict):
-            for k, v in raw.items():
-                if str(k).strip():
-                    out[str(k).strip()] = str(v)
-    except Exception:
-        pass
-    s = _parse_settings_json(row)
-    variables = s.get("variables")
-    if isinstance(variables, list):
-        for var in variables:
-            if isinstance(var, dict) and str(var.get("name") or "").strip():
-                if (var.get("environment") or "Production") == "Production":
-                    out[str(var["name"]).strip()] = str(var.get("value") or "")
+    out, _ = extract_app_env_dict(row)
     return out
 
 
+def _apply_production_env(row: DeployedApp, prod_map: Dict[str, str]) -> None:
+    clean = {str(k).strip(): str(v if v is not None else "") for k, v in prod_map.items() if str(k).strip()}
+    extra = _parse_settings_json(row)
+    prev_vars = extra.get("variables")
+    preview_only = (
+        [v for v in prev_vars if isinstance(v, dict) and v.get("environment") == "Preview"]
+        if isinstance(prev_vars, list)
+        else []
+    )
+    prod_list = [
+        {"id": f"env-{row.id or 'new'}-{idx}-{k}", "name": k, "value": v, "environment": "Production"}
+        for idx, (k, v) in enumerate(clean.items())
+    ]
+    extra["variables"] = [*prod_list, *preview_only]
+    row.settings_json = json.dumps(extra)
+    row.env_vars = json.dumps(clean)
+
+
 def _sync_env_file(app_dir: str, work_dir: str, env_map: Dict[str, str]) -> None:
-    lines = []
-    for k, v in env_map.items():
-        if "\n" in v or " " in v or "#" in v:
-            safe_v = v.replace('"', '\\"')
-            lines.append(f'{k}="{safe_v}"')
-        else:
-            lines.append(f"{k}={v}")
-    content = "\n".join(lines) + ("\n" if lines else "")
-    for d in {os.path.realpath(app_dir), os.path.realpath(work_dir)}:
-        if os.path.isdir(d):
-            try:
-                with open(os.path.join(d, ".env"), "w", encoding="utf-8") as f:
-                    f.write(content)
-            except Exception:
-                pass
+    write_project_env_files(app_dir, work_dir, format_env_text(env_map))
 
 
 def _read_pid(app_dir: str) -> Optional[int]:
@@ -295,6 +445,14 @@ def _infer_start_command(work_dir: str, runtime: str, port: int, explicit_start:
         return f'"{sys.executable}" app.py'
     if os.path.isfile(os.path.join(work_dir, "index.php")):
         return f"php -S 0.0.0.0:{port}"
+    dll_entry = _find_dotnet_entry_dll(work_dir, output_dir)
+    if dll_entry:
+        dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"]) or "dotnet"
+        return f'"{dotnet_bin}" "{dll_entry}" --urls http://0.0.0.0:{port}'
+    csproj_entry = _find_dotnet_csproj(work_dir)
+    if csproj_entry and _is_dotnet_runtime(runtime):
+        dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"]) or "dotnet"
+        return f'"{dotnet_bin}" run --project "{csproj_entry}" --no-launch-profile --urls http://0.0.0.0:{port}'
     out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir != "./" else work_dir
     for cand in (out_target, os.path.join(work_dir, "dist"), os.path.join(work_dir, "build"), work_dir):
         if os.path.isfile(os.path.join(cand, "index.html")):
@@ -308,9 +466,8 @@ async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_line
     if not cmd or not cmd.strip():
         return True
     log_lines.append(f"[{label}] $ {cmd}")
-    full_env = {**os.environ, **env_vars}
+    proc_env = _build_runtime_env(env_vars)
     shell_cmd = ["cmd", "/c", cmd] if os.name == "nt" else ["/bin/sh", "-c", cmd]
-    proc_env = full_env
     try:
         res = await PackageManagerService.run_exec(shell_cmd, cwd=cwd, env=proc_env, timeout=timeout)
     except TypeError:
@@ -432,10 +589,31 @@ async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]
         "webhook_token": row.webhook_token or "",
         "webhook_url": f"/api/deploy/webhook/{row.webhook_token}" if row.webhook_token else "",
         "auto_deploy": bool(row.auto_deploy if row.auto_deploy is not None else True),
+        "git_connection_id": row.git_connection_id,
         "settings": _serialize_project_settings(row),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
+
+
+async def _resolve_git_connection(
+    db: AsyncSession,
+    git_connection_id: Optional[int],
+    repo_url: Optional[str],
+) -> Optional[GitConnection]:
+    if git_connection_id:
+        conn = await db.get(GitConnection, git_connection_id)
+        if conn:
+            return conn
+    clean_url = (repo_url or "").strip().lower()
+    if clean_url and "://" in clean_url:
+        target_host = urlparse(clean_url).netloc.lower()
+        conns = (await db.execute(select(GitConnection).where(GitConnection.status == "connected"))).scalars().all()
+        for c in conns:
+            c_host = urlparse(c.base_url or "").netloc.lower()
+            if (c.provider == "github" and target_host == "github.com") or (c.provider == "gitlab" and (target_host in c_host or target_host == "gitlab.com")):
+                return c
+    return None
 
 
 async def _sync_website_entry(db: AsyncSession, app_row: DeployedApp, app_dir: str) -> None:
@@ -443,6 +621,26 @@ async def _sync_website_entry(db: AsyncSession, app_row: DeployedApp, app_dir: s
     if not domain:
         return
     proj_settings = _serialize_project_settings(app_row)
+    work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
+    doc_root = work_dir if os.path.isdir(work_dir) else app_dir
+    prod_env, _ = extract_app_env_dict(app_row)
+    env_text = format_env_text(prod_env)
+    if not env_text:
+        for cand_dir in (doc_root, app_dir):
+            env_file = os.path.join(cand_dir, ".env")
+            if os.path.isfile(env_file):
+                try:
+                    raw = open(env_file, "r", encoding="utf-8", errors="replace").read()
+                    parsed_disk = parse_env_text(raw)
+                    # Only expose non-trivial user variables if present
+                    user_vars = {k: v for k, v in parsed_disk.items() if k not in ("PORT",)}
+                    if user_vars:
+                        env_text = format_env_text(user_vars)
+                        break
+                except Exception:
+                    pass
+    env_enabled = bool(env_text.strip())
+
     is_proxy = app_row.runtime != "Static site" and app_row.runtime != "PHP"
     target = f"http://127.0.0.1:{app_row.port or 3000}" if is_proxy else ""
     existing_by_app = (await db.execute(select(Website).where(Website.source_app == app_row.name))).scalar_one_or_none()
@@ -450,20 +648,22 @@ async def _sync_website_entry(db: AsyncSession, app_row: DeployedApp, app_dir: s
     site = existing_by_app or existing_by_dom
     if site:
         site.domain = domain
-        site.root = app_dir
+        site.root = doc_root
         site.port = str(app_row.port or 3000)
         site.runtime = app_row.runtime or site.runtime
         site.target = target or site.target
         site.active = app_row.status == "running"
         site.ssl = bool(proj_settings.get("https", site.ssl))
         site.redirect = bool(proj_settings.get("redirectHttps", site.redirect))
+        site.env_enabled = env_enabled
+        site.env_vars = env_text
         site.source_app = app_row.name
     else:
         db.add(
             Website(
                 domain=domain,
                 project_type="Proxy Project" if is_proxy else "Website",
-                root=app_dir,
+                root=doc_root,
                 runtime=app_row.runtime or "Node.js",
                 engine="Nginx",
                 mode="Docker" if (app_row.container_id or "").startswith("crosspanel_") else "Native",
@@ -472,6 +672,8 @@ async def _sync_website_entry(db: AsyncSession, app_row: DeployedApp, app_dir: s
                 ssl=bool(proj_settings.get("https", False)),
                 redirect=bool(proj_settings.get("redirectHttps", False)),
                 active=(app_row.status == "running"),
+                env_enabled=env_enabled,
+                env_vars=env_text,
                 source_app=app_row.name,
             )
         )
@@ -491,8 +693,16 @@ async def _execute_deployment_build(
     os.makedirs(work_dir, exist_ok=True)
     port = int(app_row.port or 3000)
 
+    csproj_path = _find_dotnet_csproj(work_dir)
+    entry_dll = _find_dotnet_entry_dll(work_dir, app_row.output_directory or "./")
+    is_dotnet = _is_dotnet_runtime(app_row.runtime or "") or bool(csproj_path) or bool(entry_dll)
+
     env_map = _parse_env_dict(app_row)
     env_map["PORT"] = str(port)
+    if is_dotnet:
+        env_map.setdefault("ASPNETCORE_URLS", f"http://0.0.0.0:{port}")
+        env_map.setdefault("DOTNET_URLS", f"http://0.0.0.0:{port}")
+        env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
     _sync_env_file(app_dir, work_dir, env_map)
 
     commit_sha = app_row.last_commit or ""
@@ -521,6 +731,26 @@ async def _execute_deployment_build(
         if mode == "docker":
             compose_path = os.path.join(work_dir, "docker-compose.yml")
             dockerfile_path = os.path.join(work_dir, "Dockerfile")
+            if not os.path.isfile(compose_path) and not os.path.isfile(dockerfile_path) and is_dotnet and csproj_path:
+                ver_match = re.search(r"(\d+\.\d+)", app_row.runtime_version or "8.0")
+                dotnet_ver = ver_match.group(1) if ver_match else "8.0"
+                rel_csproj = os.path.relpath(csproj_path, work_dir).replace("\\", "/")
+                asm_name = _read_csproj_assembly_name(csproj_path)
+                with open(dockerfile_path, "w", encoding="utf-8") as df:
+                    df.write(
+                        f"FROM mcr.microsoft.com/dotnet/sdk:{dotnet_ver} AS build\n"
+                        "WORKDIR /src\n"
+                        "COPY . .\n"
+                        f'RUN dotnet restore "{rel_csproj}" && dotnet publish "{rel_csproj}" -c Release -o /app/publish /p:UseAppHost=false\n'
+                        f"FROM mcr.microsoft.com/dotnet/aspnet:{dotnet_ver}\n"
+                        "WORKDIR /app\n"
+                        "COPY --from=build /app/publish .\n"
+                        f"ENV ASPNETCORE_URLS=http://+:{port}\n"
+                        f"EXPOSE {port}\n"
+                        f'ENTRYPOINT ["dotnet", "{asm_name}.dll"]\n'
+                    )
+                log_lines.append(f"[docker] Generated .NET {dotnet_ver} multi-stage Dockerfile for {asm_name}.dll")
+
             if os.path.isfile(compose_path):
                 dc_res = await DockerService.run_cmd(["docker", "compose", "up", "-d", "--build"], cwd=work_dir, timeout=240.0)
                 if dc_res.get("stdout"):
@@ -538,7 +768,10 @@ async def _execute_deployment_build(
                 if b_res.get("stderr"):
                     log_lines.extend(b_res["stderr"].splitlines()[-40:])
                 if b_res.get("success"):
-                    r_res = await DockerService.run_cmd(["docker", "run", "-d", "--name", cname, "-p", f"{port}:{port}", img], cwd=work_dir, timeout=60.0)
+                    docker_env_args = ["-e", f"PORT={port}"]
+                    for ek, ev in env_map.items():
+                        docker_env_args.extend(["-e", f"{ek}={ev}"])
+                    r_res = await DockerService.run_cmd(["docker", "run", "-d", "--name", cname, "-p", f"{port}:{port}", *docker_env_args, img], cwd=work_dir, timeout=60.0)
                     build_ok = bool(r_res.get("success"))
                     if r_res.get("stderr"):
                         log_lines.append(r_res["stderr"])
@@ -552,45 +785,56 @@ async def _execute_deployment_build(
                     build_ok = bool(d_res.get("success"))
                     log_lines.append(d_res.get("message") or "")
         else:
-            start_cmd_str = _infer_start_command(
-                work_dir,
-                app_row.runtime or "Node.js",
-                port,
-                app_row.start_command or "",
-                app_row.output_directory or "./",
-            )
-            _kill_pid(app_dir)
-            runtime_log_path = os.path.join(app_dir, "runtime.log")
-            shell_cmd = ["cmd", "/c", start_cmd_str] if os.name == "nt" else ["/bin/sh", "-c", start_cmd_str]
-            with open(os.path.join(app_dir, ".crosspanel_manifest.json"), "w", encoding="utf-8") as mf:
-                json.dump(
-                    {
-                        "name": app_row.name,
-                        "runtime": app_row.runtime,
-                        "port": port,
-                        "work_dir": work_dir,
-                        "start_cmd": shell_cmd if start_cmd_str else [],
-                        "start_command_str": start_cmd_str,
-                    },
-                    mf,
-                    indent=2,
+            if is_dotnet and csproj_path and not app_row.build_command and not app_row.start_command and not _find_dotnet_entry_dll(work_dir, app_row.output_directory or "./"):
+                dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"])
+                if not dotnet_bin:
+                    log_lines.append("[dotnet] FAILED: .NET SDK (dotnet) is not installed on this host. Install .NET 8/9 SDK or switch Deployment Target to Docker Container.")
+                    build_ok = False
+                else:
+                    pub_dir = os.path.join(work_dir, ".crosspanel_dotnet_out")
+                    if not await _run_shell_step(f'"{dotnet_bin}" publish "{csproj_path}" -c Release -o "{pub_dir}"', work_dir, env_map, log_lines, "dotnet publish", timeout=240.0):
+                        build_ok = False
+
+            if build_ok:
+                start_cmd_str = _infer_start_command(
+                    work_dir,
+                    app_row.runtime or "Node.js",
+                    port,
+                    app_row.start_command or "",
+                    app_row.output_directory or "./",
                 )
-            if start_cmd_str:
-                log_lines.append(f"[start] Launching {start_cmd_str} in {work_dir}")
-                out_fp = open(runtime_log_path, "ab")
-                proc = subprocess.Popen(
-                    shell_cmd,
-                    cwd=work_dir,
-                    env={**os.environ, **env_map},
-                    stdout=out_fp,
-                    stderr=out_fp,
-                    start_new_session=True,
-                )
-                with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
-                    pf.write(str(proc.pid))
-                log_lines.append(f"[start] Process spawned PID {proc.pid} on port {port}")
-            else:
-                log_lines.append("[start] Files staged cleanly (add a Start command in Settings to keep a background daemon running).")
+                _kill_pid(app_dir)
+                runtime_log_path = os.path.join(app_dir, "runtime.log")
+                shell_cmd = ["cmd", "/c", start_cmd_str] if os.name == "nt" else ["/bin/sh", "-c", start_cmd_str]
+                with open(os.path.join(app_dir, ".crosspanel_manifest.json"), "w", encoding="utf-8") as mf:
+                    json.dump(
+                        {
+                            "name": app_row.name,
+                            "runtime": app_row.runtime,
+                            "port": port,
+                            "work_dir": work_dir,
+                            "start_cmd": shell_cmd if start_cmd_str else [],
+                            "start_command_str": start_cmd_str,
+                        },
+                        mf,
+                        indent=2,
+                    )
+                if start_cmd_str:
+                    log_lines.append(f"[start] Launching {start_cmd_str} in {work_dir}")
+                    out_fp = open(runtime_log_path, "ab")
+                    proc = subprocess.Popen(
+                        shell_cmd,
+                        cwd=work_dir,
+                        env=_build_runtime_env(env_map),
+                        stdout=out_fp,
+                        stderr=out_fp,
+                        start_new_session=True,
+                    )
+                    with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
+                        pf.write(str(proc.pid))
+                    log_lines.append(f"[start] Process spawned PID {proc.pid} on port {port}")
+                else:
+                    log_lines.append("[start] Files staged cleanly (add a Start command in Settings to keep a background daemon running).")
 
     duration_ms = int((time.monotonic() - t0) * 1000)
     app_row.status = "running" if build_ok else "failed"
@@ -621,18 +865,25 @@ async def _execute_deployment_build(
         TaskQueueManager.append_log(task_id, ln)
     summary = f"{'Deployed' if build_ok else 'Deployment failed for'} {app_row.name} ({duration_ms} ms)"
     TaskQueueManager.complete_task(task_id, success=build_ok, message=summary)
+    emit_sync_event("deployment", "deployed", project_name=app_row.name, domain=app_row.domain or "")
 
     return {"success": build_ok, "message": summary, "record": _serialize_record(rec), "logs": "\n".join(log_lines)}
 
 
-async def _detect_app_status(spec: Dict[str, Any]) -> Dict[str, Any]:
+async def _detect_app_status(
+    spec: Dict[str, Any],
+    docker_available: Optional[bool] = None,
+    docker_containers: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     slug = spec["slug"]
     native_kind = spec["native_kind"]
+    native_supported = bool(spec.get("native_supported", native_kind != "docker_only"))
     native_installed = False
     native_running = False
     native_version = ""
     install_cmd = ""
     uninstall_cmd = ""
+    pkg_manager = native_kind
 
     if native_kind == "os_package":
         info = await PackageManagerService.detect_package(spec["pkg_key"])
@@ -641,7 +892,8 @@ async def _detect_app_status(spec: Dict[str, Any]) -> Dict[str, Any]:
         native_version = info.get("version") or ""
         install_cmd = info.get("install_command") or ""
         uninstall_cmd = info.get("uninstall_command") or ""
-    else:
+        pkg_manager = info.get("manager") or native_kind
+    elif native_supported:
         app_dir = os.path.join(settings.PROJECTS_DIR, f"{slug}-native")
         marker = os.path.join(app_dir, ".crosspanel_manifest.json")
         if os.path.isfile(marker):
@@ -653,7 +905,8 @@ async def _detect_app_status(spec: Dict[str, Any]) -> Dict[str, Any]:
                 pass
             native_running = _read_pid(app_dir) is not None
 
-    docker_available = await DockerService.is_docker_running()
+    if docker_available is None:
+        docker_available = await DockerService.is_docker_running()
     docker_installed = False
     docker_running = False
     if docker_available:
@@ -662,7 +915,7 @@ async def _detect_app_status(spec: Dict[str, Any]) -> Dict[str, Any]:
             docker_installed = True
             docker_running = bool(d_info.get("is_active"))
         else:
-            containers = await DockerService.list_containers()
+            containers = docker_containers if docker_containers is not None else await DockerService.list_containers()
             for c in containers:
                 cname = (c.get("Names") or "").lower()
                 if f"{slug}_" in cname or f"crosspanel_{slug}" in cname or f"{slug}-docker" in cname:
@@ -676,6 +929,7 @@ async def _detect_app_status(spec: Dict[str, Any]) -> Dict[str, Any]:
         "name": spec["name"],
         "slug": slug,
         "native_kind": native_kind,
+        "native_supported": native_supported,
         "native_installed": native_installed,
         "native_running": native_running,
         "native_version": native_version,
@@ -687,6 +941,8 @@ async def _detect_app_status(spec: Dict[str, Any]) -> Dict[str, Any]:
         "running": native_running or docker_running,
         "install_command": install_cmd,
         "uninstall_command": uninstall_cmd,
+        "package_manager": pkg_manager,
+        "supported_os": ["linux", "darwin", "windows"],
         "os_type": get_os_type(),
     }
 
@@ -694,6 +950,13 @@ async def _detect_app_status(spec: Dict[str, Any]) -> Dict[str, Any]:
 async def _install_native_app(spec: Dict[str, Any], instance_name: str, port: int, version: str) -> Dict[str, Any]:
     kind = spec["native_kind"]
     slug = spec["slug"]
+
+    if kind == "docker_only" or spec.get("native_supported") is False:
+        return {
+            "success": False,
+            "requires_terminal": False,
+            "message": f"{spec['name']} runs as a Docker container. Switch Execution Engine to Docker.",
+        }
 
     if kind == "os_package":
         return await PackageManagerService.install_package(spec["pkg_key"], version=version)
@@ -817,10 +1080,14 @@ async def get_templates():
 
 @router.get("/catalog")
 async def get_catalog_status():
-    results = []
-    for app_name, spec in APP_CATALOG_SPECS.items():
-        results.append(await _detect_app_status({"name": app_name, **spec}))
-    return results
+    import asyncio
+    docker_available = await DockerService.is_docker_running()
+    containers = await DockerService.list_containers() if docker_available else []
+    tasks = [
+        _detect_app_status({"name": app_name, **spec}, docker_available=docker_available, docker_containers=containers)
+        for app_name, spec in APP_CATALOG_SPECS.items()
+    ]
+    return list(await asyncio.gather(*tasks))
 
 
 @router.get("/apps")
@@ -1094,6 +1361,8 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
     task_id = TaskQueueManager.create_task(f"Deploy {clean_name} ({method})", category="deploy")
     TaskQueueManager.append_log(task_id, f"Deploying '{clean_name}' via {method} ({runtime}, mode={mode})...")
 
+    git_conn = await _resolve_git_connection(db, req.git_connection_id, req.repo_url)
+
     if req.repo_url and req.repo_url.strip():
         git_bin = PackageManagerService.find_binary(["git", "git.exe"])
         if not git_bin:
@@ -1102,8 +1371,9 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
         if os.path.isdir(app_dir):
             _kill_pid(app_dir)
             shutil.rmtree(app_dir, ignore_errors=True)
-        res = await PackageManagerService.run_exec(
+        res = await run_git_with_connection(
             [git_bin, "clone", "--depth", "1", "-b", req.branch, req.repo_url.strip(), app_dir],
+            conn=git_conn,
             timeout=120.0,
         )
         if not res["success"]:
@@ -1112,6 +1382,12 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
             raise HTTPException(status_code=400, detail=f"Git clone failed: {res['stderr']}")
     else:
         os.makedirs(app_dir, exist_ok=True)
+
+    initial_env: Dict[str, str] = {}
+    if req.env_vars:
+        initial_env.update({str(k).strip(): str(v) for k, v in req.env_vars.items() if str(k).strip()})
+    if req.env_text:
+        initial_env.update(parse_env_text(req.env_text))
 
     app_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == clean_name))).scalar_one_or_none()
     if not app_row:
@@ -1135,8 +1411,10 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
             webhook_token=f"cpdep_{secrets.token_hex(12)}",
             auto_deploy=bool(req.auto_deploy if req.auto_deploy is not None else True),
             builds_count=0,
-            env_vars=json.dumps(req.env_vars or {}),
+            git_connection_id=git_conn.id if git_conn else req.git_connection_id,
+            env_vars=json.dumps(initial_env),
         )
+        _apply_production_env(app_row, initial_env)
         db.add(app_row)
         await db.commit()
         await db.refresh(app_row)
@@ -1145,6 +1423,10 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
         app_row.source_url = req.repo_url.strip() if req.repo_url else app_row.source_url
         app_row.git_branch = req.branch.strip() or "main"
         app_row.runtime = runtime
+        if git_conn:
+            app_row.git_connection_id = git_conn.id
+        elif req.git_connection_id is not None:
+            app_row.git_connection_id = req.git_connection_id
         if req.runtime_version:
             app_row.runtime_version = req.runtime_version.strip()
         if req.domain:
@@ -1155,10 +1437,10 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
             app_row.build_command = req.build_command.strip()
         if req.start_command is not None:
             app_row.start_command = req.start_command.strip()
-        if req.env_vars:
+        if initial_env:
             merged_env = _parse_env_dict(app_row)
-            merged_env.update(req.env_vars)
-            app_row.env_vars = json.dumps(merged_env)
+            merged_env.update(initial_env)
+            _apply_production_env(app_row, merged_env)
         await db.commit()
 
     build_res = await _execute_deployment_build(db, app_row, app_dir, method, task_id)
@@ -1220,12 +1502,17 @@ async def deploy_from_zip(
             shutil.move(os.path.join(nested, child), os.path.join(app_dir, child))
         shutil.rmtree(nested, ignore_errors=True)
 
-    try:
-        parsed_env = json.loads(env_vars or "{}")
-        if not isinstance(parsed_env, dict):
+    parsed_env: Dict[str, str] = {}
+    raw_env_input = (env_vars or "").strip()
+    if raw_env_input.startswith("{"):
+        try:
+            loaded = json.loads(raw_env_input)
+            if isinstance(loaded, dict):
+                parsed_env = {str(k).strip(): str(v) for k, v in loaded.items() if str(k).strip()}
+        except Exception:
             parsed_env = {}
-    except Exception:
-        parsed_env = {}
+    elif raw_env_input:
+        parsed_env = parse_env_text(raw_env_input)
 
     clean_mode = mode.lower() if mode else "native"
     task_id = TaskQueueManager.create_task(f"Deploy ZIP {clean_name}", category="deploy")
@@ -1249,8 +1536,9 @@ async def deploy_from_zip(
             start_command=start_command.strip(),
             webhook_token=f"cpdep_{secrets.token_hex(12)}",
             builds_count=0,
-            env_vars=json.dumps({str(k): str(v) for k, v in parsed_env.items()}),
+            env_vars=json.dumps(parsed_env),
         )
+        _apply_production_env(app_row, parsed_env)
         db.add(app_row)
         await db.commit()
         await db.refresh(app_row)
@@ -1267,6 +1555,10 @@ async def deploy_from_zip(
             app_row.build_command = build_command.strip()
         if start_command.strip():
             app_row.start_command = start_command.strip()
+        if parsed_env:
+            merged_env = _parse_env_dict(app_row)
+            merged_env.update(parsed_env)
+            _apply_production_env(app_row, merged_env)
         await db.commit()
 
     build_res = await _execute_deployment_build(db, app_row, app_dir, "Upload ZIP", task_id)
@@ -1290,13 +1582,15 @@ async def _redeploy_app_internal(db: AsyncSession, app_row: DeployedApp, trigger
     if app_row.source_url and ("://" in app_row.source_url or app_row.source_url.endswith(".git")):
         git_bin = PackageManagerService.find_binary(["git", "git.exe"])
         if git_bin:
+            git_conn = await _resolve_git_connection(db, app_row.git_connection_id, app_row.source_url)
             if os.path.isdir(os.path.join(app_dir, ".git")):
                 TaskQueueManager.append_log(task_id, f"Pulling latest from {app_row.git_branch or 'main'}...")
-                await PackageManagerService.run_exec([git_bin, "fetch", "origin"], cwd=app_dir, timeout=60.0)
-                await PackageManagerService.run_exec([git_bin, "reset", "--hard", f"origin/{app_row.git_branch or 'main'}"], cwd=app_dir, timeout=60.0)
+                await run_git_with_connection([git_bin, "fetch", "origin"], conn=git_conn, cwd=app_dir, timeout=60.0)
+                await run_git_with_connection([git_bin, "reset", "--hard", f"origin/{app_row.git_branch or 'main'}"], conn=git_conn, cwd=app_dir, timeout=60.0)
             else:
-                await PackageManagerService.run_exec(
+                await run_git_with_connection(
                     [git_bin, "clone", "--depth", "1", "-b", app_row.git_branch or "main", app_row.source_url, app_dir],
+                    conn=git_conn,
                     timeout=120.0,
                 )
 
@@ -1401,6 +1695,7 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
     await _sync_website_entry(db, app_row, app_dir)
     await db.commit()
     await db.refresh(app_row)
+    emit_sync_event("deployment", "settings_updated", project_name=app_row.name, domain=app_row.domain or "")
 
     is_docker = await DockerService.is_docker_running()
     return {
@@ -1416,23 +1711,55 @@ async def update_app_env(app_id: int, req: ProjectEnvUpdateRequest, db: AsyncSes
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="Project not found")
+
     extra = _parse_settings_json(app_row)
-    extra["variables"] = [v.model_dump() for v in req.variables]
-    app_row.settings_json = json.dumps(extra)
-    prod_env = {v.name.strip(): v.value for v in req.variables if v.name.strip() and v.environment == "Production"}
-    app_row.env_vars = json.dumps(prod_env)
+    if req.rawEnv is not None:
+        parsed_prod = parse_env_text(req.rawEnv)
+        existing_vars = extra.get("variables")
+        preview_only = (
+            [v for v in existing_vars if isinstance(v, dict) and v.get("environment") == "Preview"]
+            if isinstance(existing_vars, list)
+            else []
+        )
+        prod_list = [
+            {"id": f"env-{app_row.id}-{idx}-{k}", "name": k, "value": v, "environment": "Production"}
+            for idx, (k, v) in enumerate(parsed_prod.items())
+        ]
+        extra["variables"] = [*prod_list, *preview_only]
+        app_row.settings_json = json.dumps(extra)
+        app_row.env_vars = json.dumps(parsed_prod)
+        saved_count = len(prod_list) + len(preview_only)
+    elif req.variables is not None:
+        extra["variables"] = [v.model_dump() for v in req.variables]
+        app_row.settings_json = json.dumps(extra)
+        prod_env = {v.name.strip(): v.value for v in req.variables if v.name.strip() and v.environment == "Production"}
+        app_row.env_vars = json.dumps(prod_env)
+        saved_count = len(req.variables)
+    else:
+        raise HTTPException(status_code=400, detail="Provide either variables list or rawEnv text.")
+
     app_row.updated_at = datetime.utcnow()
 
     app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
-    if os.path.isdir(app_dir):
-        work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
-        _sync_env_file(app_dir, work_dir, _parse_env_dict(app_row))
+    os.makedirs(app_dir, exist_ok=True)
+    work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
+    os.makedirs(work_dir, exist_ok=True)
+    _sync_env_file(app_dir, work_dir, _parse_env_dict(app_row))
+    await _sync_website_entry(db, app_row, app_dir)
 
     await db.commit()
     await db.refresh(app_row)
+
+    if req.restart and app_row.status == "running":
+        await control_app(app_id, "restart", db)
+        await db.refresh(app_row)
+
+    emit_sync_event("deployment", "env_updated", project_name=app_row.name, domain=app_row.domain or "")
+    is_docker = await DockerService.is_docker_running()
     return {
         "success": True,
-        "message": f"Updated {len(req.variables)} environment variables for {app_row.name}.",
+        "message": f"Updated {saved_count} environment variables for {app_row.name} (synced .env & Website).",
+        "app": await _serialize_app(app_row, is_docker),
         "settings": _serialize_project_settings(app_row),
     }
 
@@ -1461,6 +1788,11 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                 work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
                 os.makedirs(work_dir, exist_ok=True)
                 env_map = {**_parse_env_dict(app_row), "PORT": str(app_row.port or 3000)}
+                if _is_dotnet_runtime(app_row.runtime or "") or _find_dotnet_csproj(work_dir) or _find_dotnet_entry_dll(work_dir, app_row.output_directory or "./"):
+                    p = int(app_row.port or 3000)
+                    env_map.setdefault("ASPNETCORE_URLS", f"http://0.0.0.0:{p}")
+                    env_map.setdefault("DOTNET_URLS", f"http://0.0.0.0:{p}")
+                    env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
                 manifest = os.path.join(app_dir, ".crosspanel_manifest.json")
                 cmd: Any = []
                 if os.path.isfile(manifest):
@@ -1478,12 +1810,13 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                         cmd = ["cmd", "/c", inferred] if os.name == "nt" else ["/bin/sh", "-c", inferred]
                 if cmd:
                     out_fp = open(os.path.join(app_dir, "runtime.log"), "ab")
-                    proc = subprocess.Popen(cmd, cwd=work_dir, env={**os.environ, **env_map}, stdout=out_fp, stderr=out_fp, start_new_session=True)
+                    proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map), stdout=out_fp, stderr=out_fp, start_new_session=True)
                     with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
                         f.write(str(proc.pid))
         app_row.status = "stopped" if action == "stop" else "running"
         await _sync_website_entry(db, app_row, app_dir)
         await db.commit()
+        emit_sync_event("deployment", action, project_name=app_row.name, domain=app_row.domain or "")
         return {"success": True, "message": f"{app_row.name} {action}ed cleanly."}
 
     compose_file = os.path.join(app_dir, "docker-compose.yml")
@@ -1501,6 +1834,7 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
         app_row.status = "stopped" if action == "stop" else "running"
         await _sync_website_entry(db, app_row, app_dir)
         await db.commit()
+        emit_sync_event("deployment", action, project_name=app_row.name, domain=app_row.domain or "")
     return out
 
 
@@ -1525,9 +1859,12 @@ async def delete_app(app_id: int, db: AsyncSession = Depends(get_db)):
     synced_sites = (await db.execute(select(Website).where(Website.source_app == app_row.name))).scalars().all()
     for site in synced_sites:
         await db.delete(site)
+    deleted_name = app_row.name
+    deleted_domain = app_row.domain or ""
     await db.delete(app_row)
     await db.commit()
-    return {"success": True, "message": f"Application '{app_row.name}' removed cleanly."}
+    emit_sync_event("deployment", "deleted", project_name=deleted_name, domain=deleted_domain)
+    return {"success": True, "message": f"Application '{deleted_name}' removed cleanly."}
 
 
 @router.get("/apps/{app_id}/logs")
@@ -1550,3 +1887,222 @@ async def get_app_logs(app_id: int, lines: int = 120, db: AsyncSession = Depends
         chunks.append("── DOCKER LOGS ──\n" + (d_logs or "No container logs."))
 
     return {"logs": "\n\n".join(chunks) if chunks else "No build or runtime logs recorded yet."}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GitHub & GitLab Account Login, OAuth 2.0, Repository & Branch Browsing
+# ─────────────────────────────────────────────────────────────────────────────
+
+@router.get("/git-providers")
+async def list_git_providers(db: AsyncSession = Depends(get_db)):
+    conns = (await db.execute(select(GitConnection).order_by(GitConnection.updated_at.desc()))).scalars().all()
+    gh_oauth = await get_oauth_config(db, "github")
+    gl_oauth = await get_oauth_config(db, "gitlab")
+    cloud_git_rows = (
+        await db.execute(
+            select(CloudConnection).where(
+                CloudConnection.provider.in_(["github", "gitlab"]),
+                CloudConnection.api_token != "",
+            )
+        )
+    ).scalars().all()
+    return {
+        "connections": [serialize_git_connection(c) for c in conns],
+        "oauth": {"github": gh_oauth, "gitlab": gl_oauth},
+        "cloud_importable": len(cloud_git_rows),
+    }
+
+
+@router.post("/git-providers/connect")
+async def connect_git_provider(req: GitProviderConnectRequest, db: AsyncSession = Depends(get_db)):
+    conn = await upsert_git_connection(
+        db,
+        provider=req.provider,
+        token=req.token,
+        base_url=req.base_url,
+        auth_method="pat",
+    )
+    return {
+        "success": True,
+        "message": f"Connected {conn.provider.title()} account @{conn.account_login}.",
+        "connection": serialize_git_connection(conn),
+    }
+
+
+@router.post("/git-providers/import-cloud")
+async def import_git_from_cloud(db: AsyncSession = Depends(get_db)):
+    cloud_rows = (
+        await db.execute(
+            select(CloudConnection).where(
+                CloudConnection.provider.in_(["github", "gitlab"]),
+                CloudConnection.api_token != "",
+            )
+        )
+    ).scalars().all()
+    if not cloud_rows:
+        raise HTTPException(status_code=404, detail="No GitHub or GitLab profiles found in Cloud Connect.")
+
+    imported: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    for row in cloud_rows:
+        try:
+            conn = await upsert_git_connection(
+                db,
+                provider=row.provider,
+                token=row.api_token,
+                base_url=row.base_url,
+                auth_method="pat",
+            )
+            imported.append(serialize_git_connection(conn))
+        except HTTPException as exc:
+            errors.append(f"{row.name}: {exc.detail}")
+
+    if not imported and errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors))
+
+    return {
+        "success": True,
+        "message": f"Imported {len(imported)} Git account(s) from Cloud Connect.",
+        "connections": imported,
+        "errors": errors,
+    }
+
+
+@router.get("/git-providers/oauth/config")
+async def get_git_oauth_config(db: AsyncSession = Depends(get_db)):
+    return {
+        "github": await get_oauth_config(db, "github"),
+        "gitlab": await get_oauth_config(db, "gitlab"),
+    }
+
+
+@router.put("/git-providers/oauth/config")
+async def update_git_oauth_config(req: GitOAuthConfigRequest, db: AsyncSession = Depends(get_db)):
+    if not req.client_id.strip():
+        raise HTTPException(status_code=400, detail="OAuth Client ID is required.")
+    cfg = await save_oauth_config(db, req.provider, req.client_id, req.client_secret, req.base_url)
+    return {"success": True, "message": f"Saved {req.provider.title()} OAuth app settings.", "config": cfg}
+
+
+@router.post("/git-providers/oauth/start")
+async def start_git_oauth(req: GitOAuthStartRequest, db: AsyncSession = Depends(get_db)):
+    return await build_oauth_start_url(db, req.provider, req.redirect_origin, req.base_url)
+
+
+@public_deploy_router.get("/git-providers/oauth/callback/{provider}", response_class=HTMLResponse)
+async def git_oauth_callback(
+    provider: str,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+    error_description: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    result = await complete_oauth_callback(
+        db,
+        provider,
+        code or "",
+        state or "",
+        oauth_error=error_description or error if error else None,
+    )
+    return HTMLResponse(render_oauth_callback_html(result, provider))
+
+
+@router.post("/git-providers/{conn_id}/verify")
+async def verify_git_provider_connection(conn_id: int, db: AsyncSession = Depends(get_db)):
+    conn = await db.get(GitConnection, conn_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail="Git account connection not found")
+    try:
+        info = await verify_provider_token(
+            conn.provider,
+            conn.access_token,
+            base_url=conn.base_url,
+            auth_method=conn.auth_method or "pat",
+        )
+        conn.account_login = info["account_login"]
+        conn.display_name = info["display_name"]
+        conn.avatar_url = info["avatar_url"]
+        conn.email = info["email"]
+        conn.scopes = info["scopes"] or conn.scopes
+        conn.status = "connected"
+        conn.last_error = ""
+        await db.commit()
+        await db.refresh(conn)
+        return {"success": True, "connection": serialize_git_connection(conn)}
+    except HTTPException as exc:
+        conn.status = "error"
+        conn.last_error = str(exc.detail)
+        await db.commit()
+        raise
+
+
+@router.delete("/git-providers/{conn_id}")
+async def disconnect_git_provider(conn_id: int, db: AsyncSession = Depends(get_db)):
+    conn = await db.get(GitConnection, conn_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail="Git account connection not found")
+    apps = (await db.execute(select(DeployedApp).where(DeployedApp.git_connection_id == conn_id))).scalars().all()
+    for a in apps:
+        a.git_connection_id = None
+    login = conn.account_login
+    await db.delete(conn)
+    await db.commit()
+    return {"success": True, "message": f"Disconnected @{login}."}
+
+
+@router.get("/git-providers/{conn_id}/repos")
+async def get_git_provider_repos(conn_id: int, search: str = "", db: AsyncSession = Depends(get_db)):
+    conn = await db.get(GitConnection, conn_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail="Git account connection not found")
+    return await list_provider_repos(conn, search=search)
+
+
+@router.get("/git-providers/{conn_id}/branches")
+async def get_git_repo_branches(conn_id: int, repo: str, db: AsyncSession = Depends(get_db)):
+    conn = await db.get(GitConnection, conn_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail="Git account connection not found")
+    return await list_repo_branches(conn, repo)
+
+
+@router.get("/sync/version")
+async def get_deploy_sync_version():
+    return get_sync_state()
+
+
+@public_deploy_router.get("/sync/events")
+async def stream_sync_events(token: str = "", db: AsyncSession = Depends(get_db)):
+    clean_tok = (token or "").strip()
+    payload = AuthService.decode_jwt_token(clean_tok) if clean_tok else None
+    user_id = None
+    if payload and "sub" in payload:
+        try:
+            user_id = int(payload["sub"])
+        except (TypeError, ValueError):
+            user_id = None
+    user = await db.get(User, user_id) if user_id is not None else None
+    if not user or user.status != "active":
+        raise HTTPException(status_code=401, detail="Valid authentication token required for real-time sync stream.")
+
+    async def event_generator():
+        q = subscribe_sync_events()
+        try:
+            yield f"event: sync\ndata: {json.dumps(get_sync_state()['last_event'])}\n\n"
+            while True:
+                try:
+                    evt = await asyncio.wait_for(q.get(), timeout=25.0)
+                    yield f"event: sync\ndata: {json.dumps(evt)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            unsubscribe_sync_events(q)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
+
+
