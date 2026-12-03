@@ -206,3 +206,21 @@ class Website(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+
+class SubAccount(Base):
+    __tablename__ = "sub_accounts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    email = Column(String(150), unique=True, index=True, nullable=False)
+    enabled = Column(Boolean, default=True)
+    disk = Column(Integer, default=10)
+    traffic = Column(Integer, default=50)
+    sites = Column(Integer, default=2)
+    databases = Column(Integer, default=2)
+    used_disk = Column(Integer, default=0)
+    used_traffic = Column(Integer, default=0)
+    resources = Column(Text, default="[]")  # JSON list of resource names
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+

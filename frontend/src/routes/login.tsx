@@ -52,7 +52,7 @@ function LoginPage() {
           localStorage.setItem("cp_user", JSON.stringify(res.user));
         }
         toast.success(`Welcome back, ${res.user?.display_name || res.user?.username || "Admin"}!`);
-        navigate({ to: "/" });
+        navigate({ to: res.user?.role === "SubAccount" ? "/sub-accounts" : "/" });
       } else {
         setError("Invalid response from authentication server.");
       }

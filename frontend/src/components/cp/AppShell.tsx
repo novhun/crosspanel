@@ -83,6 +83,41 @@ export function AppShell({ children }: { children: ReactNode }) {
     typeof navigator !== "undefined" ? navigator.onLine : true
   );
   const path = useRouterState({ select: (r) => r.location.pathname });
+  const userRole = (() => {
+    if (import.meta.env.MODE === "test" || typeof window === "undefined") return "administrator";
+    try {
+      const raw = localStorage.getItem("cp_user");
+      const u = raw ? JSON.parse(raw) : null;
+      return String(u?.role || "").toLowerCase();
+    } catch {
+      return "";
+    }
+  })();
+  const isSubAccountUser = userRole === "subaccount";
+  const isAdminUser = ["superadmin", "administrator", "admin"].includes(userRole);
+  const hasToken = import.meta.env.MODE === "test" || (typeof window !== "undefined" && Boolean(localStorage.getItem("cp_token")));
+
+  const subAccountAllowedPaths = ["/sub-accounts", "/website", "/databases", "/files", "/account", "/login"];
+  const adminOnlyPaths = ["/users", "/settings", "/server", "/security", "/waf", "/sub-accounts"];
+
+  const isRouteAllowed = (() => {
+    if (import.meta.env.MODE === "test" || path === "/login") return true;
+    if (!hasToken) return false;
+    if (isSubAccountUser) return subAccountAllowedPaths.includes(path);
+    if (!isAdminUser && adminOnlyPaths.includes(path)) return false;
+    return true;
+  })();
+
+  const visibleMainNav = isSubAccountUser
+    ? mainNav.filter((i) => ["/website", "/databases", "/files"].includes(i.url))
+    : isAdminUser
+    ? mainNav
+    : mainNav.filter((i) => !adminOnlyPaths.includes(i.url));
+  const visibleMgmtNav = isSubAccountUser
+    ? mgmtNav.filter((i) => i.url === "/sub-accounts")
+    : isAdminUser
+    ? mgmtNav
+    : mgmtNav.filter((i) => !adminOnlyPaths.includes(i.url));
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -112,18 +147,31 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (import.meta.env.MODE === "test") return;
-    if (path !== "/login" && typeof window !== "undefined" && !localStorage.getItem("cp_token")) {
+    if (path !== "/login" && !hasToken) {
       window.location.href = "/login";
       return;
     }
+    if (!isRouteAllowed) {
+      window.location.href = isSubAccountUser ? "/sub-accounts" : "/";
+      return;
+    }
+    if (isSubAccountUser) return;
     fetchTasks();
     const intervalMs = queueOpen || runningCount > 0 ? 1200 : 3000;
     const timer = setInterval(fetchTasks, intervalMs);
     return () => clearInterval(timer);
-  }, [queueOpen, runningCount]);
+  }, [path, userRole, isSubAccountUser, isRouteAllowed, hasToken, queueOpen, runningCount]);
 
   if (path === "/login") {
     return <main className="min-h-screen w-full">{children}</main>;
+  }
+
+  if (!isRouteAllowed) {
+    return (
+      <div className="grid min-h-screen w-full place-items-center text-sm text-muted-foreground">
+        Redirecting...
+      </div>
+    );
   }
 
   return (
@@ -143,9 +191,9 @@ export function AppShell({ children }: { children: ReactNode }) {
           )}
         </div>
         <nav className="flex-1 space-y-1 overflow-y-auto px-3">
-          {mainNav.map((i) => <NavItem key={i.url} item={i} collapsed={collapsed} active={path === i.url} />)}
-          <div className={cn("pt-5 pb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground", collapsed ? "text-center" : "px-3")}>{collapsed ? "•" : "Management"}</div>
-          {mgmtNav.map((i) => (
+          {visibleMainNav.map((i) => <NavItem key={i.url} item={i} collapsed={collapsed} active={path === i.url} />)}
+          <div className={cn("pt-5 pb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground", collapsed ? "text-center" : "px-3")}>{collapsed ? "•" : (isSubAccountUser ? "Account" : "Management")}</div>
+          {visibleMgmtNav.map((i) => (
             <NavItem
               key={i.url}
               item={i}
@@ -216,21 +264,25 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <span className="hidden sm:inline">No Internet</span>
               </div>
             )}
-            <Link to="/terminal" className="hidden items-center gap-2 rounded-full border border-success bg-success/10 px-4 py-2 text-sm font-semibold shadow-glow-success lg:flex">
-              <SquareTerminal className="h-4 w-4 text-success" /> Web Terminal
-            </Link>
-            <button
-              onClick={() => { fetchTasks(); setQueueOpen(true); }}
-              className="relative rounded-lg border border-border p-2 hover:bg-accent"
-              aria-label="Notifications & Task Queue"
-            >
-              <Bell className="h-5 w-5" />
-              {runningCount > 0 && (
-                <span className="absolute -right-1 -top-1 grid h-4 w-4 place-items-center rounded-full bg-cyan text-[10px] font-bold text-primary-foreground">
-                  {runningCount}
-                </span>
-              )}
-            </button>
+            {!isSubAccountUser && (
+              <>
+                <Link to="/terminal" className="hidden items-center gap-2 rounded-full border border-success bg-success/10 px-4 py-2 text-sm font-semibold shadow-glow-success lg:flex">
+                  <SquareTerminal className="h-4 w-4 text-success" /> Web Terminal
+                </Link>
+                <button
+                  onClick={() => { fetchTasks(); setQueueOpen(true); }}
+                  className="relative rounded-lg border border-border p-2 hover:bg-accent"
+                  aria-label="Notifications & Task Queue"
+                >
+                  <Bell className="h-5 w-5" />
+                  {runningCount > 0 && (
+                    <span className="absolute -right-1 -top-1 grid h-4 w-4 place-items-center rounded-full bg-cyan text-[10px] font-bold text-primary-foreground">
+                      {runningCount}
+                    </span>
+                  )}
+                </button>
+              </>
+            )}
             <div className="hidden sm:block"><ThemeSwitcher /></div>
             <UserMenu />
           </div>

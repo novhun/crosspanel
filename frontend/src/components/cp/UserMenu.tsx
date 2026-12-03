@@ -60,13 +60,16 @@ export function UserMenu() {
     navigate({ to: "/login" as any });
   };
 
-  const displayName = user?.display_name || "Nov Hun";
+  const displayName = user?.display_name || user?.username || "CrossPanel User";
   const initials = displayName
     .split(" ")
     .map((n) => n[0])
     .join("")
     .slice(0, 2)
-    .toUpperCase() || "NH";
+    .toUpperCase() || "CP";
+  const roleLow = (user?.role || "").toLowerCase();
+  const isAdmin = ["superadmin", "administrator", "admin"].includes(roleLow);
+  const isSubAccount = roleLow === "subaccount";
 
   return (
     <DropdownMenu>
@@ -84,7 +87,7 @@ export function UserMenu() {
             </div>
             <div className="flex items-center gap-1 text-[11px] text-success">
               <span className="h-1.5 w-1.5 rounded-full bg-success animate-pulse" />
-              {user?.role || "Administrator"}
+              {user?.role || "Guest"}
             </div>
           </div>
           <ChevronDown className="hidden h-4 w-4 text-muted-foreground sm:block" />
@@ -95,11 +98,11 @@ export function UserMenu() {
           <div className="flex flex-col space-y-1">
             <p className="text-sm font-medium leading-none">{displayName}</p>
             <p className="text-xs leading-none text-muted-foreground truncate">
-              {user?.email || "admin@crosspanel.internal"}
+              {user?.email || ""}
             </p>
             <div className="pt-1 flex items-center gap-1 text-[11px] font-mono text-cyan">
               <Shield className="h-3 w-3" />
-              <span>{user?.role || "Administrator"}</span>
+              <span>{user?.role || "Guest"}</span>
               {user?.two_factor_enabled && (
                 <span className="ml-auto inline-flex items-center text-[10px] text-success">
                   <CheckCircle2 className="h-2.5 w-2.5 mr-0.5" /> 2FA
@@ -110,18 +113,30 @@ export function UserMenu() {
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
-          <DropdownMenuItem asChild>
-            <Link to="/users" className="flex items-center cursor-pointer">
-              <User className="mr-2 h-4 w-4 text-cyan" />
-              <span>User Management</span>
-            </Link>
-          </DropdownMenuItem>
-          <DropdownMenuItem asChild>
-            <Link to="/settings" className="flex items-center cursor-pointer">
-              <Settings className="mr-2 h-4 w-4 text-primary" />
-              <span>Security & Settings</span>
-            </Link>
-          </DropdownMenuItem>
+          {isAdmin && (
+            <>
+              <DropdownMenuItem asChild>
+                <Link to="/users" className="flex items-center cursor-pointer">
+                  <User className="mr-2 h-4 w-4 text-cyan" />
+                  <span>User Management</span>
+                </Link>
+              </DropdownMenuItem>
+              <DropdownMenuItem asChild>
+                <Link to="/settings" className="flex items-center cursor-pointer">
+                  <Settings className="mr-2 h-4 w-4 text-primary" />
+                  <span>Security & Settings</span>
+                </Link>
+              </DropdownMenuItem>
+            </>
+          )}
+          {isSubAccount && (
+            <DropdownMenuItem asChild>
+              <Link to="/sub-accounts" className="flex items-center cursor-pointer">
+                <User className="mr-2 h-4 w-4 text-cyan" />
+                <span>My Sub Account</span>
+              </Link>
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem asChild>
             <Link to="/login" className="flex items-center cursor-pointer">
               <KeyRound className="mr-2 h-4 w-4 text-warning" />

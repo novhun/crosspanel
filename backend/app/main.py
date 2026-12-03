@@ -19,6 +19,7 @@ from app.controllers import (
     ftp_controller,
     task_controller,
     website_controller,
+    sub_account_controller,
 )
 
 @asynccontextmanager
@@ -53,21 +54,23 @@ app.add_middleware(
 
 # Include Routers
 _auth_deps = [Depends(auth_controller.get_current_user)]
+_staff_deps = [Depends(auth_controller.require_staff)]
 
 app.include_router(auth_controller.router, prefix=settings.API_PREFIX)
 app.include_router(system_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
-app.include_router(service_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
-app.include_router(deploy_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
-app.include_router(tunnel_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(service_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(deploy_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(tunnel_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(database_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
-app.include_router(automation_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(automation_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(file_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
 app.include_router(terminal_controller.router, prefix=settings.API_PREFIX)
-app.include_router(docker_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(docker_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(user_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
-app.include_router(ftp_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
-app.include_router(task_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(ftp_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(task_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(website_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(sub_account_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
 
 @app.get("/")
 async def root():

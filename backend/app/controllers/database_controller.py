@@ -18,9 +18,11 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
+from app.controllers.auth_controller import get_current_user, require_admin
 from app.core.config import settings
 from app.db.database import get_db
-from app.models.settings import DatabaseBackup, ManagedDatabase
+from app.models.settings import DatabaseBackup, ManagedDatabase, SubAccount
+from app.models.user import User
 from app.services.docker_service import DockerService
 from app.services.os_manager.factory import os_manager_factory
 from app.services.package_manager import PackageManagerService, get_os_type
@@ -605,7 +607,7 @@ async def list_database_engines():
 
 
 @router.post("/engines/{engine_name}/install")
-async def install_database_engine(engine_name: str, req: EngineInstallRequest):
+async def install_database_engine(engine_name: str, req: EngineInstallRequest, _admin: User = Depends(require_admin)):
     canon = _canonical_engine(engine_name)
     mode = req.mode.lower()
     if mode not in ("native", "docker"):
@@ -631,7 +633,7 @@ async def install_database_engine(engine_name: str, req: EngineInstallRequest):
 
 
 @router.post("/engines/{engine_name}/uninstall")
-async def uninstall_database_engine(engine_name: str, req: EngineUninstallRequest = EngineUninstallRequest()):
+async def uninstall_database_engine(engine_name: str, req: EngineUninstallRequest = EngineUninstallRequest(), _admin: User = Depends(require_admin)):
     canon = _canonical_engine(engine_name)
     mode = (req.mode or "native").lower()
     if mode == "docker":
@@ -652,7 +654,7 @@ async def uninstall_database_engine(engine_name: str, req: EngineUninstallReques
 
 
 @router.post("/engines/{engine_name}/{action}")
-async def control_database_engine(engine_name: str, action: str, req: EngineActionRequest = EngineActionRequest()):
+async def control_database_engine(engine_name: str, action: str, req: EngineActionRequest = EngineActionRequest(), _admin: User = Depends(require_admin)):
     if action not in ("start", "stop", "restart"):
         raise HTTPException(status_code=400, detail="Action must be start, stop, or restart")
     canon = _canonical_engine(engine_name)
@@ -694,7 +696,7 @@ async def list_database_tools():
 
 
 @router.post("/tools/{tool_id}/install")
-async def install_database_tool(tool_id: str, req: ToolInstallRequest):
+async def install_database_tool(tool_id: str, req: ToolInstallRequest, _admin: User = Depends(require_admin)):
     if tool_id not in DB_TOOL_SPECS:
         raise HTTPException(status_code=404, detail=f"Unknown database admin tool: {tool_id}")
     spec = DB_TOOL_SPECS[tool_id]
@@ -805,7 +807,7 @@ async def install_database_tool(tool_id: str, req: ToolInstallRequest):
 
 
 @router.post("/tools/{tool_id}/uninstall")
-async def uninstall_database_tool(tool_id: str, req: ToolModeRequest = ToolModeRequest()):
+async def uninstall_database_tool(tool_id: str, req: ToolModeRequest = ToolModeRequest(), _admin: User = Depends(require_admin)):
     if tool_id not in DB_TOOL_SPECS:
         raise HTTPException(status_code=404, detail=f"Unknown database admin tool: {tool_id}")
     spec = DB_TOOL_SPECS[tool_id]
@@ -826,7 +828,7 @@ async def uninstall_database_tool(tool_id: str, req: ToolModeRequest = ToolModeR
 
 
 @router.post("/tools/{tool_id}/{action}")
-async def control_database_tool(tool_id: str, action: str, req: ToolModeRequest = ToolModeRequest()):
+async def control_database_tool(tool_id: str, action: str, req: ToolModeRequest = ToolModeRequest(), _admin: User = Depends(require_admin)):
     if tool_id not in DB_TOOL_SPECS or action not in ("start", "stop", "restart"):
         raise HTTPException(status_code=400, detail="Invalid tool or action")
     spec = DB_TOOL_SPECS[tool_id]
@@ -854,7 +856,7 @@ async def control_database_tool(tool_id: str, action: str, req: ToolModeRequest 
 # ── Real Databases, Passwords, Connection Strings, Users, Login & SQL ──────────
 
 @router.get("/live-inventory")
-async def get_live_inventory():
+async def get_live_inventory(_admin: User = Depends(require_admin)):
     inventory: List[Dict[str, Any]] = []
     users_list: List[Dict[str, Any]] = []
 
@@ -951,7 +953,10 @@ async def get_live_inventory():
 
 
 @router.get("/list")
-async def list_databases(db: AsyncSession = Depends(get_db)):
+async def list_databases(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     result = await db.execute(select(ManagedDatabase).order_by(ManagedDatabase.created_at.desc()))
     dbs = result.scalars().all()
     live = await get_live_inventory()
@@ -961,12 +966,10 @@ async def list_databases(db: AsyncSession = Depends(get_db)):
     seen = set()
     for d in dbs:
         live_match = live_by_key.get((d.name, d.engine))
-        if not live_match:
-            continue
         pw = d.db_password or ""
         conn_str = d.connection_string or build_connection_string(d.engine, d.name, d.user, pw, d.host, d.port)
-        size_mb = live_match["size_mb"]
-        tables_count = live_match["tables_count"]
+        size_mb = live_match["size_mb"] if live_match else (d.size_mb or 0)
+        tables_count = live_match["tables_count"] if live_match else (d.tables_count or 0)
         seen.add((d.name, d.engine))
         items.append({
             "id": d.id,
@@ -986,11 +989,18 @@ async def list_databases(db: AsyncSession = Depends(get_db)):
     for idx, ld in enumerate(live["databases"]):
         if (ld["name"], ld["engine"]) not in seen:
             items.append({"id": 10000 + idx, **ld, "run_mode": "native"})
+
+    if (current_user.role or "").lower() == "subaccount":
+        sub_q = await db.execute(select(SubAccount).where(SubAccount.email == current_user.email.lower()))
+        sub = sub_q.scalar_one_or_none()
+        allowed = set(json.loads(sub.resources or "[]")) if sub else set()
+        items = [it for it in items if it.get("name") in allowed]
+
     return items
 
 
 @router.post("/create")
-async def create_database(req: CreateDatabaseRequest, db: AsyncSession = Depends(get_db)):
+async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.name):
         raise HTTPException(status_code=400, detail="Invalid database name format (letters, numbers, underscores only).")
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.user):
@@ -1103,7 +1113,7 @@ async def create_database(req: CreateDatabaseRequest, db: AsyncSession = Depends
 
 
 @router.post("/users/create")
-async def create_database_user(req: CreateDbUserRequest, db: AsyncSession = Depends(get_db)):
+async def create_database_user(req: CreateDbUserRequest, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.username):
         raise HTTPException(status_code=400, detail="Invalid username format.")
     low = req.engine.lower()
@@ -1146,7 +1156,7 @@ async def create_database_user(req: CreateDbUserRequest, db: AsyncSession = Depe
 
 
 @router.post("/users/password")
-async def update_user_password(req: UpdateUserPasswordRequest, db: AsyncSession = Depends(get_db)):
+async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.username):
         raise HTTPException(status_code=400, detail="Invalid username format.")
     low = req.engine.lower()
@@ -1183,7 +1193,7 @@ async def update_user_password(req: UpdateUserPasswordRequest, db: AsyncSession 
 
 
 @router.delete("/users/{engine_name}/{username}")
-async def drop_database_user(engine_name: str, username: str):
+async def drop_database_user(engine_name: str, username: str, _admin: User = Depends(require_admin)):
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", username):
         raise HTTPException(status_code=400, detail="Invalid username format.")
     if username in ("root", "postgres", "mariadb.sys"):
@@ -1279,7 +1289,7 @@ async def execute_database_query(req: DbQueryRequest):
 
 
 @router.delete("/{db_name}")
-async def delete_database(db_name: str, db: AsyncSession = Depends(get_db)):
+async def delete_database(db_name: str, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == db_name))
     target = result.scalar_one_or_none()
     if target:
@@ -1414,7 +1424,7 @@ async def download_backup(filename: str, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/backups/{filename}/restore")
-async def restore_backup(filename: str, db: AsyncSession = Depends(get_db)):
+async def restore_backup(filename: str, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     safe_name = os.path.basename(filename)
     result = await db.execute(select(DatabaseBackup).where(DatabaseBackup.filename == safe_name))
     rec = result.scalar_one_or_none()
@@ -1451,6 +1461,264 @@ async def restore_backup(filename: str, db: AsyncSession = Depends(get_db)):
         return {"success": True, "message": f"Restored '{target_db}' from {safe_name}."}
 
     raise HTTPException(status_code=400, detail="Unsupported engine for automatic SQL restore.")
+
+
+class AutoLoginRequest(BaseModel):
+    site_id: Optional[int] = None
+    engine: Optional[str] = None
+    database: Optional[str] = None
+    host: str = "127.0.0.1"
+    port: Optional[int] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+
+
+def _extract_website_db_creds(root: str) -> Dict[str, Any]:
+    """Extract DB credentials from a website's wp-config.php or .env file."""
+    creds: Dict[str, Any] = {}
+    if not root or not os.path.isdir(root):
+        return creds
+
+    wp_cfg = os.path.join(root, "wp-config.php")
+    if os.path.isfile(wp_cfg):
+        try:
+            txt = open(wp_cfg, "r", encoding="utf-8", errors="replace").read()
+            for wp_k, out_k in (("DB_NAME", "database"), ("DB_USER", "username"), ("DB_PASSWORD", "password"), ("DB_HOST", "host")):
+                m = re.search(rf"define\(\s*['\"]{wp_k}['\"]\s*,\s*['\"]([^'\"]*)['\"]\s*\)", txt)
+                if m:
+                    creds[out_k] = m.group(1)
+            creds.setdefault("engine", "MariaDB")
+            return creds
+        except Exception:
+            pass
+
+    env_file = os.path.join(root, ".env")
+    if os.path.isfile(env_file):
+        try:
+            txt = open(env_file, "r", encoding="utf-8", errors="replace").read()
+            env_map: Dict[str, str] = {}
+            for line in txt.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env_map[k.strip()] = v.strip().strip('"').strip("'")
+            if env_map.get("DB_DATABASE") or env_map.get("DB_NAME"):
+                creds["database"] = env_map.get("DB_DATABASE") or env_map.get("DB_NAME")
+            if env_map.get("DB_USERNAME") or env_map.get("DB_USER"):
+                creds["username"] = env_map.get("DB_USERNAME") or env_map.get("DB_USER")
+            if "DB_PASSWORD" in env_map or "DB_PASS" in env_map:
+                creds["password"] = env_map.get("DB_PASSWORD", env_map.get("DB_PASS", ""))
+            if env_map.get("DB_HOST"):
+                creds["host"] = env_map["DB_HOST"]
+            if env_map.get("DB_PORT") and env_map["DB_PORT"].isdigit():
+                creds["port"] = int(env_map["DB_PORT"])
+            if env_map.get("DB_CONNECTION"):
+                conn = env_map["DB_CONNECTION"].lower()
+                if "pgsql" in conn or "postgres" in conn:
+                    creds["engine"] = "PostgreSQL"
+                elif "sqlite" in conn:
+                    creds["engine"] = "SQLite"
+                else:
+                    creds["engine"] = "MariaDB"
+        except Exception:
+            pass
+    return creds
+
+
+def _ensure_phpmyadmin_signon(tool_dir: str):
+    """Ensure phpMyAdmin config.inc.php and crosspanel_signon.php support 1-click auto-login."""
+    if not os.path.isdir(tool_dir) or not os.path.isfile(os.path.join(tool_dir, "index.php")):
+        return
+    cfg_path = os.path.join(tool_dir, "config.inc.php")
+    signon_path = os.path.join(tool_dir, "crosspanel_signon.php")
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(
+            "<?php\n"
+            "$cfg['blowfish_secret'] = 'CrossPanelSecretKey_32_Bytes_Long_Key!';\n"
+            "$i = 1;\n"
+            "$cfg['Servers'][$i]['auth_type'] = 'signon';\n"
+            "$cfg['Servers'][$i]['SignonSession'] = 'SignonSession';\n"
+            "$cfg['Servers'][$i]['SignonURL'] = '/crosspanel_signon.php';\n"
+            "$cfg['Servers'][$i]['host'] = '127.0.0.1';\n"
+            "$cfg['Servers'][$i]['AllowNoPassword'] = true;\n"
+            "$cfg['AllowArbitraryServer'] = true;\n"
+        )
+    with open(signon_path, "w", encoding="utf-8") as f:
+        f.write(
+            "<?php\n"
+            "ini_set('session.use_cookies', '1');\n"
+            "session_set_cookie_params(0, '/');\n"
+            "session_name('SignonSession');\n"
+            "@session_start();\n"
+            "\n"
+            "if ($_SERVER['REQUEST_METHOD'] === 'POST') {\n"
+            "    $_SESSION['PMA_single_signon_user'] = $_POST['user'] ?? 'root';\n"
+            "    $_SESSION['PMA_single_signon_password'] = $_POST['password'] ?? '';\n"
+            "    $_SESSION['PMA_single_signon_host'] = $_POST['host'] ?? '127.0.0.1';\n"
+            "    $_SESSION['PMA_single_signon_port'] = (int)($_POST['port'] ?? 3306);\n"
+            "    unset($_SESSION['PMA_single_signon_error_message']);\n"
+            "    session_write_close();\n"
+            "    header('Location: /index.php?server=1');\n"
+            "    exit;\n"
+            "}\n"
+            "\n"
+            "if (!empty($_GET['token'])) {\n"
+            "    $tok = preg_replace('/[^a-zA-Z0-9_-]/', '', $_GET['token']);\n"
+            "    $file = __DIR__ . '/.crosspanel_signon_' . $tok . '.json';\n"
+            "    if (is_file($file)) {\n"
+            "        $data = json_decode(file_get_contents($file), true);\n"
+            "        @unlink($file);\n"
+            "        if (is_array($data)) {\n"
+            "            $_SESSION['PMA_single_signon_user'] = !empty($data['user']) ? $data['user'] : 'root';\n"
+            "            $_SESSION['PMA_single_signon_password'] = $data['password'] ?? '';\n"
+            "            $_SESSION['PMA_single_signon_host'] = !empty($data['host']) ? $data['host'] : '127.0.0.1';\n"
+            "            $_SESSION['PMA_single_signon_port'] = !empty($data['port']) ? (int)$data['port'] : 3306;\n"
+            "            unset($_SESSION['PMA_single_signon_error_message']);\n"
+            "            $db = !empty($data['db']) ? $data['db'] : '';\n"
+            "            session_write_close();\n"
+            "            $target = '/index.php?server=1' . ($db ? '&db=' . urlencode($db) : '');\n"
+            "            header('Location: ' . $target);\n"
+            "            exit;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "$err = $_SESSION['PMA_single_signon_error_message'] ?? '';\n"
+            "unset($_SESSION['PMA_single_signon_error_message']);\n"
+            "session_write_close();\n"
+            "?>\n"
+            "<!doctype html><html><head><meta charset='utf-8'><title>CrossPanel phpMyAdmin Sign-In</title>"
+            "<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0}"
+            ".card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:24px;width:340px}"
+            "input{width:100%;box-sizing:border-box;padding:8px 10px;margin:6px 0 12px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#fff}"
+            "button{width:100%;padding:10px;border:0;border-radius:6px;background:#06b6d4;color:#0f172a;font-weight:700;cursor:pointer}"
+            ".err{background:#7f1d1d;color:#fecaca;padding:8px 10px;border-radius:6px;font-size:13px;margin-bottom:12px}</style></head>"
+            "<body><div class='card'><h3 style='margin-top:0'>phpMyAdmin Sign-In</h3>"
+            "<?php if ($err): ?><div class='err'><?= htmlspecialchars($err) ?></div><?php endif; ?>"
+            "<form method='post'>"
+            "<label>Host<input name='host' value='127.0.0.1'></label>"
+            "<label>Port<input name='port' value='3306'></label>"
+            "<label>Username<input name='user' value='root'></label>"
+            "<label>Password<input type='password' name='password' placeholder='Leave blank if none'></label>"
+            "<button type='submit'>Sign In</button></form></div></body></html>\n"
+        )
+
+
+@router.post("/auto-login")
+async def auto_login_database_panel(
+    req: AutoLoginRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.models.settings import Website
+
+    site_creds: Dict[str, Any] = {}
+    if req.site_id is not None:
+        site_row = await db.get(Website, req.site_id)
+        if site_row:
+            if (current_user.role or "").lower() == "subaccount":
+                sub_q = await db.execute(select(SubAccount).where(SubAccount.email == current_user.email.lower()))
+                sub = sub_q.scalar_one_or_none()
+                allowed = set(json.loads(sub.resources or "[]")) if sub else set()
+                if site_row.domain not in allowed:
+                    raise HTTPException(status_code=403, detail="You do not have access to this website.")
+            site_creds = _extract_website_db_creds(site_row.root or "")
+            if not req.database and site_row.database and site_row.database != "None":
+                site_creds.setdefault("database", site_row.database)
+
+    db_name = (req.database or site_creds.get("database") or "").strip()
+    if " · " in db_name:
+        parts = db_name.split(" · ", 1)
+        db_name = parts[0].strip()
+        if not req.engine and len(parts) > 1:
+            site_creds.setdefault("engine", parts[1].strip())
+
+    if (current_user.role or "").lower() == "subaccount" and db_name and req.site_id is None:
+        sub_q = await db.execute(select(SubAccount).where(SubAccount.email == current_user.email.lower()))
+        sub = sub_q.scalar_one_or_none()
+        allowed = set(json.loads(sub.resources or "[]")) if sub else set()
+        if db_name not in allowed:
+            raise HTTPException(status_code=403, detail="You do not have access to this database.")
+
+    db_row = None
+    if db_name:
+        q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == db_name))
+        db_row = q.scalar_one_or_none()
+
+    engine_raw = (req.engine or site_creds.get("engine") or (db_row.engine if db_row else "MariaDB")).lower()
+    host = req.host or site_creds.get("host") or (db_row.host if db_row else "127.0.0.1") or "127.0.0.1"
+    if host == "localhost":
+        host = "127.0.0.1"
+    username = req.username or site_creds.get("username") or (db_row.user if db_row else ("postgres" if "postgres" in engine_raw else "root"))
+    resolved_password = req.password if req.password is not None else (site_creds.get("password") if "password" in site_creds else (db_row.db_password if db_row else ""))
+    resolved_port = req.port or site_creds.get("port") or (db_row.port if db_row and db_row.port else None) or (5432 if "postgres" in engine_raw else 3306)
+
+    if "mongo" in engine_raw:
+        preferred = ["mongo-express"]
+    elif "postgres" in engine_raw:
+        preferred = ["adminer", "pgadmin"]
+    elif "sqlite" in engine_raw:
+        preferred = ["adminer"]
+    else:
+        preferred = ["phpmyadmin", "adminer"]
+
+    chosen_id = preferred[0]
+    chosen_info = None
+    for tid in preferred:
+        info = await _detect_tool(tid)
+        if info["running"] or info["installed"]:
+            chosen_id = tid
+            chosen_info = info
+            break
+    if not chosen_info:
+        chosen_info = await _detect_tool(chosen_id)
+
+    port = DB_TOOL_SPECS[chosen_id]["default_port"]
+    if chosen_id == "phpmyadmin":
+        _ensure_phpmyadmin_signon(os.path.join(DB_TOOLS_DIR, "phpmyadmin"))
+    if not chosen_info["running"]:
+        if chosen_info["native_installed"]:
+            start_res = await _start_native_tool(chosen_id, port)
+            if not start_res.get("success"):
+                raise HTTPException(status_code=400, detail=start_res.get("message") or f"Failed to start {DB_TOOL_SPECS[chosen_id]['name']}")
+        elif chosen_info["docker_installed"]:
+            d_res = await DockerService.start_container(DB_TOOL_SPECS[chosen_id]["docker_container"])
+            if not d_res.get("success"):
+                raise HTTPException(status_code=400, detail=d_res.get("message") or f"Failed to start {DB_TOOL_SPECS[chosen_id]['name']} container")
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{DB_TOOL_SPECS[chosen_id]['name']} is not installed yet. Install it from Databases → Installation first.",
+            )
+
+    if chosen_id == "phpmyadmin":
+        import secrets
+        tok = secrets.token_hex(12)
+        pma_dir = os.path.join(DB_TOOLS_DIR, "phpmyadmin")
+        if os.path.isdir(pma_dir):
+            with open(os.path.join(pma_dir, f".crosspanel_signon_{tok}.json"), "w", encoding="utf-8") as f:
+                json.dump({"user": username, "password": resolved_password, "host": host, "port": resolved_port, "db": db_name}, f)
+            url = f"http://127.0.0.1:{port}/crosspanel_signon.php?token={tok}"
+        else:
+            params = urllib.parse.urlencode({"server": 1, "db": db_name} if db_name else {"server": 1})
+            url = f"http://127.0.0.1:{port}/index.php?{params}"
+    elif chosen_id == "adminer":
+        driver = "pgsql" if "postgres" in engine_raw else ("sqlite" if "sqlite" in engine_raw else "server")
+        params = urllib.parse.urlencode({driver: host, "username": username, "db": db_name})
+        url = f"http://127.0.0.1:{port}/?{params}"
+    else:
+        url = f"http://127.0.0.1:{port}"
+
+    return {
+        "success": True,
+        "tool": DB_TOOL_SPECS[chosen_id]["name"],
+        "tool_id": chosen_id,
+        "url": url,
+        "database": db_name,
+        "username": username,
+        "message": f"Auto-login URL ready for {DB_TOOL_SPECS[chosen_id]['name']} ({url})",
+    }
 
 
 @router.get("/status")

@@ -1,9 +1,16 @@
+import json
 import mimetypes
 import os
 import shutil
 from typing import List, Optional
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from app.controllers.auth_controller import get_current_user
+from app.db.database import get_db
+from app.models.settings import SubAccount, Website
+from app.models.user import User
 from app.services.file_service import FileService
 from app.schemas.deploy_schemas import (
     FileChmodRequest,
@@ -17,11 +24,88 @@ from app.schemas.deploy_schemas import (
     FileZipRequest,
 )
 
-router = APIRouter(prefix="/files", tags=["Advanced File Manager"])
+async def _get_subaccount_roots(db: AsyncSession, user: User) -> Optional[List[str]]:
+    if (user.role or "").lower() != "subaccount":
+        return None
+    sub_q = await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    sub = sub_q.scalar_one_or_none()
+    allowed = set(json.loads(sub.resources or "[]")) if sub else set()
+    if not allowed:
+        return []
+    sites_q = await db.execute(select(Website).where(Website.domain.in_(list(allowed))))
+    return [os.path.realpath(s.root) for s in sites_q.scalars().all() if s.root]
+
+
+def _check_path_in_roots(path_str: str, roots: Optional[List[str]]):
+    if roots is None:
+        return
+    resolved = os.path.realpath(FileService._resolve_path(path_str))
+    for r in roots:
+        if resolved == r or resolved.startswith(r + os.sep):
+            return
+    raise HTTPException(status_code=403, detail="Access restricted to your allocated website directories.")
+
+
+async def _guard_subaccount_files(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    roots = await _get_subaccount_roots(db, current_user)
+    if roots is None:
+        return
+    if "/trash" in request.url.path:
+        raise HTTPException(status_code=403, detail="Trash operations are restricted for sub-accounts.")
+    q_path = request.query_params.get("path")
+    if q_path:
+        _check_path_in_roots(q_path, roots)
+    if request.method in ("POST", "PUT", "DELETE") and "application/json" in (request.headers.get("content-type") or ""):
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        if isinstance(body, dict):
+            for key in ("path", "source_path", "destination_path", "target_path", "zip_path", "new_path"):
+                val = body.get(key)
+                if isinstance(val, str) and val.strip():
+                    _check_path_in_roots(val, roots)
+            for key in ("paths", "sources"):
+                vals = body.get(key)
+                if isinstance(vals, list):
+                    for v in vals:
+                        if isinstance(v, str) and v.strip():
+                            _check_path_in_roots(v, roots)
+
+
+router = APIRouter(
+    prefix="/files",
+    tags=["Advanced File Manager"],
+    dependencies=[Depends(_guard_subaccount_files)],
+)
 
 
 @router.get("/list")
-async def list_directory(path: Optional[str] = Query("", description="Relative or absolute path")):
+async def list_directory(
+    path: Optional[str] = Query("", description="Relative or absolute path"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    roots = await _get_subaccount_roots(db, current_user)
+    if roots is not None:
+        if not (path or "").strip():
+            entries = []
+            for r in roots:
+                if os.path.isdir(r):
+                    entries.append({
+                        "name": os.path.basename(r) or r,
+                        "path": r,
+                        "is_dir": True,
+                        "size": 0,
+                        "modified": "",
+                        "permissions": "drwxr-xr-x",
+                    })
+            return {"path": "/", "items": entries, "parent": "/"}
+        _check_path_in_roots(path or "", roots)
     try:
         return FileService.list_dir(path or "")
     except FileNotFoundError as e:
@@ -33,7 +117,13 @@ async def list_directory(path: Optional[str] = Query("", description="Relative o
 
 
 @router.get("/read")
-async def read_file(path: str = Query(..., description="File path to read")):
+async def read_file(
+    path: str = Query(..., description="File path to read"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    roots = await _get_subaccount_roots(db, current_user)
+    _check_path_in_roots(path, roots)
     try:
         resolved = FileService._resolve_path(path)
         content = FileService.read_file(resolved)

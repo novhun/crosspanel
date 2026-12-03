@@ -236,4 +236,23 @@ export const databaseApi = {
       "/database/query",
       payload
     ),
+
+  autoLogin: (payload: {
+    site_id?: number;
+    engine?: string;
+    database?: string;
+    host?: string;
+    port?: number;
+    username?: string;
+    password?: string;
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      tool: string;
+      tool_id: string;
+      url: string;
+      database: string;
+      username: string;
+      message: string;
+    }>("/database/auto-login", payload),
 };

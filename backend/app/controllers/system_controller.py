@@ -33,13 +33,15 @@ class GeneralSettingsPayload(BaseModel):
     two_factor_auth: Optional[bool] = None
     auto_updates: Optional[bool] = None
     login_path: Optional[str] = None
+from app.controllers.auth_controller import require_admin
+from app.models.user import User
 from app.services.os_manager.factory import os_manager_factory
 from app.core.config import settings
 
 router = APIRouter(prefix="/system", tags=["System & Metrics"])
 
 @router.get("/settings")
-async def get_general_settings(db: AsyncSession = Depends(get_db)):
+async def get_general_settings(_admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(SystemSetting))
     rows = result.scalars().all()
     setting_map = {r.key: r.value for r in rows}
@@ -55,7 +57,7 @@ async def get_general_settings(db: AsyncSession = Depends(get_db)):
     }
 
 @router.post("/settings")
-async def save_general_settings(payload: GeneralSettingsPayload, db: AsyncSession = Depends(get_db)):
+async def save_general_settings(payload: GeneralSettingsPayload, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     data = payload.model_dump(exclude_unset=True)
     for k, v in data.items():
         val_str = str(v).lower() if isinstance(v, bool) else str(v)
@@ -97,7 +99,7 @@ async def get_firewall_rules(db: AsyncSession = Depends(get_db)):
     return combined
 
 @router.post("/firewall")
-async def add_firewall_rule(rule_in: FirewallRuleCreate, db: AsyncSession = Depends(get_db)):
+async def add_firewall_rule(rule_in: FirewallRuleCreate, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     # Apply to OS Firewall
     os_res = await os_manager_factory.add_firewall_rule(
         name=rule_in.name,
@@ -122,7 +124,7 @@ async def add_firewall_rule(rule_in: FirewallRuleCreate, db: AsyncSession = Depe
     return {"success": True, "rule": db_rule, "os_result": os_res}
 
 @router.delete("/firewall/{rule_name}")
-async def delete_firewall_rule(rule_name: str, db: AsyncSession = Depends(get_db)):
+async def delete_firewall_rule(rule_name: str, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     os_res = await os_manager_factory.delete_firewall_rule(rule_name)
     if rule_name.isdigit():
         result = await db.execute(select(FirewallRule).where(FirewallRule.id == int(rule_name)))
@@ -135,7 +137,7 @@ async def delete_firewall_rule(rule_name: str, db: AsyncSession = Depends(get_db
     return {"success": True, "os_result": os_res}
 
 @router.post("/target-os")
-async def set_target_os(payload: TargetOSUpdate):
+async def set_target_os(payload: TargetOSUpdate, _admin: User = Depends(require_admin)):
     valid_targets = ["auto", "windows", "linux", "mac"]
     if payload.target_os.lower() not in valid_targets:
         raise HTTPException(status_code=400, detail="Invalid target OS. Choose auto, windows, linux, or mac.")
@@ -145,7 +147,7 @@ async def set_target_os(payload: TargetOSUpdate):
     return {"success": True, "target_os": settings.TARGET_OS, "message": f"Target environment switched to {settings.TARGET_OS.upper()}"}
 
 @router.post("/terminal-toggle")
-async def toggle_terminal():
+async def toggle_terminal(_admin: User = Depends(require_admin)):
     settings.TERMINAL_ENABLED = not settings.TERMINAL_ENABLED
     return {"success": True, "terminal_enabled": settings.TERMINAL_ENABLED}
 
@@ -616,19 +618,19 @@ async def get_system_logs(
 
 
 @router.get("/updates/check")
-async def check_panel_updates():
+async def check_panel_updates(_admin: User = Depends(require_admin)):
     from app.services.update_service import UpdateService
     return await asyncio.to_thread(UpdateService.check_for_updates)
 
 
 @router.post("/updates/apply")
-async def apply_panel_update():
+async def apply_panel_update(_admin: User = Depends(require_admin)):
     from app.services.update_service import UpdateService
     return await asyncio.to_thread(UpdateService.apply_update)
 
 
 @router.post("/restart")
-async def restart_panel_endpoint():
+async def restart_panel_endpoint(_admin: User = Depends(require_admin)):
     import sys
     from pathlib import Path
     backend_dir = Path(__file__).resolve().parents[2]

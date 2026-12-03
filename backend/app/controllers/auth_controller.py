@@ -85,6 +85,16 @@ async def require_admin(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+async def require_staff(user: User = Depends(get_current_user)) -> User:
+    """Block SubAccount users from host-level infrastructure routers."""
+    if (user.role or "").lower() == "subaccount":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This resource is restricted to panel staff accounts.",
+        )
+    return user
+
+
 @router.post("/login")
 async def login(req: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
     # Find user by username or email
@@ -97,6 +107,12 @@ async def login(req: LoginRequest, request: Request, db: AsyncSession = Depends(
 
     if user.status != "active":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled. Contact system administrator.")
+
+    # Auto-sync SubAccount role if email belongs to a sub_accounts record
+    from app.models.settings import SubAccount
+    sub_res = await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    if sub_res.scalar_one_or_none() and (user.role or "").lower() not in ("superadmin", "administrator"):
+        user.role = "SubAccount"
 
     # Update last login
     user.last_login = datetime.utcnow()

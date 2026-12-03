@@ -552,6 +552,17 @@ export function DatabasesWorkspace() {
   const firstOs = Object.values(liveMeta)[0]?.os_type;
   const osBadge = firstOs ? ` · ${firstOs.toUpperCase()}` : "";
 
+  const isSubAccountUser = (() => {
+    if (isTestMode || typeof window === "undefined") return false;
+    try {
+      const raw = localStorage.getItem("cp_user");
+      const u = raw ? JSON.parse(raw) : null;
+      return String(u?.role || "").toLowerCase() === "subaccount";
+    } catch {
+      return false;
+    }
+  })();
+
   const totalDbCount = isTestMode ? rows.length : liveDbs.length;
   const totalStorageMb = isTestMode
     ? rows.reduce((sum, row) => sum + (sampleSizes[row.values['name'] ?? ""] ?? 16), 0)
@@ -571,7 +582,7 @@ export function DatabasesWorkspace() {
             <Pill tone={isLive ? "success" : "muted"}>
               {isLive ? `● Connected (Live OS${osBadge})` : isTestMode ? "Demo · Not connected" : "● Connecting..."}
             </Pill>
-            {!isTestMode && (
+            {!isTestMode && !isSubAccountUser && (
               <>
                 <Button size="sm" onClick={() => setCreateDbOpen(true)}>
                   <Plus />Create DB &amp; User
@@ -617,16 +628,22 @@ export function DatabasesWorkspace() {
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="mb-6 h-auto w-full justify-start gap-1 rounded-none border-b border-border bg-transparent p-0 pb-2">
           <TabsTrigger value="configuration" className="gap-2">
-            <Database className="size-4" />Databases
+            <Database className="size-4" />{isSubAccountUser ? "My Databases" : "Databases"}
           </TabsTrigger>
-          <TabsTrigger value="installation" className="gap-2">
-            <Download className="size-4" />Installation
-          </TabsTrigger>
-          <TabsTrigger value="backups" className="gap-2">
-            <Archive className="size-4" />Backups
-          </TabsTrigger>
+          {!isSubAccountUser && (
+            <>
+              <TabsTrigger value="installation" className="gap-2">
+                <Download className="size-4" />Installation
+              </TabsTrigger>
+              <TabsTrigger value="backups" className="gap-2">
+                <Archive className="size-4" />Backups
+              </TabsTrigger>
+            </>
+          )}
         </TabsList>
         <TabsContent value="configuration">
+          {!isSubAccountUser && (
+            <>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <h2 className="font-semibold">Database engines</h2>
             <Button size="sm" variant="ghost" onClick={() => setTab("installation")}>
@@ -881,6 +898,8 @@ export function DatabasesWorkspace() {
               )}
             </div>
           )}
+            </>
+          )}
 
           {isTestMode ? (
             <DemoEditor
@@ -1008,6 +1027,34 @@ export function DatabasesWorkspace() {
                       <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-3">
                         <Button size="sm" variant="outline" onClick={() => setLiveDetails(db)}>
                           <Cable className="size-3.5 mr-1" />Credentials / URI
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="default"
+                          onClick={async () => {
+                            const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
+                            try {
+                              const res = await databaseApi.autoLogin({
+                                engine: db.engine,
+                                database: db.name,
+                                host: db.host || "127.0.0.1",
+                                port: db.port,
+                                username: db.user,
+                              });
+                              toast.success(res.message || `Opening ${res.tool}...`);
+                              if (popup) {
+                                popup.location.href = res.url;
+                              } else {
+                                window.open(res.url, "_blank");
+                              }
+                            } catch (err: any) {
+                              popup?.close();
+                              const detail = (err?.detail as any)?.detail || err?.message || "Failed to launch DB admin panel";
+                              toast.error(detail);
+                            }
+                          }}
+                        >
+                          <ExternalLink className="size-3.5 mr-1" />1-Click Web Admin
                         </Button>
                         <Button
                           size="sm"

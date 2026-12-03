@@ -20,10 +20,28 @@ export interface WebsiteItem {
   notes: string;
   active: boolean;
   envEnabled: boolean;
+  envContent?: string;
   envVars: string;
   database: string;
   serverConfigs: Record<string, string>;
   sourceApp?: string | null;
+  isWordPress?: boolean;
+}
+
+export interface WordPressInfo {
+  is_wordpress: boolean;
+  version: string;
+  has_config: boolean;
+  has_sample: boolean;
+  maintenance: boolean;
+  wp_debug: boolean;
+  db_name: string;
+  db_user: string;
+  db_host: string;
+  plugins: string[];
+  themes: string[];
+  site_url: string;
+  admin_url: string;
 }
 
 export type WebsitePayload = Omit<WebsiteItem, "id">;
@@ -34,4 +52,15 @@ export const websiteApi = {
   update: (id: number, payload: WebsitePayload) => apiClient.put<WebsiteItem>(`/websites/${id}`, payload),
   toggle: (id: number) => apiClient.post<WebsiteItem>(`/websites/${id}/toggle`),
   remove: (id: number) => apiClient.delete<{ success: boolean; id: number }>(`/websites/${id}`),
+  applyConfig: (id: number, engine: string, config: string) =>
+    apiClient.post<{ success: boolean; written_paths: string[]; output: string; message: string }>(`/websites/${id}/apply-config`, { engine, config }),
+  getWordPress: (id: number) => apiClient.get<WordPressInfo>(`/websites/${id}/wordpress`),
+  wordPressAction: (id: number, payload: Record<string, unknown>) =>
+    apiClient.post<{ success: boolean; message: string; maintenance?: boolean; wp_debug?: boolean }>(`/websites/${id}/wordpress/action`, payload),
+  connectDomain: (id: number, domain: string) =>
+    apiClient.post<{ success: boolean; domain: string; resolved_ips: string[]; host_ip: string; dns_matched: boolean; dns_record_hint: string; website: WebsiteItem }>(`/websites/${id}/connect-domain`, { domain }),
+  issueSsl: (id: number) =>
+    apiClient.post<{ success: boolean; domain: string; issuer: string; cert_path: string; key_path: string; valid_until: string; message: string; website: WebsiteItem }>(`/websites/${id}/issue-ssl`),
+  getLogs: (id: number, lines = 150) =>
+    apiClient.get<{ domain: string; root: string; sources: string[]; logs: string[]; text: string }>(`/websites/${id}/logs?lines=${lines}`),
 };

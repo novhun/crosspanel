@@ -9,10 +9,11 @@ import { cn } from "@/lib/utils";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { serverConfigPreview, validServerPort } from "./website-server-config";
 import { emptyProjectSettings, WebsiteEnvironment, WebsiteDatabase, WebsiteFolderPreview, type WebsiteProjectSettings } from "./WebsiteProjectTools";
-import { websiteApi } from "@/api/website.api";
+import { websiteApi, type WordPressInfo } from "@/api/website.api";
+import { databaseApi } from "@/api/database.api";
 
 type ProxySettings = { projectType: string; target: string; proxyPath: string; host: string; websocket: boolean; timeout: string; port: string; serverConfigs: Record<string, string> };
-type Website = ProxySettings & WebsiteProjectSettings & { id: number; domain: string; root: string; runtime: string; ssl: boolean; active: boolean; engine: string; redirect: boolean; index: string; notes: string; mode?: "Native" | "Docker" };
+type Website = ProxySettings & WebsiteProjectSettings & { id: number; domain: string; root: string; runtime: string; ssl: boolean; active: boolean; engine: string; redirect: boolean; index: string; notes: string; mode?: "Native" | "Docker"; isWordPress?: boolean };
 const proxyDefaults: ProxySettings & WebsiteProjectSettings = { ...emptyProjectSettings, projectType: "Website", target: "", proxyPath: "/", host: "", websocket: true, timeout: "60", port: "80", serverConfigs: {} };
 const initialSites: Website[] = [
   { ...proxyDefaults, id: 1, domain: "app.crosspanel.dev", root: "/var/www/app", runtime: "Static", ssl: true, active: true, engine: "Nginx", redirect: true, index: "index.html", notes: "Production frontend", mode: "Native" },
@@ -39,8 +40,68 @@ export function WebsiteWorkspace() {
   const [form, setForm] = useState(emptySite);
   const [removing, setRemoving] = useState<Website | null>(null);
   const [folder, setFolder] = useState<Website | null>(null);
+  const [wpModal, setWpModal] = useState<{ site: Website; info: WordPressInfo | null; loading: boolean } | null>(null);
+  const [wpPluginSlug, setWpPluginSlug] = useState("");
+  const [wpBusy, setWpBusy] = useState(false);
+  const [logsModal, setLogsModal] = useState<{ site: Website; text: string; sources: string[]; loading: boolean } | null>(null);
+  const [dnsInfo, setDnsInfo] = useState<{ matched: boolean; hint: string } | null>(null);
   const [error, setError] = useState("");
   const preview = (action: string) => toast(action);
+
+  const openLogsModal = async (site: Website) => {
+    setLogsModal({ site, text: "", sources: [], loading: true });
+    try {
+      const res = await websiteApi.getLogs(site.id, 200);
+      setLogsModal({ site, text: res.text || "", sources: res.sources || [], loading: false });
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to load website logs");
+      setLogsModal(null);
+    }
+  };
+
+  const handleDbAutoLogin = async (opts: { site_id?: number; engine?: string; database?: string; host?: string; username?: string }) => {
+    const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
+    try {
+      const res = await databaseApi.autoLogin(opts);
+      toast.success(res.message || `Opening ${res.tool}...`);
+      if (popup) {
+        popup.location.href = res.url;
+      } else {
+        window.open(res.url, "_blank");
+      }
+    } catch (err: any) {
+      popup?.close();
+      const detail = (err?.detail as any)?.detail || err?.message || "Failed to launch database control panel";
+      toast.error(detail);
+    }
+  };
+
+  const openWordPressModal = async (site: Website) => {
+    setWpModal({ site, info: null, loading: true });
+    try {
+      const info = await websiteApi.getWordPress(site.id);
+      setWpModal({ site, info, loading: false });
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to load WordPress info");
+      setWpModal(null);
+    }
+  };
+
+  const runWordPressAction = async (action: string, extra: Record<string, unknown> = {}) => {
+    if (!wpModal) return;
+    setWpBusy(true);
+    try {
+      const res = await websiteApi.wordPressAction(wpModal.site.id, { action, ...extra });
+      toast.success(res.message);
+      const info = await websiteApi.getWordPress(wpModal.site.id);
+      setWpModal({ site: wpModal.site, info, loading: false });
+    } catch (err: any) {
+      const detail = (err?.detail as any)?.detail || err?.message || "WordPress action failed";
+      toast.error(detail);
+    } finally {
+      setWpBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (isTestMode) return;
@@ -109,29 +170,162 @@ export function WebsiteWorkspace() {
       <div className="my-5 grid grid-cols-2 gap-4 text-sm"><div><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><Code2 className="size-3.5" />{site.projectType === "Proxy Project" ? "Project type" : "Runtime"}</span>{site.projectType === "Proxy Project" ? "Reverse Proxy" : site.runtime}</div><div><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><Server className="size-3.5" />Web server & Mode</span>{site.engine} · {site.mode === "Docker" ? "Docker" : "Native (No Docker)"}</div><div className="col-span-2"><span className="mb-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"><FolderOpen className="size-3.5" />{site.projectType === "Proxy Project" ? "Proxy target" : "Document root"}</span><span className="break-all font-mono text-xs">{site.projectType === "Proxy Project" ? site.target : site.root}</span></div>{site.projectType === "Proxy Project" && <div className="col-span-2 flex flex-wrap gap-3 text-xs text-muted-foreground"><span>Path: {site.proxyPath}</span><span>WebSocket: {site.websocket ? "On" : "Off"}</span><span>Timeout: {site.timeout}s</span></div>}</div>
       <div className={cn("mb-4 flex items-center justify-between gap-2 rounded-md px-3 py-2 text-xs", site.ssl ? "bg-success/5 text-success" : "bg-warning/5 text-warning")}><span className="flex items-center gap-2"><ShieldCheck className="size-4" />{site.ssl ? "HTTPS enabled" : "HTTP only"}</span><span>{site.redirect ? "HTTPS redirect" : "No redirect"}</span></div>
       <div className="mb-4 flex flex-wrap gap-3 text-xs text-muted-foreground"><span>.env: {site.envEnabled ? "Preview enabled" : "Not configured"}</span><span>Database: {site.database}</span></div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button><Button variant="ghost" size="sm" onClick={async () => { if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website"); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${site.domain} switched to ${newMode} mode`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode"); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button><Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button>{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button>{site.isWordPress && !isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openWordPressModal(site)}><Globe className="h-3.5 w-3.5" />WordPress</Button>}{!isTestMode && (site.isWordPress || (site.database && site.database !== "None")) && <Button variant="outline" size="sm" onClick={() => { const parts = (site.database || "").split(" · "); handleDbAutoLogin({ site_id: site.id, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }}><Database className="h-3.5 w-3.5" />DB Admin</Button>}<Button variant="ghost" size="sm" onClick={async () => { if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website"); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); toast.success(`${site.domain} switched to ${newMode} mode`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode"); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button>{isTestMode ? <Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button> : <Button size="sm" variant="ghost" onClick={() => openLogsModal(site)}><FileCode2 />Logs</Button>}{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
     </article>)}</div>
     {visible.length === 0 && <div className="py-16 text-center"><Globe className="mx-auto mb-4 size-8 text-muted-foreground" /><h3 className="font-semibold">{loading ? "Loading websites..." : "No websites found"}</h3><Button variant="outline" className="mt-4" onClick={() => { setQuery(""); setStatus("All statuses"); setRuntime("All runtimes"); setProjectType("All projects"); setEngineMode("All engines"); }}>Clear filters</Button></div>}
 
-    <Dialog open={open} onOpenChange={setOpen}><DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-xl overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Website Settings"}</DialogTitle><DialogDescription>{editing === undefined ? "New website preview" : form.domain} · Demo only</DialogDescription></DialogHeader>
+    <Dialog open={open} onOpenChange={setOpen}><DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-xl overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Website Settings"}</DialogTitle><DialogDescription>{isTestMode ? `${editing === undefined ? "New website preview" : form.domain} · Demo only` : `${editing === undefined ? "New website" : form.domain} · Persisted host configuration`}</DialogDescription></DialogHeader>
       <div className="grid grid-cols-2 gap-1 border-b border-border sm:grid-cols-3" role="tablist" aria-label="Website settings">{sections.map(({ name, icon: Icon }) => <Button key={name} type="button" role="tab" aria-selected={section === name} variant="ghost" className={cn("rounded-none border-b-2 border-transparent px-2 text-xs", section === name && "border-cyan text-cyan")} onClick={() => setSection(name)}><Icon />{name}</Button>)}</div>
       <form onSubmit={save} className="space-y-5" noValidate>
-        {section === "General" && <><label className="block space-y-2 text-sm"><span>Project type</span><select aria-label="Project type" className={inputCls} value={form.projectType} onChange={(e) => setForm({ ...form, projectType: e.target.value })}><option>Website</option><option>Proxy Project</option></select></label><label className="block space-y-2 text-sm"><span>Execution Mode</span><select aria-label="Execution mode" className={inputCls} value={form.mode || "Native"} onChange={(e) => setForm({ ...form, mode: e.target.value as any })}><option value="Native">Native OS (Direct host daemon - No Docker)</option><option value="Docker">Docker Container</option></select></label><label className="block space-y-2 text-sm"><span>Domain</span><input aria-label="Domain" className={inputCls} placeholder="example.com" value={form.domain} onChange={(e) => setForm({ ...form, domain: e.target.value })} /></label><label className="block space-y-2 text-sm"><span>Notes</span><input aria-label="Notes" className={inputCls} placeholder="Production website" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></label>{form.projectType === "Website" && <label className="block space-y-2 text-sm"><span>Runtime</span><select aria-label="Runtime" className={inputCls} value={form.runtime} onChange={(e) => setForm({ ...form, runtime: e.target.value })}>{runtimes.map((r) => <option key={r}>{r}</option>)}</select></label>}</>}
+        {section === "General" && <><label className="block space-y-2 text-sm"><span>Project type</span><select aria-label="Project type" className={inputCls} value={form.projectType} onChange={(e) => setForm({ ...form, projectType: e.target.value })}><option>Website</option><option>Proxy Project</option></select></label><label className="block space-y-2 text-sm"><span>Execution Mode</span><select aria-label="Execution mode" className={inputCls} value={form.mode || "Native"} onChange={(e) => setForm({ ...form, mode: e.target.value as any })}><option value="Native">Native OS (Direct host daemon - No Docker)</option><option value="Docker">Docker Container</option></select></label><div className="space-y-2 text-sm"><span>Domain</span><div className="flex gap-2"><input aria-label="Domain" className={inputCls} placeholder="example.com" value={form.domain} onChange={(e) => { setDnsInfo(null); setForm({ ...form, domain: e.target.value }); }} />{!isTestMode && editing !== undefined && <Button type="button" variant="outline" onClick={async () => { try { const res = await websiteApi.connectDomain(editing, form.domain.trim()); setDnsInfo({ matched: res.dns_matched, hint: res.dns_record_hint }); setSites((cur) => cur.map((s) => s.id === editing ? (res.website as Website) : s)); toast.success(res.dns_record_hint); } catch (err: any) { toast.error(err?.message || "Domain check failed"); } }}>Connect</Button>}</div>{dnsInfo && <p className={cn("text-xs", dnsInfo.matched ? "text-success" : "text-warning")}>{dnsInfo.hint}</p>}</div><label className="block space-y-2 text-sm"><span>Notes</span><input aria-label="Notes" className={inputCls} placeholder="Production website" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></label>{form.projectType === "Website" && <label className="block space-y-2 text-sm"><span>Runtime</span><select aria-label="Runtime" className={inputCls} value={form.runtime} onChange={(e) => setForm({ ...form, runtime: e.target.value })}>{runtimes.map((r) => <option key={r}>{r}</option>)}</select></label>}</>}
         {section === "Hosting" && <>{form.projectType === "Proxy Project" ? <><label className="block space-y-2 text-sm"><span>Target URL</span><input aria-label="Target URL" className={inputCls} placeholder="http://127.0.0.1:3000" value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })} /></label><div className="grid grid-cols-2 gap-3"><label className="block space-y-2 text-sm"><span>Proxy path</span><input aria-label="Proxy path" className={inputCls} value={form.proxyPath} onChange={(e) => setForm({ ...form, proxyPath: e.target.value })} /></label><label className="block space-y-2 text-sm"><span>Timeout (seconds)</span><input aria-label="Timeout (seconds)" type="number" min="1" max="600" className={inputCls} value={form.timeout} onChange={(e) => setForm({ ...form, timeout: e.target.value })} /></label></div><label className="block space-y-2 text-sm"><span>Host header</span><input aria-label="Host header" className={inputCls} placeholder="Use target hostname" value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} /></label><div className="flex items-center justify-between"><label htmlFor="proxy-websocket" className="text-sm">WebSocket support</label><Switch id="proxy-websocket" checked={form.websocket} onCheckedChange={(websocket) => setForm({ ...form, websocket })} /></div></> : <label className="block space-y-2 text-sm"><span>Document root</span><input aria-label="Document root" className={inputCls} value={form.root} onChange={(e) => setForm({ ...form, root: e.target.value })} /></label>}<label className="block space-y-2 text-sm"><span>Web server</span><select aria-label="Web server" className={inputCls} value={form.engine} onChange={(e) => setForm({ ...form, engine: e.target.value })}><option>Nginx</option><option>Apache</option></select></label>{form.projectType === "Website" && <label className="block space-y-2 text-sm"><span>Default document</span><input aria-label="Default document" className={inputCls} value={form.index} onChange={(e) => setForm({ ...form, index: e.target.value })} /></label>}</>}
-        {section === "HTTPS" && <><div className="flex items-center justify-between gap-4 border-b border-border pb-4"><label htmlFor="website-ssl" className="text-sm">Enable HTTPS</label><Switch id="website-ssl" checked={form.ssl} onCheckedChange={(ssl) => setForm({ ...form, ssl, redirect: ssl && form.redirect })} /></div><div className="flex items-center justify-between gap-4"><label htmlFor="website-redirect" className="text-sm">Redirect HTTP to HTTPS</label><Switch id="website-redirect" disabled={!form.ssl} checked={form.redirect} onCheckedChange={(redirect) => setForm({ ...form, redirect })} /></div><div className="border-y border-border py-4 text-sm"><div className="flex items-center gap-2"><ShieldCheck className="size-4 text-cyan" />Certificate preview</div><p className="mt-2 text-xs text-muted-foreground">{form.ssl ? "HTTPS selected · No certificate issued or verified" : "HTTPS disabled in preview"}</p></div><Button variant="outline" type="button" disabled={!form.ssl} onClick={() => preview("certificate renewal")}><RotateCw />Preview renewal</Button></>}
+        {section === "HTTPS" && <><div className="flex items-center justify-between gap-4 border-b border-border pb-4"><label htmlFor="website-ssl" className="text-sm">Enable HTTPS</label><Switch id="website-ssl" checked={form.ssl} onCheckedChange={(ssl) => setForm({ ...form, ssl, redirect: ssl && form.redirect })} /></div><div className="flex items-center justify-between gap-4"><label htmlFor="website-redirect" className="text-sm">Redirect HTTP to HTTPS</label><Switch id="website-redirect" disabled={!form.ssl} checked={form.redirect} onCheckedChange={(redirect) => setForm({ ...form, redirect })} /></div><div className="border-y border-border py-4 text-sm"><div className="flex items-center gap-2"><ShieldCheck className="size-4 text-cyan" />{isTestMode ? "Certificate preview" : "Free SSL Certificate"}</div><p className="mt-2 text-xs text-muted-foreground">{isTestMode ? (form.ssl ? "HTTPS selected · No certificate issued or verified" : "HTTPS disabled in preview") : (form.ssl ? "HTTPS enabled · Click below to issue or renew Let's Encrypt / local TLS certificate." : "Enable HTTPS or click Issue Free SSL to generate a certificate automatically.")}</p></div>{isTestMode ? <Button variant="outline" type="button" disabled={!form.ssl} onClick={() => preview("certificate renewal")}><RotateCw />Preview renewal</Button> : <Button variant="outline" type="button" disabled={editing === undefined} onClick={async () => { if (editing === undefined) return; try { const res = await websiteApi.issueSsl(editing); setForm((f) => ({ ...f, ssl: true, redirect: true })); setSites((cur) => cur.map((s) => s.id === editing ? (res.website as Website) : s)); toast.success(res.message); } catch (err: any) { toast.error(err?.message || "Failed to issue SSL"); } }}><ShieldCheck />{form.ssl ? "Renew Free SSL" : "Issue Free SSL"}</Button>}</>}
         {section === "Server Config" && <>
           <div className="grid grid-cols-2 gap-3"><label className="block space-y-2 text-sm"><span>Web server</span><select aria-label="Configuration engine" className={inputCls} value={form.engine} onChange={(e) => setForm({ ...form, engine: e.target.value })}><option>Nginx</option><option>Apache</option></select></label><label className="block space-y-2 text-sm"><span>Listen port</span><input aria-label="Listen port" type="number" min="1" max="65535" className={inputCls} value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} /></label></div>
-          <div className="flex flex-wrap items-center justify-between gap-2"><Pill tone="muted">{form.serverConfigs[form.engine] === undefined ? "Demo template" : "Custom preview"}</Pill><Button type="button" variant="outline" size="sm" onClick={() => { const configs = { ...form.serverConfigs }; delete configs[form.engine]; setForm({ ...form, serverConfigs: configs }); setError(""); }}><RotateCw />Reset template</Button></div>
+          <div className="flex flex-wrap items-center justify-between gap-2"><Pill tone="muted">{form.serverConfigs[form.engine] === undefined ? (isTestMode ? "Demo template" : "Generated template") : (isTestMode ? "Custom preview" : "Custom config")}</Pill><div className="flex gap-2">{!isTestMode && editing !== undefined && <Button type="button" size="sm" onClick={async () => { try { const cfg = form.serverConfigs[form.engine] ?? serverConfigPreview(form); const res = await websiteApi.applyConfig(editing, form.engine, cfg); if (res.success) toast.success(res.message); else toast.error(res.output || "Config check failed"); } catch (err: any) { toast.error(err?.message || "Failed to apply server config"); } }}>Apply &amp; Reload</Button>}<Button type="button" variant="outline" size="sm" onClick={() => { const configs = { ...form.serverConfigs }; delete configs[form.engine]; setForm({ ...form, serverConfigs: configs }); setError(""); }}><RotateCw />Reset template</Button></div></div>
           <label className="block space-y-2 text-sm"><span>{form.engine} configuration</span><textarea aria-label="Server configuration" spellCheck={false} rows={12} className={cn(inputCls, "h-auto resize-y py-3 font-mono text-xs leading-6")} value={form.serverConfigs[form.engine] ?? serverConfigPreview(form)} onChange={(e) => setForm({ ...form, serverConfigs: { ...form.serverConfigs, [form.engine]: e.target.value } })} /></label>
-          <p className="text-xs text-muted-foreground">Demo only · Not syntax checked, applied or reloaded. HTTPS and runtime settings are not included in this basic template.</p>
+          <p className="text-xs text-muted-foreground">{isTestMode ? "Demo only · Not syntax checked, applied or reloaded. HTTPS and runtime settings are not included in this basic template." : "Edit and click Apply & Reload to write the vhost config to disk and validate/reload your web server."}</p>
         </>}
         {section === "Environment" && <WebsiteEnvironment value={form} onChange={(value) => setForm({ ...form, ...value })} />}
-        {section === "Database" && <WebsiteDatabase value={form} onChange={(value) => setForm({ ...form, ...value })} />}
+        {section === "Database" && <WebsiteDatabase value={form} onChange={(value) => setForm({ ...form, ...value })} onOpenDbAdmin={(dbSel) => { const parts = (dbSel || "").split(" · "); handleDbAutoLogin({ site_id: editing, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }} />}
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex justify-end gap-2 border-t border-border pt-4"><Button type="button" variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button type="submit">{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Save Changes"}</Button></div>
       </form>
     </DialogContent></Dialog>
     <Dialog open={removing !== null} onOpenChange={(value) => { if (!value) setRemoving(null); }}><DialogContent className="w-[calc(100%-2rem)] rounded-lg"><DialogHeader><DialogTitle>{isTestMode ? "Delete website preview?" : "Delete website?"}</DialogTitle><DialogDescription>{isTestMode ? `${removing?.domain} will be removed from this demo list only. No website files, domains or databases will be deleted.` : `Remove ${removing?.domain} from CrossPanel website configuration?`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); preview("website removed"); return; } try { await websiteApi.remove(removing.id); setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); toast.success("Website removed"); } catch (err: any) { toast.error(err?.message || "Failed to remove website"); } }}><Trash2 />{isTestMode ? "Delete preview" : "Delete"}</Button></div></DialogContent></Dialog>
-    <Dialog open={folder !== null} onOpenChange={(value) => { if (!value) setFolder(null); }}><DialogContent className="max-h-[85dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>Project folder</DialogTitle><DialogDescription>{folder?.domain} · Sample files only, no server files accessed</DialogDescription></DialogHeader>{folder && <WebsiteFolderPreview root={folder.root} runtime={folder.runtime} envEnabled={folder.envEnabled} />}</DialogContent></Dialog>
+    <Dialog open={folder !== null} onOpenChange={(value) => { if (!value) setFolder(null); }}><DialogContent className="max-h-[85dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>Project folder</DialogTitle><DialogDescription>{folder?.domain} · {isTestMode ? "Sample files only, no server files accessed" : "Real project directory"}</DialogDescription></DialogHeader>{folder && <WebsiteFolderPreview root={folder.root} runtime={folder.runtime} envEnabled={folder.envEnabled} />}</DialogContent></Dialog>
+
+    <Dialog open={wpModal !== null} onOpenChange={(value) => { if (!value) setWpModal(null); }}>
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-lg">
+        <DialogHeader>
+          <DialogTitle>WordPress Control · {wpModal?.site.domain}</DialogTitle>
+          <DialogDescription>Manage wp-config.php, debug mode, maintenance mode, and plugins</DialogDescription>
+        </DialogHeader>
+        {wpModal?.loading ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">Inspecting WordPress installation...</p>
+        ) : wpModal?.info && (
+          <div className="space-y-5">
+            <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-secondary/30 p-3 text-xs sm:grid-cols-4">
+              <div><div className="text-muted-foreground">WordPress</div><div className="mt-1 font-mono font-semibold">v{wpModal.info.version}</div></div>
+              <div><div className="text-muted-foreground">wp-config.php</div><div className="mt-1 font-semibold">{wpModal.info.has_config ? "Configured" : "Not created"}</div></div>
+              <div><div className="text-muted-foreground">WP_DEBUG</div><div className="mt-1 font-semibold">{wpModal.info.wp_debug ? "Enabled" : "Disabled"}</div></div>
+              <div><div className="text-muted-foreground">Maintenance</div><div className="mt-1 font-semibold">{wpModal.info.maintenance ? "Active" : "Normal"}</div></div>
+            </div>
+            {wpModal.info.has_config && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3 text-xs">
+                <div>
+                  <span className="font-semibold">Database:</span> <span className="font-mono">{wpModal.info.db_name}</span> ({wpModal.info.db_user}@{wpModal.info.db_host})
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleDbAutoLogin({
+                    engine: "MariaDB",
+                    database: wpModal.info!.db_name,
+                    host: wpModal.info!.db_host,
+                    username: wpModal.info!.db_user,
+                  })}
+                >
+                  <Database className="h-3.5 w-3.5" />1-Click DB Admin
+                </Button>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={() => window.open(wpModal.info!.site_url, "_blank")}><ArrowUpRight className="h-3.5 w-3.5" />Open Site</Button>
+              <Button size="sm" variant="outline" onClick={() => window.open(wpModal.info!.admin_url, "_blank")}><ArrowUpRight className="h-3.5 w-3.5" />WP Admin</Button>
+              {!wpModal.info.has_config && wpModal.info.has_sample && (
+                <Button size="sm" disabled={wpBusy} onClick={() => runWordPressAction("create_config")}>Create wp-config.php</Button>
+              )}
+              {wpModal.info.has_config && (
+                <Button size="sm" variant="outline" disabled={wpBusy} onClick={() => runWordPressAction("toggle_debug")}>
+                  {wpModal.info.wp_debug ? "Disable WP_DEBUG" : "Enable WP_DEBUG"}
+                </Button>
+              )}
+              <Button size="sm" variant={wpModal.info.maintenance ? "destructive" : "outline"} disabled={wpBusy} onClick={() => runWordPressAction("toggle_maintenance")}>
+                {wpModal.info.maintenance ? "Disable Maintenance" : "Enable Maintenance"}
+              </Button>
+            </div>
+            <div className="space-y-3 border-t border-border pt-4">
+              <div className="flex gap-2">
+                <input
+                  className={inputCls}
+                  placeholder="WordPress.org plugin slug (e.g. classic-editor, woocommerce)"
+                  value={wpPluginSlug}
+                  onChange={(e) => setWpPluginSlug(e.target.value)}
+                />
+                <Button
+                  size="sm"
+                  disabled={wpBusy || !wpPluginSlug.trim()}
+                  onClick={async () => {
+                    await runWordPressAction("install_plugin", { slug: wpPluginSlug.trim() });
+                    setWpPluginSlug("");
+                  }}
+                >
+                  Install Plugin
+                </Button>
+              </div>
+              <div>
+                <div className="mb-2 text-xs font-semibold text-muted-foreground">Installed Plugins ({wpModal.info.plugins.length})</div>
+                <div className="flex flex-wrap gap-2">
+                  {wpModal.info.plugins.map((p) => (
+                    <span key={p} className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/50 px-2.5 py-1 font-mono text-xs">
+                      {p}
+                      <button type="button" disabled={wpBusy} onClick={() => runWordPressAction("delete_plugin", { slug: p })} className="text-destructive hover:opacity-80" title="Remove plugin">
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {!wpModal.info.plugins.length && <span className="text-xs text-muted-foreground">No plugins found.</span>}
+                </div>
+              </div>
+              <div>
+                <div className="mb-2 text-xs font-semibold text-muted-foreground">Installed Themes ({wpModal.info.themes.length})</div>
+                <div className="flex flex-wrap gap-2">
+                  {wpModal.info.themes.map((t) => (
+                    <span key={t} className="rounded-md border border-border bg-secondary/50 px-2.5 py-1 font-mono text-xs">{t}</span>
+                  ))}
+                  {!wpModal.info.themes.length && <span className="text-xs text-muted-foreground">No themes found.</span>}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+
+    <Dialog open={logsModal !== null} onOpenChange={(value) => { if (!value) setLogsModal(null); }}>
+      <DialogContent className="flex max-h-[90dvh] w-[calc(100%-2rem)] max-w-4xl flex-col rounded-lg">
+        <DialogHeader>
+          <DialogTitle>Logs · {logsModal?.site.domain}</DialogTitle>
+          <DialogDescription>
+            {logsModal?.sources.length ? `Sources: ${logsModal.sources.join(", ")}` : logsModal?.site.root}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex items-center justify-between gap-2">
+          <Button size="sm" variant="outline" disabled={logsModal?.loading} onClick={() => logsModal && openLogsModal(logsModal.site)}>
+            <RotateCw className={cn("h-3.5 w-3.5", logsModal?.loading && "animate-spin")} />Refresh
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!logsModal?.text}
+            onClick={async () => {
+              if (!logsModal?.text) return;
+              await navigator.clipboard?.writeText(logsModal.text);
+              toast.success("Website logs copied");
+            }}
+          >
+            Copy Logs
+          </Button>
+        </div>
+        {logsModal?.loading ? (
+          <p className="py-10 text-center text-sm text-muted-foreground">Loading website logs...</p>
+        ) : (
+          <pre className="min-h-[280px] flex-1 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-border bg-secondary/70 p-4 font-mono text-xs leading-6">
+            {logsModal?.text || "No logs recorded yet for this website."}
+          </pre>
+        )}
+      </DialogContent>
+    </Dialog>
   </>;
 }
