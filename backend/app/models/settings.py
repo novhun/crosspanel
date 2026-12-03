@@ -39,8 +39,38 @@ class DeployedApp(Base):
     source_url = Column(String(255), nullable=True)
     git_branch = Column(String(100), nullable=True, default="main")
     compose_content = Column(Text, nullable=True)
+    domain = Column(String(150), default="")
+    runtime = Column(String(50), default="Node.js")
+    runtime_version = Column(String(30), default="20")
+    deploy_method = Column(String(30), default="Git push")
+    install_command = Column(String(255), default="")
+    build_command = Column(String(255), default="")
+    start_command = Column(String(255), default="")
+    output_directory = Column(String(150), default="./")
+    root_directory = Column(String(150), default="./")
+    webhook_token = Column(String(100), default="")
+    auto_deploy = Column(Boolean, default=True)
+    builds_count = Column(Integer, default=1)
+    last_commit = Column(String(100), default="")
+    settings_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class DeploymentRecord(Base):
+    __tablename__ = "deployment_records"
+
+    id = Column(Integer, primary_key=True, index=True)
+    app_id = Column(Integer, index=True, nullable=False)
+    project_name = Column(String(100), nullable=False)
+    commit_sha = Column(String(40), default="")
+    message = Column(String(255), default="")
+    branch = Column(String(100), default="main")
+    method = Column(String(40), default="Git push")
+    status = Column(String(30), default="Ready") # Ready, Building, Failed
+    duration_ms = Column(Integer, default=0)
+    logs = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 class TunnelConfig(Base):
     __tablename__ = "tunnels"

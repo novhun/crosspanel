@@ -296,11 +296,12 @@ class PackageManagerService:
             return -1, "", str(e)
 
     @staticmethod
-    async def run_exec(cmd_list: List[str], cwd: Optional[str] = None, timeout: float = 180.0) -> Dict[str, Any]:
+    async def run_exec(cmd_list: List[str], cwd: Optional[str] = None, timeout: float = 180.0, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd_list,
                 cwd=cwd,
+                env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

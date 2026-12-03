@@ -1,5 +1,15 @@
 import { apiClient } from "./client";
-import { CatalogAppStatus, DeployedApp, DeployTemplate, GitDeployPayload } from "@/types/deploy.types";
+import type {
+  CatalogAppStatus,
+  DeployedApp,
+  DeploymentHistoryRecord,
+  DeployProjectSettingsPayload,
+  DeployTemplate,
+  DeployVariableItem,
+  GitDeployPayload,
+} from "@/types/deploy.types";
+
+const BASE_URL = (import.meta.env["VITE_API_URL"] as string) || "/api";
 
 export interface DeployInstallResponse {
   success: boolean;
@@ -12,12 +22,34 @@ export interface DeployInstallResponse {
   app?: DeployedApp;
 }
 
+export interface DeployExecutionResponse {
+  success: boolean;
+  task_id?: string;
+  message: string;
+  log?: string;
+  logs?: string;
+  record?: DeploymentHistoryRecord;
+  app?: DeployedApp;
+}
+
 export const deployApi = {
   getTemplates: () => apiClient.get<DeployTemplate[]>("/deploy/templates"),
 
   getCatalog: () => apiClient.get<CatalogAppStatus[]>("/deploy/catalog"),
 
   getApps: () => apiClient.get<DeployedApp[]>("/deploy/apps"),
+
+  getApp: (appId: number) =>
+    apiClient.get<{
+      app: DeployedApp;
+      settings: DeployProjectSettingsPayload;
+      history: DeploymentHistoryRecord[];
+    }>(`/deploy/apps/${appId}`),
+
+  getHistory: (appId?: number, limit = 50) => {
+    const qs = appId !== undefined ? `?app_id=${appId}&limit=${limit}` : `?limit=${limit}`;
+    return apiClient.get<DeploymentHistoryRecord[]>(`/deploy/history${qs}`);
+  },
 
   installApp: (payload: {
     app_name: string;
@@ -36,20 +68,81 @@ export const deployApi = {
     port: number;
     mode?: "native" | "docker";
     env_vars?: Record<string, string>;
-  }) => apiClient.post<{ success: boolean; app: DeployedApp; mode?: string; message?: string }>("/deploy/one-click", payload, { timeoutMs: 300000 }),
+  }) =>
+    apiClient.post<{ success: boolean; app: DeployedApp; mode?: string; message?: string }>(
+      "/deploy/one-click",
+      payload,
+      { timeoutMs: 300000 }
+    ),
 
   deployCustomCompose: (payload: { name: string; compose_yaml: string }) =>
-    apiClient.post<{ success: boolean; message: string; app_id?: number }>("/deploy/custom-compose", payload, { timeoutMs: 300000 }),
+    apiClient.post<{ success: boolean; message: string; app_id?: number }>(
+      "/deploy/custom-compose",
+      payload,
+      { timeoutMs: 300000 }
+    ),
 
-  deployGit: (payload: GitDeployPayload & { mode?: "native" | "docker" }) =>
-    apiClient.post<{ success: boolean; message: string; log?: string }>("/deploy/git", payload, { timeoutMs: 180000 }),
+  deployGit: (payload: GitDeployPayload) =>
+    apiClient.post<DeployExecutionResponse>("/deploy/git", payload, { timeoutMs: 180000 }),
+
+  deployZip: async (formData: FormData): Promise<DeployExecutionResponse> => {
+    const token = typeof window !== "undefined" ? localStorage.getItem("cp_token") : null;
+    const response = await fetch(`${BASE_URL}/deploy/upload-zip`, {
+      method: "POST",
+      ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+      body: formData,
+    });
+    if (!response.ok) {
+      let detail = `Upload deploy failed (${response.status})`;
+      try {
+        const body = await response.json();
+        detail = body?.detail || detail;
+      } catch {
+        // Keep HTTP fallback
+      }
+      throw new Error(detail);
+    }
+    return (await response.json()) as DeployExecutionResponse;
+  },
+
+  redeployApp: (appId: number) =>
+    apiClient.post<DeployExecutionResponse>(`/deploy/apps/${appId}/redeploy`, undefined, {
+      timeoutMs: 300000,
+    }),
+
+  rotateWebhook: (appId: number) =>
+    apiClient.post<{ success: boolean; webhook_token: string; webhook_url: string }>(
+      `/deploy/apps/${appId}/rotate-webhook`
+    ),
+
+  updateSettings: (appId: number, payload: Partial<Omit<DeployProjectSettingsPayload, "port">> & { port?: number }) =>
+    apiClient.put<{
+      success: boolean;
+      message: string;
+      app: DeployedApp;
+      settings: DeployProjectSettingsPayload;
+    }>(`/deploy/apps/${appId}/settings`, payload),
+
+  updateEnv: (appId: number, variables: DeployVariableItem[]) =>
+    apiClient.put<{
+      success: boolean;
+      message: string;
+      settings: DeployProjectSettingsPayload;
+    }>(`/deploy/apps/${appId}/env`, { variables }),
 
   controlApp: (appId: number, action: "start" | "stop" | "restart") =>
-    apiClient.post<{ success: boolean; message?: string; requires_terminal?: boolean; command?: string }>(`/deploy/apps/${appId}/${action}`, undefined, { timeoutMs: 120000 }),
+    apiClient.post<{
+      success: boolean;
+      message?: string;
+      requires_terminal?: boolean;
+      command?: string;
+    }>(`/deploy/apps/${appId}/${action}`, undefined, { timeoutMs: 120000 }),
 
   deleteApp: (appId: number) =>
-    apiClient.delete<{ success: boolean; message: string }>(`/deploy/apps/${appId}`, { timeoutMs: 180000 }),
+    apiClient.delete<{ success: boolean; message: string }>(`/deploy/apps/${appId}`, {
+      timeoutMs: 180000,
+    }),
 
-  getAppLogs: (appId: number, lines = 100) =>
+  getAppLogs: (appId: number, lines = 120) =>
     apiClient.get<{ logs: string }>(`/deploy/apps/${appId}/logs?lines=${lines}`),
 };

@@ -1,5 +1,4 @@
-// Demo-only deployment data and helpers for the Deployments page.
-// Nothing here connects to a real Git provider, builder, or host.
+// Deployment types, runtimes, filter helpers, and isolated test-mode fixtures.
 
 export type DeployStatus = "Ready" | "Building" | "Failed";
 export type DeployMethod = "Git push" | "Upload ZIP" | "Webhook";
@@ -17,6 +16,10 @@ export type DeployProject = {
   status: DeployStatus;
   lastDeploy: string;
   builds: number;
+  mode?: "native" | "docker";
+  lastCommit?: string;
+  webhookUrl?: string;
+  webhookToken?: string;
 };
 
 export const demoProjects: DeployProject[] = [
