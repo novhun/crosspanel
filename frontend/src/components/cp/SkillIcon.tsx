@@ -88,6 +88,9 @@ const LOCAL_ICON_MAP: Record<string, string> = {
 
 const CLOUD_BRAND_MAP: Record<string, { slug: string; color: string; domain: string }> = {
   ngrok: { slug: "ngrok", color: "1F1E37", domain: "ngrok.com" },
+  frp: { slug: "FastReverseProxy", color: "06B6D4", domain: "gofrp.org" },
+  frps: { slug: "FastReverseProxy", color: "06B6D4", domain: "gofrp.org" },
+  frpc: { slug: "FastReverseProxy", color: "06B6D4", domain: "gofrp.org" },
   digitalocean: { slug: "digitalocean", color: "0080FF", domain: "digitalocean.com" },
   hetzner: { slug: "hetzner", color: "D50C2D", domain: "hetzner.com" },
   vultr: { slug: "vultr", color: "007BFC", domain: "vultr.com" },

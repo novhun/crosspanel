@@ -78,7 +78,7 @@ class TunnelConfig(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), nullable=False)
-    tunnel_type = Column(String(50), default="cloudflare") # cloudflare, ngrok
+    tunnel_type = Column(String(50), default="cloudflare") # cloudflare, ngrok, frp
     local_port = Column(Integer, nullable=False)
     local_host = Column(String(120), nullable=True, default="127.0.0.1")
     protocol = Column(String(20), nullable=True, default="HTTP") # HTTP, HTTPS
@@ -91,6 +91,17 @@ class TunnelConfig(Base):
     cloud_dns_record_id = Column(String(120), nullable=True)
     auth_token = Column(Text, nullable=True)
     custom_domain = Column(String(255), nullable=True)
+    frp_admin_id = Column(Integer, nullable=True)
+    frp_server_addr = Column(String(255), nullable=True)
+    frp_server_port = Column(Integer, nullable=True, default=7000)
+    frp_protocol = Column(String(20), nullable=True, default="http") # http, https, tcp, udp, stcp, xtcp
+    frp_remote_port = Column(Integer, nullable=True)
+    frp_subdomain = Column(String(120), nullable=True)
+    frp_secret_key = Column(String(120), nullable=True)
+    frp_use_encryption = Column(Boolean, nullable=True, default=True)
+    frp_use_compression = Column(Boolean, nullable=True, default=True)
+    frp_web_port = Column(Integer, nullable=True)
+    frp_custom_toml = Column(Text, nullable=True)
     execution_mode = Column(String(20), nullable=True, default="native") # native, docker
     https_enabled = Column(Boolean, nullable=True, default=True)
     websocket = Column(Boolean, nullable=True, default=True)
@@ -100,6 +111,33 @@ class TunnelConfig(Base):
     remote_url = Column(String(255), nullable=True)
     status = Column(String(50), default="inactive") # active, inactive, error
     pid = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class FrpAdminConfig(Base):
+    __tablename__ = "frp_admins"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    role = Column(String(20), nullable=True, default="local") # local (hosted frps daemon), remote (external frps Admin API)
+    connect_mode = Column(String(30), nullable=True, default="manual") # auto_cloud, manual
+    cloud_connection_id = Column(Integer, nullable=True)
+    server_addr = Column(String(255), nullable=True, default="0.0.0.0")
+    bind_port = Column(Integer, nullable=True, default=7000)
+    vhost_http_port = Column(Integer, nullable=True, default=8080)
+    vhost_https_port = Column(Integer, nullable=True, default=8443)
+    subdomain_host = Column(String(255), nullable=True, default="")
+    allow_ports = Column(String(255), nullable=True, default="")
+    auth_token = Column(Text, nullable=True, default="")
+    dashboard_url = Column(String(255), nullable=True, default="")
+    dashboard_port = Column(Integer, nullable=True, default=7500)
+    dashboard_user = Column(String(100), nullable=True, default="admin")
+    dashboard_password = Column(String(255), nullable=True, default="admin")
+    execution_mode = Column(String(20), nullable=True, default="native") # native, docker
+    custom_toml = Column(Text, nullable=True, default="")
+    status = Column(String(50), nullable=True, default="inactive") # active, inactive, error
+    pid = Column(Integer, nullable=True)
+    last_error = Column(Text, nullable=True, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class FirewallRule(Base):

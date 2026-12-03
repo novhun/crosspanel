@@ -56,4 +56,28 @@ describe("Tunnel previews", () => {
     expect(screen.getAllByRole("article")).toHaveLength(1);
     expect(screen.getByRole("article", { name: "app.crosspanel.dev tunnel" })).toBeInTheDocument();
   });
+  it("creates an FRP Client tunnel cleanly in Manual mode", () => {
+    render(<TunnelsWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "New Tunnel" }));
+    fireEvent.change(screen.getByLabelText("Provider"), { target: { value: "FRP" } });
+    fireEvent.change(screen.getByLabelText("FRP Server address"), { target: { value: "frp.example.com" } });
+    fireEvent.change(screen.getByLabelText("FRP Server port"), { target: { value: "7000" } });
+    fireEvent.change(screen.getByLabelText("FRP Proxy protocol"), { target: { value: "tcp" } });
+    fireEvent.change(screen.getByLabelText("FRP Remote port"), { target: { value: "6022" } });
+    fireEvent.change(screen.getByLabelText("Tunnel name"), { target: { value: "ssh-frp" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create & Connect" }));
+    expect(screen.getByRole("article", { name: "tcp://frp.example.com:6022 tunnel" })).toHaveTextContent("FRP");
+  });
+  it("switches to FRP Manager (Admin & Client) tab and adds an FRP Admin server", () => {
+    render(<TunnelsWorkspace />);
+    const frpTab = screen.getByRole("tab", { name: /FRP Manager/i });
+    fireEvent.mouseDown(frpTab, { button: 0, ctrlKey: false });
+    fireEvent.click(frpTab);
+    expect(screen.getByText(/Primary Local frps/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Host Local frps Server/i }));
+    fireEvent.change(screen.getByLabelText("FRP Admin name"), { target: { value: "Edge EU frps" } });
+    fireEvent.change(screen.getByLabelText("FRP Bind port"), { target: { value: "7100" } });
+    fireEvent.click(screen.getByRole("button", { name: /Create & Start frps/i }));
+    expect(screen.getByRole("article", { name: "Edge EU frps frp admin" })).toHaveTextContent("Bind 0.0.0.0:7100");
+  });
 });

@@ -20,6 +20,7 @@ import {
   RefreshCw,
   RotateCw,
   Search,
+  Server,
   Settings2,
   Sparkles,
   Square,
@@ -31,21 +32,24 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { AppVersionActions } from "./AppVersionActions";
+import { FrpManagerPanel, sampleFrpAdmins } from "./FrpManagerPanel";
 import { SkillIcon } from "./SkillIcon";
 import { PageHeader, Pill, inputCls } from "./ui";
 import {
+  buildFrpcTomlPreview,
   initialTunnels,
   tunnelDefaults,
   validateTunnel,
   type ConnectMode,
   type ExecutionMode,
-  type ManualMethod,
+  type FrpProtocol,
   type Provider,
   type Tunnel,
   type TunnelDraft,
 } from "./tunnel-data";
 import { tunnelApi } from "@/api/tunnel.api";
 import type {
+  FrpAdminRecord,
   TunnelClientInfo,
   TunnelCloudProfile,
   TunnelCloudResourcesResponse,
@@ -55,14 +59,91 @@ import type {
 import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
 
 const isTestMode = import.meta.env.MODE === "test";
-const providers: Provider[] = ["Cloudflare", "Ngrok"];
+const providers: Provider[] = ["Cloudflare", "Ngrok", "FRP"];
+
+type InstallClientKey = "Cloudflare" | "Ngrok" | "frps" | "frpc";
+const installEntries: Array<{
+  key: InstallClientKey;
+  apiKey: "cloudflare" | "ngrok" | "frps" | "frpc";
+  title: string;
+  binary: string;
+  icon: string;
+  roleLabel: string;
+  desc: string;
+  versions: string[];
+  onConfigureProvider: Provider;
+  preferredRole?: "admin" | "client";
+}> = [
+  {
+    key: "Cloudflare",
+    apiKey: "cloudflare",
+    title: "Cloudflare",
+    binary: "cloudflared",
+    icon: "cloudflared",
+    roleLabel: "Zero Trust Tunnel",
+    desc: "Supports Auto Cloud Connect (Named Tunnel + DNS CNAME) and Manual Token / Quick Tunnel.",
+    versions: ["latest", "2024.10.0", "2024.9.1"],
+    onConfigureProvider: "Cloudflare",
+  },
+  {
+    key: "Ngrok",
+    apiKey: "ngrok",
+    title: "Ngrok",
+    binary: "ngrok",
+    icon: "ngrok",
+    roleLabel: "Edge Ingress",
+    desc: "Supports Auto Cloud Connect (Ngrok REST API + Reserved Domains) and Manual Authtoken / Quick HTTP.",
+    versions: ["latest", "3.16.0", "3.15.0"],
+    onConfigureProvider: "Ngrok",
+  },
+  {
+    key: "frps",
+    apiKey: "frps",
+    title: "FRP Server (Admin)",
+    binary: "frps",
+    icon: "frps",
+    roleLabel: "Server & Admin Dashboard",
+    desc: "Host your own Fast Reverse Proxy server with built-in HTTP Admin Dashboard on port 7500.",
+    versions: ["latest", "0.61.1", "0.60.0"],
+    onConfigureProvider: "FRP",
+    preferredRole: "admin",
+  },
+  {
+    key: "frpc",
+    apiKey: "frpc",
+    title: "FRP Client",
+    binary: "frpc",
+    icon: "frpc",
+    roleLabel: "Client Proxy Agent",
+    desc: "Expose local TCP, UDP, HTTP, HTTPS, STCP, or XTCP ports to any FRP Server (Auto or Manual).",
+    versions: ["latest", "0.61.1", "0.60.0"],
+    onConfigureProvider: "FRP",
+    preferredRole: "client",
+  },
+];
 
 function displayDomain(record: TunnelRecord): string {
   if (record.custom_domain) return record.custom_domain;
+  if (record.tunnel_type.toLowerCase() === "frp") {
+    return record.remote_url || record.name;
+  }
   if (record.remote_url) {
     return record.remote_url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
   }
   return record.name;
+}
+
+function providerFromType(t: string): Provider {
+  const low = (t || "cloudflare").toLowerCase();
+  if (low === "ngrok") return "Ngrok";
+  if (low === "frp") return "FRP";
+  return "Cloudflare";
+}
+
+function apiTypeFromProvider(p: Provider): "cloudflare" | "ngrok" | "frp" {
+  if (p === "Ngrok") return "ngrok";
+  if (p === "FRP") return "frp";
+  return "cloudflare";
 }
 
 function mapApiTunnel(t: TunnelRecord, idx: number): Tunnel {
@@ -74,7 +155,7 @@ function mapApiTunnel(t: TunnelRecord, idx: number): Tunnel {
     remoteUrl: t.remote_url || "",
     host: t.local_host || "127.0.0.1",
     port: String(t.local_port || 8000),
-    provider: t.tunnel_type.toLowerCase() === "ngrok" ? "Ngrok" : "Cloudflare",
+    provider: providerFromType(t.tunnel_type),
     running,
     status: t.status,
     protocol: (t.protocol || "HTTP").toUpperCase() === "HTTPS" ? "HTTPS" : "HTTP",
@@ -92,6 +173,18 @@ function mapApiTunnel(t: TunnelRecord, idx: number): Tunnel {
     authToken: "",
     hasAuthToken: Boolean(t.has_auth_token),
     maskedAuthToken: t.masked_auth_token || "",
+    frpAdminId: t.frp_admin_id ?? null,
+    frpAdminName: t.frp_admin_name ?? null,
+    frpServerAddr: t.frp_server_addr || "",
+    frpServerPort: String(t.frp_server_port || 7000),
+    frpProtocol: (t.frp_protocol || "tcp") as FrpProtocol,
+    frpRemotePort: t.frp_remote_port ? String(t.frp_remote_port) : "",
+    frpSubdomain: t.frp_subdomain || "",
+    frpSecretKey: "",
+    frpUseEncryption: t.frp_use_encryption !== undefined ? Boolean(t.frp_use_encryption) : true,
+    frpUseCompression: t.frp_use_compression !== undefined ? Boolean(t.frp_use_compression) : true,
+    frpCustomToml: t.frp_custom_toml || "",
+    generatedToml: t.generated_toml || "",
     executionMode: t.execution_mode === "docker" ? "docker" : "native",
     lastError: t.last_error || "",
   };
@@ -99,11 +192,24 @@ function mapApiTunnel(t: TunnelRecord, idx: number): Tunnel {
 
 export function TunnelsWorkspace() {
   const [tunnels, setTunnels] = useState<Tunnel[]>(isTestMode ? initialTunnels : []);
-  const [installed, setInstalled] = useState<Record<Provider, boolean>>({ Cloudflare: true, Ngrok: false });
-  const [versions, setVersions] = useState<Record<Provider, string>>({ Cloudflare: "2024.10.0", Ngrok: "3.16.0" });
-  const [clientDetails, setClientDetails] = useState<Record<Provider, TunnelClientInfo | null>>({
+  const [frpAdmins, setFrpAdmins] = useState<FrpAdminRecord[]>(isTestMode ? sampleFrpAdmins : []);
+  const [installed, setInstalled] = useState<Record<InstallClientKey, boolean>>({
+    Cloudflare: true,
+    Ngrok: false,
+    frps: false,
+    frpc: false,
+  });
+  const [versions, setVersions] = useState<Record<InstallClientKey, string>>({
+    Cloudflare: "2024.10.0",
+    Ngrok: "3.16.0",
+    frps: "0.61.1",
+    frpc: "0.61.1",
+  });
+  const [clientDetails, setClientDetails] = useState<Record<InstallClientKey, TunnelClientInfo | null>>({
     Cloudflare: null,
     Ngrok: null,
+    frps: null,
+    frpc: null,
   });
   const [dockerAvailable, setDockerAvailable] = useState(false);
   const [cloudProfiles, setCloudProfiles] = useState<TunnelCloudProfile[]>([]);
@@ -135,18 +241,23 @@ export function TunnelsWorkspace() {
   const [cloudResError, setCloudResError] = useState("");
   const [showQuickCloud, setShowQuickCloud] = useState(false);
   const [quickCloudName, setQuickCloudName] = useState("");
+  const [quickCloudBaseUrl, setQuickCloudBaseUrl] = useState("");
   const [quickCloudToken, setQuickCloudToken] = useState("");
   const [quickCloudAuthtoken, setQuickCloudAuthtoken] = useState("");
+  const [quickCloudFrpAddr, setQuickCloudFrpAddr] = useState("");
+  const [quickCloudFrpBindPort, setQuickCloudFrpBindPort] = useState("7000");
+  const [quickCloudFrpToken, setQuickCloudFrpToken] = useState("");
   const [quickCloudSaving, setQuickCloudSaving] = useState(false);
 
   const loadAll = async (silent = false) => {
     if (isTestMode) return;
     try {
-      const [listRes, clientsRes, profilesRes, targetsRes] = await Promise.allSettled([
+      const [listRes, clientsRes, profilesRes, targetsRes, frpAdminsRes] = await Promise.allSettled([
         tunnelApi.list(),
         tunnelApi.getClients(),
         tunnelApi.getCloudProfiles(),
         tunnelApi.getTargets(),
+        tunnelApi.listFrpAdmins(),
       ]);
 
       if (listRes.status === "fulfilled" && Array.isArray(listRes.value)) {
@@ -161,14 +272,20 @@ export function TunnelsWorkspace() {
         setInstalled({
           Cloudflare: Boolean(c.cloudflare?.installed),
           Ngrok: Boolean(c.ngrok?.installed),
+          frps: Boolean(c.frps?.installed),
+          frpc: Boolean(c.frpc?.installed),
         });
         setVersions({
           Cloudflare: c.cloudflare?.version || (c.cloudflare?.installed ? "installed" : "not installed"),
           Ngrok: c.ngrok?.version || (c.ngrok?.installed ? "installed" : "not installed"),
+          frps: c.frps?.version || (c.frps?.installed ? "installed" : "not installed"),
+          frpc: c.frpc?.version || (c.frpc?.installed ? "installed" : "not installed"),
         });
         setClientDetails({
           Cloudflare: c.cloudflare || null,
           Ngrok: c.ngrok || null,
+          frps: c.frps || null,
+          frpc: c.frpc || null,
         });
         setDockerAvailable(Boolean(clientsRes.value.docker_available));
         const osKey = clientsRes.value.os_type;
@@ -183,6 +300,10 @@ export function TunnelsWorkspace() {
 
       if (targetsRes.status === "fulfilled" && Array.isArray(targetsRes.value?.targets)) {
         setLocalTargets(targetsRes.value.targets);
+      }
+
+      if (frpAdminsRes.status === "fulfilled" && Array.isArray(frpAdminsRes.value?.admins)) {
+        setFrpAdmins(frpAdminsRes.value.admins);
       }
     } catch {
       if (!silent) setIsLive(false);
@@ -203,7 +324,7 @@ export function TunnelsWorkspace() {
   }
 
   const matchingCloudProfiles = (provider: Provider) => {
-    const targetProv = provider === "Cloudflare" ? "cloudflare" : "ngrok";
+    const targetProv = apiTypeFromProvider(provider);
     return cloudProfiles.filter((p) => p.provider.toLowerCase() === targetProv);
   };
 
@@ -221,6 +342,15 @@ export function TunnelsWorkspace() {
           const nextZoneId = cur.cloudZoneId || res.zones?.[0]?.id || "";
           return { ...cur, cloudAccountId: nextAccountId, cloudZoneId: nextZoneId };
         });
+      } else if (res.provider === "frp") {
+        setForm((cur) => {
+          if (!cur) return cur;
+          return {
+            ...cur,
+            frpServerAddr: res.server_addr || cur.frpServerAddr || "127.0.0.1",
+            frpServerPort: res.bind_port ? String(res.bind_port) : cur.frpServerPort,
+          };
+        });
       }
     } catch (err: any) {
       setCloudResources(null);
@@ -230,14 +360,23 @@ export function TunnelsWorkspace() {
     }
   };
 
-  function openForm(tunnel?: Tunnel, provider: Provider = "Cloudflare", preferredConnectMode?: ConnectMode) {
+  function openForm(
+    tunnel?: Tunnel,
+    provider: Provider = "Cloudflare",
+    preferredConnectMode?: ConnectMode,
+    presetFrpAdminId?: number | null
+  ) {
     setEditing(tunnel?.id);
     setCloudResources(null);
     setCloudResError("");
     setShowQuickCloud(false);
     setQuickCloudName("");
+    setQuickCloudBaseUrl("");
     setQuickCloudToken("");
     setQuickCloudAuthtoken("");
+    setQuickCloudFrpAddr("");
+    setQuickCloudFrpBindPort("7000");
+    setQuickCloudFrpToken("");
 
     if (tunnel) {
       setForm({ ...tunnel, authToken: "" });
@@ -247,15 +386,25 @@ export function TunnelsWorkspace() {
     } else {
       const matching = matchingCloudProfiles(provider);
       const preferredConn = matching.find((p) => p.status === "connected") || matching[0] || null;
+      const firstFrpAdmin =
+        presetFrpAdminId ?? (provider === "FRP" ? frpAdmins[0]?.id ?? null : null);
       const initialConnect: ConnectMode =
-        preferredConnectMode ?? (!isTestMode && preferredConn ? "auto_cloud" : "manual");
+        preferredConnectMode ??
+        (!isTestMode && (preferredConn || (provider === "FRP" && firstFrpAdmin)) ? "auto_cloud" : "manual");
+      const matchedAdm = firstFrpAdmin ? frpAdmins.find((a) => a.id === firstFrpAdmin) : undefined;
       setForm({
         ...tunnelDefaults,
         provider,
         connectMode: initialConnect,
         cloudConnectionId: initialConnect === "auto_cloud" ? (preferredConn?.id ?? null) : null,
+        frpAdminId: provider === "FRP" && initialConnect === "auto_cloud" ? firstFrpAdmin : null,
+        frpServerAddr:
+          matchedAdm && matchedAdm.server_addr !== "0.0.0.0"
+            ? matchedAdm.server_addr
+            : "127.0.0.1",
+        frpServerPort: matchedAdm ? String(matchedAdm.bind_port || 7000) : "7000",
       });
-      if (!isTestMode && initialConnect === "auto_cloud" && preferredConn?.id) {
+      if (!isTestMode && initialConnect === "auto_cloud" && preferredConn?.id && !firstFrpAdmin) {
         discoverResourcesFor(preferredConn.id);
       }
     }
@@ -264,8 +413,8 @@ export function TunnelsWorkspace() {
 
   async function handleQuickConnectCloud() {
     if (!form) return;
-    const prov = form.provider === "Ngrok" ? "ngrok" : "cloudflare";
-    if (!quickCloudToken.trim()) {
+    const prov = apiTypeFromProvider(form.provider);
+    if (!quickCloudToken.trim() && prov !== "frp") {
       setCloudResError(`Enter your ${form.provider} API Token first.`);
       return;
     }
@@ -273,15 +422,27 @@ export function TunnelsWorkspace() {
     setCloudResError("");
     try {
       const res = await tunnelApi.quickConnectCloud({
-        name: quickCloudName.trim() || (prov === "cloudflare" ? "Cloudflare API v4" : "Ngrok API"),
+        name:
+          quickCloudName.trim() ||
+          (prov === "cloudflare"
+            ? "Cloudflare API v4"
+            : prov === "ngrok"
+            ? "Ngrok API"
+            : "FRP Server Admin API (frps)"),
         provider: prov,
         api_token: quickCloudToken.trim(),
+        ...(quickCloudBaseUrl.trim() ? { base_url: quickCloudBaseUrl.trim() } : {}),
         ...(quickCloudAuthtoken.trim() ? { authtoken: quickCloudAuthtoken.trim() } : {}),
+        ...(prov === "frp" && quickCloudFrpAddr.trim() ? { frp_server_addr: quickCloudFrpAddr.trim() } : {}),
+        ...(prov === "frp" && quickCloudFrpBindPort ? { frp_bind_port: Number(quickCloudFrpBindPort) } : {}),
+        ...(prov === "frp" && quickCloudFrpToken.trim() ? { frp_token: quickCloudFrpToken.trim() } : {}),
       });
       await loadAll(true);
       broadcastSync("cloud", "quick_connect");
       if (res.connection?.id) {
-        setForm((cur) => (cur ? { ...cur, connectMode: "auto_cloud", cloudConnectionId: res.connection!.id } : cur));
+        setForm((cur) =>
+          cur ? { ...cur, connectMode: "auto_cloud", cloudConnectionId: res.connection!.id, frpAdminId: null } : cur
+        );
         if (res.success) {
           toast.success(`${res.connection.name} verified and linked!`);
           setShowQuickCloud(false);
@@ -289,7 +450,7 @@ export function TunnelsWorkspace() {
           setQuickCloudAuthtoken("");
           await discoverResourcesFor(res.connection.id);
         } else {
-          setCloudResError(res.error || "API profile saved, but verification failed. Check token permissions.");
+          setCloudResError(res.error || "API profile saved, but verification failed. Check credentials/URL.");
         }
       }
     } catch (err: any) {
@@ -350,9 +511,14 @@ export function TunnelsWorkspace() {
     }
   }
 
+  const isClientInstalled = (provider: Provider): boolean => {
+    if (provider === "FRP") return installed.frpc;
+    return installed[provider];
+  };
+
   const visible = tunnels.filter(
     (tunnel) =>
-      `${tunnel.domain} ${tunnel.name || ""} ${tunnel.host} ${tunnel.port} ${tunnel.cloudConnectionName || ""}`
+      `${tunnel.domain} ${tunnel.name || ""} ${tunnel.host} ${tunnel.port} ${tunnel.cloudConnectionName || ""} ${tunnel.frpAdminName || ""}`
         .toLowerCase()
         .includes(query.trim().toLowerCase()) &&
       (providerFilter === "All providers" || tunnel.provider === providerFilter) &&
@@ -360,15 +526,17 @@ export function TunnelsWorkspace() {
       (connectFilter === "All" || (tunnel.connectMode ?? "manual") === connectFilter)
   );
 
+  const frpTunnels = tunnels.filter((t) => t.provider === "FRP");
   const autoCloudCount = tunnels.filter((t) => t.connectMode === "auto_cloud").length;
   const manualCount = tunnels.length - autoCloudCount;
   const tunnelCloudProfiles = cloudProfiles.filter((p) => p.tunnel_supported);
+  const installedCount = (["Cloudflare", "Ngrok", "frpc"] as InstallClientKey[]).filter((k) => installed[k]).length;
 
   return (
     <>
       <PageHeader
         title="Network Tunnels"
-        desc="Cloudflare & Ngrok · Auto Cloud Connect API or Manual Connect"
+        desc="Cloudflare, Ngrok & FRP Manager (Admin frps + Client frpc) · Auto Cloud Connect or Manual Connect"
         action={
           <div className="flex flex-wrap items-center gap-2.5">
             {!isTestMode && <Pill tone="success">● Real-Time Sync</Pill>}
@@ -406,11 +574,11 @@ export function TunnelsWorkspace() {
             detail: "Auto Cloud / Manual",
           },
           {
-            label: "Installed clients",
-            value: `${providers.filter((p) => installed[p]).length} / 2`,
-            icon: Cloud,
+            label: "FRP Admins & Clients",
+            value: `${frpAdmins.filter((a) => a.running).length}/${frpAdmins.length} · ${installedCount}/3`,
+            icon: Server,
             tone: "text-cyan",
-            detail: dockerAvailable ? "Native & Docker ready" : "Tunnel providers",
+            detail: dockerAvailable ? "frps Admins · Docker ready" : "frps Admins · Clients",
           },
         ].map((stat) => (
           <div key={stat.label}>
@@ -425,10 +593,14 @@ export function TunnelsWorkspace() {
       </div>
 
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="mb-5 h-auto w-full justify-start gap-1 rounded-none border-b border-border bg-transparent p-0 pb-2">
+        <TabsList className="mb-5 h-auto w-full flex-wrap justify-start gap-1 rounded-none border-b border-border bg-transparent p-0 pb-2">
           <TabsTrigger value="configuration" className="gap-2">
             <Network className="size-4" />
             Tunnels
+          </TabsTrigger>
+          <TabsTrigger value="frp" className="gap-2">
+            <Server className="size-4" />
+            FRP Manager (Admin &amp; Client)
           </TabsTrigger>
           <TabsTrigger value="installation" className="gap-2">
             <Download className="size-4" />
@@ -454,16 +626,17 @@ export function TunnelsWorkspace() {
                       key={p.id}
                       className="inline-flex items-center gap-1.5 rounded-full border border-border bg-secondary px-2.5 py-0.5 text-[11px]"
                     >
-                      <SkillIcon name={p.provider === "cloudflare" ? "cloudflared" : "ngrok"} size={13} />
+                      <SkillIcon
+                        name={p.provider === "cloudflare" ? "cloudflared" : p.provider === "frp" ? "frp" : "ngrok"}
+                        size={13}
+                      />
                       <span className="font-medium">{p.name}</span>
-                      <span className={p.status === "connected" ? "text-success" : "text-warning"}>
-                        ({p.status})
-                      </span>
+                      <span className={p.status === "connected" ? "text-success" : "text-warning"}>({p.status})</span>
                     </span>
                   ))
                 ) : (
                   <span className="text-muted-foreground">
-                    No Cloudflare or Ngrok API profile linked yet — add one in Cloud Hub or use Quick Connect inside New Tunnel.
+                    No Cloudflare, Ngrok, or FRP API profile linked yet — add one in Cloud Hub or Quick Connect inside New Tunnel.
                   </span>
                 )}
               </div>
@@ -478,9 +651,9 @@ export function TunnelsWorkspace() {
                   <PlugZap className="size-3.5" />
                   Auto Cloud Connect
                 </Button>
-                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => openForm(undefined, "Cloudflare", "manual")}>
-                  <KeyRound className="size-3.5" />
-                  Manual Connect
+                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => openForm(undefined, "FRP", "manual")}>
+                  <Server className="size-3.5" />
+                  FRP Client
                 </Button>
               </div>
             </div>
@@ -502,7 +675,7 @@ export function TunnelsWorkspace() {
               <input
                 aria-label="Search tunnels"
                 className={`${inputCls} pl-9`}
-                placeholder="Search domain, local service or Cloud profile…"
+                placeholder="Search domain, local service, FRP server or Cloud profile…"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -543,7 +716,7 @@ export function TunnelsWorkspace() {
             {visible.map((tunnel) => {
               const isBusy = busyTunnelId === tunnel.id;
               const canStartDocker = tunnel.executionMode === "docker" && dockerAvailable;
-              const clientMissing = !installed[tunnel.provider] && !canStartDocker;
+              const clientMissing = !isClientInstalled(tunnel.provider) && !canStartDocker;
               return (
                 <article
                   key={tunnel.id}
@@ -553,28 +726,47 @@ export function TunnelsWorkspace() {
                   <div className="flex items-start gap-3">
                     <div
                       className={`grid size-10 shrink-0 place-items-center rounded-lg ${
-                        tunnel.provider === "Cloudflare" ? "bg-warning/10 text-warning" : "bg-primary/15 text-cyan"
+                        tunnel.provider === "Cloudflare"
+                          ? "bg-warning/10 text-warning"
+                          : tunnel.provider === "FRP"
+                          ? "bg-cyan/10 text-cyan"
+                          : "bg-primary/15 text-cyan"
                       }`}
                     >
                       <SkillIcon
-                        name={tunnel.provider === "Cloudflare" ? "cloudflared" : "ngrok"}
+                        name={
+                          tunnel.provider === "Cloudflare"
+                            ? "cloudflared"
+                            : tunnel.provider === "FRP"
+                            ? "frpc"
+                            : "ngrok"
+                        }
                         size={24}
-                        fallbackIcon={tunnel.provider === "Cloudflare" ? Cloud : Globe}
+                        fallbackIcon={tunnel.provider === "Cloudflare" ? Cloud : tunnel.provider === "FRP" ? Server : Globe}
                       />
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="break-all text-sm font-semibold">{tunnel.domain}</h3>
+                        {tunnel.provider === "FRP" && (
+                          <Pill tone="primary">{(tunnel.frpProtocol || "tcp").toUpperCase()}</Pill>
+                        )}
                         <Pill tone={tunnel.connectMode === "auto_cloud" ? "primary" : "muted"}>
                           {tunnel.connectMode === "auto_cloud"
-                            ? `Auto · ${tunnel.cloudConnectionName || "Cloud Connect"}`
+                            ? `Auto · ${tunnel.frpAdminName || tunnel.cloudConnectionName || "Cloud Connect"}`
                             : tunnel.manualMode === "token"
                             ? "Manual · Token"
+                            : tunnel.provider === "FRP"
+                            ? "Manual · frpc"
                             : "Manual · Quick"}
                         </Pill>
                       </div>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        {tunnel.provider} · {tunnel.executionMode === "docker" ? "Docker Container" : "Native OS"}
+                        {tunnel.provider}
+                        {tunnel.provider === "FRP" && tunnel.frpServerAddr
+                          ? ` (${tunnel.frpServerAddr}:${tunnel.frpServerPort || 7000})`
+                          : ""}{" "}
+                        · {tunnel.executionMode === "docker" ? "Docker Container" : "Native OS"}
                       </p>
                     </div>
                     <Pill tone={tunnel.running ? "success" : tunnel.status === "error" ? "warning" : "muted"}>
@@ -594,7 +786,7 @@ export function TunnelsWorkspace() {
                     {tunnel.remoteUrl ? (
                       <div className="flex items-center gap-1.5">
                         <a
-                          href={tunnel.remoteUrl}
+                          href={tunnel.remoteUrl.startsWith("http") ? tunnel.remoteUrl : undefined}
                           target="_blank"
                           rel="noreferrer"
                           className="max-w-[180px] truncate font-mono text-xs text-success hover:underline"
@@ -679,7 +871,7 @@ export function TunnelsWorkspace() {
                   {clientMissing && (
                     <Button size="sm" variant="ghost" className="mt-3" onClick={() => setTab("installation")}>
                       <Download />
-                      Install {tunnel.provider} client
+                      Install {tunnel.provider === "FRP" ? "FRP Client (frpc)" : `${tunnel.provider} client`}
                     </Button>
                   )}
                 </article>
@@ -709,9 +901,32 @@ export function TunnelsWorkspace() {
           )}
         </TabsContent>
 
+        <TabsContent value="frp">
+          <FrpManagerPanel
+            frpAdmins={frpAdmins}
+            setTestAdmins={isTestMode ? setFrpAdmins : undefined}
+            clientTunnels={frpTunnels}
+            cloudProfiles={cloudProfiles}
+            frpsInstalled={installed.frps}
+            frpcInstalled={installed.frpc}
+            dockerAvailable={dockerAvailable}
+            isTestMode={isTestMode}
+            onRefresh={() => loadAll(true)}
+            onRecord={record}
+            onNewClientTunnel={(opts) =>
+              openForm(undefined, "FRP", opts?.connectMode, opts?.frpAdminId ?? null)
+            }
+            onEditClientTunnel={(tunnel) => openForm(tunnel)}
+            onActionClientTunnel={action}
+            onOpenLogsClientTunnel={openLogs}
+            onDeleteClientTunnel={(tunnel) => setRemoving(tunnel)}
+            onSwitchToInstallTab={() => setTab("installation")}
+          />
+        </TabsContent>
+
         <TabsContent value="installation">
           <div className="mb-5 flex flex-wrap items-center gap-3">
-            <h2 className="mr-auto font-semibold">Tunnel clients</h2>
+            <h2 className="mr-auto font-semibold">Tunnel clients &amp; FRP binaries</h2>
             <select aria-label="Installation system" className={`${inputCls} w-auto`} value={os} onChange={(e) => setOs(e.target.value)}>
               {["Linux", "macOS", "Windows"].map((value) => (
                 <option key={value}>{value}</option>
@@ -729,54 +944,41 @@ export function TunnelsWorkspace() {
             </select>
           </div>
           <div className="grid gap-4 xl:grid-cols-2">
-            {providers.map((provider) => {
-              const info = clientDetails[provider];
-              const providerKey = provider === "Cloudflare" ? "cloudflare" : "ngrok";
+            {installEntries.map((item) => {
+              const info = clientDetails[item.key];
               return (
-                <article key={provider} className="min-w-0 rounded-lg border border-border bg-card p-5">
+                <article key={item.key} className="min-w-0 rounded-lg border border-border bg-card p-5">
                   <div className="mb-4 flex flex-wrap items-center gap-3">
-                    <SkillIcon
-                      name={provider === "Cloudflare" ? "cloudflared" : "ngrok"}
-                      size={28}
-                      fallbackIcon={Cloud}
-                    />
+                    <SkillIcon name={item.icon} size={28} fallbackIcon={item.key === "frps" ? Server : Cloud} />
                     <div className="mr-auto">
-                      <h3 className="font-semibold">{provider}</h3>
+                      <h3 className="font-semibold">{item.title}</h3>
                       <p className="mt-1 text-xs text-muted-foreground">
-                        {provider === "Cloudflare" ? "cloudflared" : "ngrok"} · {os} · {architecture}
+                        {item.binary} · {item.roleLabel} · {os} · {architecture}
                       </p>
                     </div>
-                    <Pill tone={installed[provider] ? "success" : "muted"}>
-                      {installed[provider] ? "Installed" : "Not installed"}
+                    <Pill tone={installed[item.key] ? "success" : "muted"}>
+                      {installed[item.key] ? "Installed" : "Not installed"}
                     </Pill>
                   </div>
-                  <p className="mb-2 text-xs text-muted-foreground">
-                    {provider === "Cloudflare"
-                      ? "Supports Auto Cloud Connect (Zero Trust Named Tunnel + DNS CNAME) and Manual Token / Quick Tunnel."
-                      : "Supports Auto Cloud Connect (Ngrok REST API + Reserved Domains) and Manual Authtoken / Quick HTTP."}
-                  </p>
-                  <p className="mb-1 font-mono text-xs text-muted-foreground">
-                    Client version: {versions[provider]}
-                  </p>
+                  <p className="mb-2 text-xs text-muted-foreground">{item.desc}</p>
+                  <p className="mb-1 font-mono text-xs text-muted-foreground">Client version: {versions[item.key]}</p>
                   {info?.binary_path && (
-                    <p className="mb-4 truncate font-mono text-[11px] text-muted-foreground">
-                      Path: {info.binary_path}
-                    </p>
+                    <p className="mb-4 truncate font-mono text-[11px] text-muted-foreground">Path: {info.binary_path}</p>
                   )}
                   <AppVersionActions
-                    name={`${provider} client`}
-                    versions={provider === "Cloudflare" ? ["latest", "2024.10.0", "2024.9.1"] : ["latest", "3.16.0", "3.15.0"]}
-                    installed={installed[provider]}
-                    nativeInstalled={installed[provider]}
+                    name={`${item.title}`}
+                    versions={item.versions}
+                    installed={installed[item.key]}
+                    nativeInstalled={installed[item.key]}
                     allowDocker={dockerAvailable}
                     dockerAvailable={dockerAvailable}
                     installCommand={info?.install_command}
                     uninstallCommand={info?.uninstall_command}
                     onInstallPreview={(version) => {
                       if (isTestMode) {
-                        setInstalled((current) => ({ ...current, [provider]: true }));
-                        setVersions((current) => ({ ...current, [provider]: version }));
-                        record(provider, `Client version selected: ${version} · ${os} · ${architecture}`);
+                        setInstalled((current) => ({ ...current, [item.key]: true }));
+                        setVersions((current) => ({ ...current, [item.key]: version }));
+                        record(item.title, `Client version selected: ${version} · ${os} · ${architecture}`);
                       }
                     }}
                     onInstall={
@@ -784,15 +986,15 @@ export function TunnelsWorkspace() {
                         ? undefined
                         : async (_version, mode) => {
                             if (mode === "docker") {
-                              toast.success(`${provider} Docker image ready for Docker execution mode`);
+                              toast.success(`${item.title} Docker image ready for Docker execution mode`);
                               return;
                             }
-                            const res = await tunnelApi.installClient(providerKey);
+                            const res = await tunnelApi.installClient(item.apiKey);
                             await loadAll(true);
                             if (res.success) {
-                              toast.success(res.message || `${provider} installed`);
+                              toast.success(res.message || `${item.title} installed`);
                             } else {
-                              toast.error(res.message || `Failed to install ${provider}`);
+                              toast.error(res.message || `Failed to install ${item.title}`);
                             }
                           }
                     }
@@ -800,35 +1002,49 @@ export function TunnelsWorkspace() {
                       isTestMode
                         ? undefined
                         : async () => {
-                            const res = await tunnelApi.uninstallClient(providerKey);
+                            const res = await tunnelApi.uninstallClient(item.apiKey);
                             await loadAll(true);
                             if (res.success) {
-                              toast.success(res.message || `${provider} uninstalled`);
+                              toast.success(res.message || `${item.title} uninstalled`);
                             } else {
-                              toast.error(res.message || `Failed to uninstall ${provider}`);
+                              toast.error(res.message || `Failed to uninstall ${item.title}`);
                             }
                           }
                     }
                   />
                   <div className="mt-3 flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={!installed[provider] && !dockerAvailable}
-                      onClick={() => openForm(undefined, provider, "auto_cloud")}
-                    >
-                      <PlugZap />
-                      Auto Cloud Connect
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={!installed[provider] && !dockerAvailable}
-                      onClick={() => openForm(undefined, provider, "manual")}
-                    >
-                      <KeyRound />
-                      Manual Connect
-                    </Button>
+                    {item.preferredRole === "admin" ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={!installed[item.key] && !dockerAvailable}
+                        onClick={() => setTab("frp")}
+                      >
+                        <Server />
+                        Open FRP Admin Manager
+                      </Button>
+                    ) : (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={!installed[item.key] && !dockerAvailable}
+                          onClick={() => openForm(undefined, item.onConfigureProvider, "auto_cloud")}
+                        >
+                          <PlugZap />
+                          Auto Cloud Connect
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={!installed[item.key] && !dockerAvailable}
+                          onClick={() => openForm(undefined, item.onConfigureProvider, "manual")}
+                        >
+                          <KeyRound />
+                          Manual Connect
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </article>
               );
@@ -870,7 +1086,7 @@ export function TunnelsWorkspace() {
           <DialogHeader>
             <DialogTitle>{editing === undefined ? "New Network Tunnel" : "Configure Tunnel"}</DialogTitle>
             <DialogDescription>
-              Choose Auto (API Cloud Connect) to provision via your Cloud Hub profile, or Manual Connect with a token or quick URL.
+              Choose Auto (API Cloud Connect) to provision via your Cloud Hub / FRP Admin profile, or Manual Connect.
             </DialogDescription>
           </DialogHeader>
 
@@ -878,7 +1094,9 @@ export function TunnelsWorkspace() {
             <Tabs defaultValue="general">
               <TabsList className="mb-4">
                 <TabsTrigger value="general">Connection &amp; Target</TabsTrigger>
-                <TabsTrigger value="routing">Routing &amp; Runtime</TabsTrigger>
+                <TabsTrigger value="routing">
+                  {form.provider === "FRP" ? "Routing & frpc.toml" : "Routing & Runtime"}
+                </TabsTrigger>
               </TabsList>
 
               <TabsContent value="general" className="space-y-4">
@@ -892,11 +1110,13 @@ export function TunnelsWorkspace() {
                       onClick={() => {
                         const match = matchingCloudProfiles(form.provider);
                         const first = match.find((p) => p.status === "connected") || match[0] || null;
-                        const nextConnId = form.cloudConnectionId || first?.id || null;
+                        const firstFrpAdmin = form.provider === "FRP" ? form.frpAdminId ?? frpAdmins[0]?.id ?? null : null;
+                        const nextConnId = firstFrpAdmin ? null : form.cloudConnectionId || first?.id || null;
                         setForm({
                           ...form,
                           connectMode: "auto_cloud",
                           cloudConnectionId: nextConnId,
+                          frpAdminId: firstFrpAdmin,
                         });
                         setError("");
                         if (!isTestMode && nextConnId) {
@@ -914,7 +1134,9 @@ export function TunnelsWorkspace() {
                         Auto (API Cloud Connect)
                       </span>
                       <span className="text-xs leading-relaxed">
-                        Uses your /cloud {form.provider} API key to auto-create tunnels, DNS CNAMEs, or fetch tokens.
+                        {form.provider === "FRP"
+                          ? "Auto-inherit serverAddr, port & token from an FRP Admin node or /cloud FRP profile."
+                          : `Uses your /cloud ${form.provider} API key to auto-create tunnels, DNS CNAMEs, or fetch tokens.`}
                       </span>
                     </button>
 
@@ -922,7 +1144,7 @@ export function TunnelsWorkspace() {
                       type="button"
                       aria-pressed={(form.connectMode ?? "manual") === "manual"}
                       onClick={() => {
-                        setForm({ ...form, connectMode: "manual" });
+                        setForm({ ...form, connectMode: "manual", frpAdminId: null });
                         setError("");
                       }}
                       className={`flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition ${
@@ -936,7 +1158,9 @@ export function TunnelsWorkspace() {
                         Manual Connect
                       </span>
                       <span className="text-xs leading-relaxed">
-                        Paste a connector token / authtoken directly, or launch a zero-config quick URL.
+                        {form.provider === "FRP"
+                          ? "Enter FRP Server address, port & token manually (or custom frpc.toml)."
+                          : "Paste a connector token / authtoken directly, or launch a zero-config quick URL."}
                       </span>
                     </button>
                   </div>
@@ -951,20 +1175,26 @@ export function TunnelsWorkspace() {
                       className={inputCls}
                       value={form.provider}
                       onChange={(e) => {
-                        const nextProv: Provider = e.target.value === "Ngrok" ? "Ngrok" : "Cloudflare";
+                        const nextProv = (providers.includes(e.target.value as Provider)
+                          ? e.target.value
+                          : "Cloudflare") as Provider;
                         const match = matchingCloudProfiles(nextProv);
                         const first = match.find((p) => p.status === "connected") || match[0] || null;
+                        const firstFrpAdmin =
+                          nextProv === "FRP" && form.connectMode === "auto_cloud" ? frpAdmins[0]?.id ?? null : null;
                         setCloudResources(null);
                         setCloudResError("");
                         setForm({
                           ...form,
                           provider: nextProv,
-                          cloudConnectionId: form.connectMode === "auto_cloud" ? (first?.id ?? null) : null,
+                          cloudConnectionId:
+                            form.connectMode === "auto_cloud" && !firstFrpAdmin ? first?.id ?? null : null,
+                          frpAdminId: firstFrpAdmin,
                           cloudAccountId: "",
                           cloudZoneId: "",
                           cloudTunnelId: "",
                         });
-                        if (!isTestMode && form.connectMode === "auto_cloud" && first?.id) {
+                        if (!isTestMode && form.connectMode === "auto_cloud" && first?.id && !firstFrpAdmin) {
                           discoverResourcesFor(first.id);
                         }
                       }}
@@ -983,7 +1213,10 @@ export function TunnelsWorkspace() {
                       value={form.executionMode || "native"}
                       onChange={(e) => setForm({ ...form, executionMode: e.target.value as ExecutionMode })}
                     >
-                      <option value="native">Native OS Client ({form.provider === "Cloudflare" ? "cloudflared" : "ngrok"})</option>
+                      <option value="native">
+                        Native OS Client (
+                        {form.provider === "Cloudflare" ? "cloudflared" : form.provider === "FRP" ? "frpc" : "ngrok"})
+                      </option>
                       <option value="docker" disabled={!dockerAvailable && !isTestMode}>
                         Docker Container {!dockerAvailable && !isTestMode ? "(Docker unavailable)" : ""}
                       </option>
@@ -996,7 +1229,9 @@ export function TunnelsWorkspace() {
                   <div className="space-y-3 rounded-lg border border-cyan/30 bg-cyan/5 p-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-foreground">
-                        {form.provider} API Profile (Cloud Connect)
+                        {form.provider === "FRP"
+                          ? "FRP Admin Node or /cloud FRP Profile"
+                          : `${form.provider} API Profile (Cloud Connect)`}
                       </span>
                       <div className="flex items-center gap-2">
                         {!isTestMode && (
@@ -1022,23 +1257,58 @@ export function TunnelsWorkspace() {
                     {showQuickCloud && !isTestMode && (
                       <div className="space-y-2.5 rounded-md border border-border bg-background/80 p-3">
                         <p className="text-xs font-medium">
-                          Save &amp; verify {form.provider} API key directly into Cloud Connect
+                          Save &amp; verify {form.provider} API directly into Cloud Connect
                         </p>
                         <div className="grid gap-2 sm:grid-cols-2">
                           <input
                             className={inputCls}
-                            placeholder={form.provider === "Cloudflare" ? "Cloudflare API v4" : "Ngrok API"}
+                            placeholder={
+                              form.provider === "Cloudflare"
+                                ? "Cloudflare API v4"
+                                : form.provider === "FRP"
+                                ? "FRP Server Admin API"
+                                : "Ngrok API"
+                            }
                             value={quickCloudName}
                             onChange={(e) => setQuickCloudName(e.target.value)}
                           />
                           <input
                             type="password"
                             className={`${inputCls} font-mono`}
-                            placeholder={form.provider === "Cloudflare" ? "Cloudflare API Token" : "Ngrok API Key"}
+                            placeholder={
+                              form.provider === "Cloudflare"
+                                ? "Cloudflare API Token"
+                                : form.provider === "FRP"
+                                ? "Admin Dashboard user:password"
+                                : "Ngrok API Key"
+                            }
                             value={quickCloudToken}
                             onChange={(e) => setQuickCloudToken(e.target.value)}
                           />
                         </div>
+                        {form.provider === "FRP" && (
+                          <div className="grid gap-2 sm:grid-cols-3">
+                            <input
+                              className={inputCls}
+                              placeholder="Admin URL (http://127.0.0.1:7500)"
+                              value={quickCloudBaseUrl}
+                              onChange={(e) => setQuickCloudBaseUrl(e.target.value)}
+                            />
+                            <input
+                              className={inputCls}
+                              placeholder="frps serverAddr"
+                              value={quickCloudFrpAddr}
+                              onChange={(e) => setQuickCloudFrpAddr(e.target.value)}
+                            />
+                            <input
+                              type="password"
+                              className={`${inputCls} font-mono`}
+                              placeholder="Client auth.token"
+                              value={quickCloudFrpToken}
+                              onChange={(e) => setQuickCloudFrpToken(e.target.value)}
+                            />
+                          </div>
+                        )}
                         {form.provider === "Ngrok" && (
                           <input
                             type="password"
@@ -1057,46 +1327,81 @@ export function TunnelsWorkspace() {
                       </div>
                     )}
 
-                    <div className="flex flex-wrap gap-2">
-                      <select
-                        aria-label="Cloud Connect profile"
-                        className={`${inputCls} flex-1`}
-                        value={form.cloudConnectionId ?? ""}
-                        onChange={(e) => {
-                          const idVal = e.target.value ? Number(e.target.value) : null;
-                          setForm({
-                            ...form,
-                            cloudConnectionId: idVal,
-                            cloudAccountId: "",
-                            cloudZoneId: "",
-                            cloudTunnelId: "",
-                          });
-                          if (!isTestMode && idVal) {
-                            discoverResourcesFor(idVal);
-                          } else {
-                            setCloudResources(null);
-                          }
-                        }}
-                      >
-                        <option value="">Select {form.provider} API profile from /cloud...</option>
-                        {matchingCloudProfiles(form.provider).map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} · {p.status} ({p.masked_token || "no token"})
-                          </option>
-                        ))}
-                      </select>
-                      {!isTestMode && form.cloudConnectionId && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          disabled={loadingCloudRes}
-                          onClick={() => discoverResourcesFor(form.cloudConnectionId!, form.cloudAccountId || "")}
+                    {form.provider === "FRP" && frpAdmins.length > 0 && (
+                      <label className="block space-y-1 text-xs">
+                        <span className="text-muted-foreground">Link CrossPanel FRP Admin (frps) Server</span>
+                        <select
+                          aria-label="FRP Admin node"
+                          className={inputCls}
+                          value={form.frpAdminId ?? ""}
+                          onChange={(e) => {
+                            const idVal = e.target.value ? Number(e.target.value) : null;
+                            const chosen = frpAdmins.find((a) => a.id === idVal);
+                            setForm({
+                              ...form,
+                              frpAdminId: idVal,
+                              cloudConnectionId: idVal ? null : form.cloudConnectionId,
+                              frpServerAddr:
+                                chosen && chosen.server_addr !== "0.0.0.0"
+                                  ? chosen.server_addr
+                                  : "127.0.0.1",
+                              frpServerPort: chosen ? String(chosen.bind_port || 7000) : "7000",
+                            });
+                          }}
                         >
-                          {loadingCloudRes ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
-                          Load Cloud Resources
-                        </Button>
-                      )}
-                    </div>
+                          <option value="">Use /cloud FRP Admin profile below instead...</option>
+                          {frpAdmins.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.name} ({a.role === "local" ? "Local" : "Remote"} · :{a.bind_port} · {a.status})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
+                    {!(form.provider === "FRP" && form.frpAdminId) && (
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          aria-label="Cloud Connect profile"
+                          className={`${inputCls} flex-1`}
+                          value={form.cloudConnectionId ?? ""}
+                          onChange={(e) => {
+                            const idVal = e.target.value ? Number(e.target.value) : null;
+                            setForm({
+                              ...form,
+                              cloudConnectionId: idVal,
+                              frpAdminId: null,
+                              cloudAccountId: "",
+                              cloudZoneId: "",
+                              cloudTunnelId: "",
+                            });
+                            if (!isTestMode && idVal) {
+                              discoverResourcesFor(idVal);
+                            } else {
+                              setCloudResources(null);
+                            }
+                          }}
+                        >
+                          <option value="">Select {form.provider} API profile from /cloud...</option>
+                          {matchingCloudProfiles(form.provider).map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} · {p.status} ({p.masked_token || p.base_url})
+                            </option>
+                          ))}
+                        </select>
+                        {!isTestMode && form.cloudConnectionId && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            disabled={loadingCloudRes}
+                            onClick={() => discoverResourcesFor(form.cloudConnectionId!, form.cloudAccountId || "")}
+                          >
+                            {loadingCloudRes ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+                            Load Cloud Resources
+                          </Button>
+                        )}
+                      </div>
+                    )}
 
                     {cloudResError && (
                       <p className="rounded border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
@@ -1202,11 +1507,24 @@ export function TunnelsWorkspace() {
                         )}
                       </div>
                     )}
+
+                    {cloudResources && cloudResources.provider === "frp" && (
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                        <span>
+                          frps v{cloudResources.version || "?"} ·{" "}
+                          <strong className="text-foreground">
+                            {cloudResources.server_addr}:{cloudResources.bind_port}
+                          </strong>
+                        </span>
+                        {cloudResources.subdomain_host && <span>Subdomain host: *.{cloudResources.subdomain_host}</span>}
+                        <span>Active proxies: {cloudResources.proxies?.length ?? 0}</span>
+                      </div>
+                    )}
                   </div>
                 )}
 
-                {/* Option 2 Details: Manual Connect */}
-                {(form.connectMode ?? "manual") === "manual" && (
+                {/* Option 2 Details: Manual Connect (Cloudflare/Ngrok vs FRP Client) */}
+                {(form.connectMode ?? "manual") === "manual" && form.provider !== "FRP" && (
                   <div className="space-y-3 rounded-lg border border-border bg-secondary/25 p-3.5">
                     <div className="grid gap-2 sm:grid-cols-2">
                       <button
@@ -1253,14 +1571,124 @@ export function TunnelsWorkspace() {
                             form.hasAuthToken
                               ? "Leave blank to keep existing saved token, or paste a new one"
                               : form.provider === "Cloudflare"
-                              ? "eyJhIjoi... (from Cloudflare Zero Trust -> Tunnels -> Install connector)"
-                              : "2x... (from dashboard.ngrok.com/get-started/your-authtoken)"
+                              ? "eyJhIjoi... (from Cloudflare Zero Trust -> Tunnels)"
+                              : "2x... (from dashboard.ngrok.com)"
                           }
                           value={form.authToken || ""}
                           onChange={(e) => setForm({ ...form, authToken: e.target.value })}
                         />
                       </label>
                     )}
+                  </div>
+                )}
+
+                {form.provider === "FRP" && (form.connectMode ?? "manual") === "manual" && (
+                  <div className="grid gap-3 rounded-lg border border-border bg-secondary/25 p-3.5 sm:grid-cols-3">
+                    <label className="block space-y-1.5 text-sm">
+                      <span>FRP Server Addr (serverAddr)</span>
+                      <input
+                        aria-label="FRP Server address"
+                        className={inputCls}
+                        placeholder="1.2.3.4 or frp.example.com"
+                        value={form.frpServerAddr || ""}
+                        onChange={(e) => setForm({ ...form, frpServerAddr: e.target.value })}
+                      />
+                    </label>
+                    <label className="block space-y-1.5 text-sm">
+                      <span>Server Port (serverPort)</span>
+                      <input
+                        aria-label="FRP Server port"
+                        type="number"
+                        className={inputCls}
+                        value={form.frpServerPort || "7000"}
+                        onChange={(e) => setForm({ ...form, frpServerPort: e.target.value })}
+                      />
+                    </label>
+                    <label className="block space-y-1.5 text-sm">
+                      <span>Client Token (auth.token)</span>
+                      <input
+                        type="password"
+                        aria-label="FRP auth token"
+                        className={`${inputCls} font-mono`}
+                        placeholder={form.hasAuthToken ? "Leave blank to keep" : "Optional token"}
+                        value={form.authToken || ""}
+                        onChange={(e) => setForm({ ...form, authToken: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {/* FRP Proxy Settings */}
+                {form.provider === "FRP" && (
+                  <div className="grid gap-3 rounded-lg border border-border bg-card/50 p-3.5 sm:grid-cols-3">
+                    <label className="block space-y-1.5 text-sm">
+                      <span>FRP Proxy Protocol</span>
+                      <select
+                        aria-label="FRP Proxy protocol"
+                        className={inputCls}
+                        value={form.frpProtocol || "tcp"}
+                        onChange={(e) => setForm({ ...form, frpProtocol: e.target.value as FrpProtocol })}
+                      >
+                        <option value="tcp">TCP</option>
+                        <option value="udp">UDP</option>
+                        <option value="http">HTTP (vhost)</option>
+                        <option value="https">HTTPS (vhost)</option>
+                        <option value="stcp">STCP (Secret TCP)</option>
+                        <option value="xtcp">XTCP (P2P)</option>
+                      </select>
+                    </label>
+
+                    {(form.frpProtocol === "tcp" || form.frpProtocol === "udp") && (
+                      <label className="block space-y-1.5 text-sm">
+                        <span>Remote Port (remotePort)</span>
+                        <input
+                          aria-label="FRP Remote port"
+                          type="number"
+                          className={inputCls}
+                          placeholder="6000"
+                          value={form.frpRemotePort || ""}
+                          onChange={(e) => setForm({ ...form, frpRemotePort: e.target.value })}
+                        />
+                      </label>
+                    )}
+
+                    {(form.frpProtocol === "http" || form.frpProtocol === "https") && (
+                      <label className="block space-y-1.5 text-sm">
+                        <span>FRP Subdomain</span>
+                        <input
+                          aria-label="FRP Subdomain"
+                          className={inputCls}
+                          placeholder="my-app"
+                          value={form.frpSubdomain || ""}
+                          onChange={(e) => setForm({ ...form, frpSubdomain: e.target.value })}
+                        />
+                      </label>
+                    )}
+
+                    {(form.frpProtocol === "stcp" || form.frpProtocol === "xtcp") && (
+                      <label className="block space-y-1.5 text-sm">
+                        <span>Secret Key (secretKey)</span>
+                        <input
+                          type="password"
+                          aria-label="FRP Secret key"
+                          className={inputCls}
+                          placeholder="secret-key"
+                          value={form.frpSecretKey || ""}
+                          onChange={(e) => setForm({ ...form, frpSecretKey: e.target.value })}
+                        />
+                      </label>
+                    )}
+
+                    <label className="block space-y-1.5 text-sm">
+                      <span>Tunnel Proxy Name</span>
+                      <input
+                        aria-label="Tunnel name"
+                        className={inputCls}
+                        placeholder="e.g. web-app-8080"
+                        value={form.name || ""}
+                        onChange={(e) => setForm({ ...form, name: e.target.value })}
+                      />
+                    </label>
                   </div>
                 )}
 
@@ -1302,7 +1730,8 @@ export function TunnelsWorkspace() {
                   <span>
                     Public domain{" "}
                     <span className="text-xs font-normal text-muted-foreground">
-                      {(form.connectMode === "manual" && (form.manualMode ?? "quick") === "quick") ||
+                      {form.provider === "FRP" ||
+                      (form.connectMode === "manual" && (form.manualMode ?? "quick") === "quick") ||
                       form.connectMode === "auto_cloud"
                         ? "(Optional — auto-assigned if blank)"
                         : ""}
@@ -1312,7 +1741,9 @@ export function TunnelsWorkspace() {
                     aria-label="Public domain"
                     className={inputCls}
                     placeholder={
-                      form.provider === "Cloudflare"
+                      form.provider === "FRP"
+                        ? "custom.example.com (for HTTP/HTTPS vhost, optional for TCP/UDP)"
+                        : form.provider === "Cloudflare"
                         ? "app.example.com"
                         : "app.ngrok-free.app (or leave blank for auto)"
                     }
@@ -1393,6 +1824,37 @@ export function TunnelsWorkspace() {
                     onCheckedChange={(websocket) => setForm({ ...form, websocket })}
                   />
                 </label>
+
+                {form.provider === "FRP" && (
+                  <>
+                    <label className="flex items-center justify-between text-sm">
+                      FRP transport encryption
+                      <Switch
+                        checked={form.frpUseEncryption !== false}
+                        onCheckedChange={(v) => setForm({ ...form, frpUseEncryption: v })}
+                      />
+                    </label>
+                    <label className="flex items-center justify-between text-sm">
+                      FRP transport compression
+                      <Switch
+                        checked={form.frpUseCompression !== false}
+                        onCheckedChange={(v) => setForm({ ...form, frpUseCompression: v })}
+                      />
+                    </label>
+                    <label className="block space-y-1.5 text-sm">
+                      <span>Custom frpc.toml Override (optional)</span>
+                      <textarea
+                        rows={8}
+                        spellCheck={false}
+                        className={`${inputCls} h-auto font-mono text-xs leading-5`}
+                        placeholder={buildFrpcTomlPreview(form)}
+                        value={form.frpCustomToml || ""}
+                        onChange={(e) => setForm({ ...form, frpCustomToml: e.target.value })}
+                      />
+                    </label>
+                  </>
+                )}
+
                 <p className="break-all border-t border-border pt-4 font-mono text-xs text-muted-foreground">
                   {form.protocol.toLowerCase()}://{form.host}:{form.port}
                 </p>
@@ -1416,8 +1878,17 @@ export function TunnelsWorkspace() {
                       setError(issue);
                       return;
                     }
-                    if (!isTestMode && form.connectMode === "auto_cloud" && !form.cloudConnectionId) {
-                      setError(`Select or Quick Connect a ${form.provider} API profile from Cloud Connect.`);
+                    if (
+                      !isTestMode &&
+                      form.connectMode === "auto_cloud" &&
+                      !form.cloudConnectionId &&
+                      !(form.provider === "FRP" && form.frpAdminId)
+                    ) {
+                      setError(
+                        form.provider === "FRP"
+                          ? "Select an FRP Admin server or a Cloud Connect FRP profile."
+                          : `Select or Quick Connect a ${form.provider} API profile from Cloud Connect.`
+                      );
                       return;
                     }
 
@@ -1430,10 +1901,13 @@ export function TunnelsWorkspace() {
                       setError("");
                       try {
                         if (editing === undefined) {
-                          const tunnelName = cleanDomain || `${values.provider.toLowerCase()}-${values.port}`;
+                          const tunnelName =
+                            values.name?.trim() ||
+                            cleanDomain ||
+                            `${apiTypeFromProvider(values.provider)}-${values.port}`;
                           const created = await tunnelApi.create({
                             name: tunnelName,
-                            tunnel_type: values.provider === "Ngrok" ? "ngrok" : "cloudflare",
+                            tunnel_type: apiTypeFromProvider(values.provider),
                             local_port: Number(values.port),
                             local_host: cleanHost,
                             protocol: values.protocol,
@@ -1445,6 +1919,20 @@ export function TunnelsWorkspace() {
                             cloud_tunnel_id: values.cloudTunnelId || "",
                             custom_domain: cleanDomain,
                             ...(values.authToken?.trim() ? { auth_token: values.authToken.trim() } : {}),
+                            ...(values.provider === "FRP"
+                              ? {
+                                  frp_admin_id: values.frpAdminId ?? null,
+                                  frp_server_addr: values.frpServerAddr || "127.0.0.1",
+                                  frp_server_port: Number(values.frpServerPort || 7000),
+                                  frp_protocol: values.frpProtocol || "tcp",
+                                  frp_remote_port: values.frpRemotePort ? Number(values.frpRemotePort) : null,
+                                  frp_subdomain: values.frpSubdomain || "",
+                                  ...(values.frpSecretKey?.trim() ? { frp_secret_key: values.frpSecretKey.trim() } : {}),
+                                  frp_use_encryption: values.frpUseEncryption !== false,
+                                  frp_use_compression: values.frpUseCompression !== false,
+                                  frp_custom_toml: values.frpCustomToml || "",
+                                }
+                              : {}),
                             execution_mode: values.executionMode || "native",
                             https_enabled: values.https,
                             websocket: values.websocket,
@@ -1461,12 +1949,17 @@ export function TunnelsWorkspace() {
                           );
                         } else {
                           const tokenToSend =
-                            values.connectMode === "manual" && values.manualMode === "quick"
+                            values.connectMode === "manual" &&
+                            values.manualMode === "quick" &&
+                            values.provider !== "FRP"
                               ? ""
                               : values.authToken?.trim() || undefined;
                           await tunnelApi.update(String(editing), {
-                            name: cleanDomain || values.name || `${values.provider.toLowerCase()}-${values.port}`,
-                            tunnel_type: values.provider === "Ngrok" ? "ngrok" : "cloudflare",
+                            name:
+                              values.name?.trim() ||
+                              cleanDomain ||
+                              `${apiTypeFromProvider(values.provider)}-${values.port}`,
+                            tunnel_type: apiTypeFromProvider(values.provider),
                             local_port: Number(values.port),
                             local_host: cleanHost,
                             protocol: values.protocol,
@@ -1478,6 +1971,20 @@ export function TunnelsWorkspace() {
                             cloud_tunnel_id: values.cloudTunnelId || "",
                             custom_domain: cleanDomain,
                             ...(tokenToSend !== undefined ? { auth_token: tokenToSend } : {}),
+                            ...(values.provider === "FRP"
+                              ? {
+                                  frp_admin_id: values.frpAdminId ?? null,
+                                  frp_server_addr: values.frpServerAddr || "127.0.0.1",
+                                  frp_server_port: Number(values.frpServerPort || 7000),
+                                  frp_protocol: values.frpProtocol || "tcp",
+                                  frp_remote_port: values.frpRemotePort ? Number(values.frpRemotePort) : null,
+                                  frp_subdomain: values.frpSubdomain || "",
+                                  ...(values.frpSecretKey?.trim() ? { frp_secret_key: values.frpSecretKey.trim() } : {}),
+                                  frp_use_encryption: values.frpUseEncryption !== false,
+                                  frp_use_compression: values.frpUseCompression !== false,
+                                  frp_custom_toml: values.frpCustomToml || "",
+                                }
+                              : {}),
                             execution_mode: values.executionMode || "native",
                             https_enabled: values.https,
                             websocket: values.websocket,
@@ -1487,7 +1994,7 @@ export function TunnelsWorkspace() {
                           await loadAll(true);
                           broadcastSync("tunnel", "updated");
                           setForm(undefined);
-                          record(cleanDomain || `tunnel-${editing}`, "Tunnel settings saved");
+                          record(cleanDomain || values.name || `tunnel-${editing}`, "Tunnel settings saved");
                         }
                       } catch (err: any) {
                         setError(err?.message || "Failed to save tunnel");
@@ -1504,7 +2011,11 @@ export function TunnelsWorkspace() {
                             ...current,
                             {
                               ...values,
-                              domain: cleanDomain || `${values.provider.toLowerCase()}-${values.port}.local`,
+                              domain:
+                                cleanDomain ||
+                                (values.provider === "FRP"
+                                  ? `${values.frpProtocol || "tcp"}://${values.frpServerAddr || "127.0.0.1"}:${values.frpRemotePort || values.port}`
+                                  : `${values.provider.toLowerCase()}-${values.port}.local`),
                               id: Math.max(0, ...current.map((t) => t.id)) + 1,
                               running: false,
                             },
@@ -1548,9 +2059,7 @@ export function TunnelsWorkspace() {
             </DialogDescription>
           </DialogHeader>
           <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-secondary p-4 font-mono text-xs leading-6">
-            {logsModal?.loading
-              ? "Loading live tunnel process logs..."
-              : logsModal?.text || "No logs recorded yet."}
+            {logsModal?.loading ? "Loading live tunnel process logs..." : logsModal?.text || "No logs recorded yet."}
           </pre>
           {!isTestMode && logsModal && (
             <div className="flex justify-end">

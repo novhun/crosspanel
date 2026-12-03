@@ -1,5 +1,9 @@
 import { apiClient } from "./client";
 import type {
+  FrpAdminCreatePayload,
+  FrpAdminDashboardResponse,
+  FrpAdminRecord,
+  FrpAdminUpdatePayload,
   TunnelClientsResponse,
   TunnelCloudProfile,
   TunnelCloudResourcesResponse,
@@ -14,12 +18,12 @@ export const tunnelApi = {
 
   getClients: () => apiClient.get<TunnelClientsResponse>("/tunnel/clients"),
 
-  installClient: (provider: "cloudflare" | "ngrok") =>
+  installClient: (provider: "cloudflare" | "ngrok" | "frps" | "frpc") =>
     apiClient.post<{ success: boolean; message: string; command?: string; output?: string; requires_terminal?: boolean; clients: TunnelClientsResponse }>(
       `/tunnel/clients/${provider}/install`
     ),
 
-  uninstallClient: (provider: "cloudflare" | "ngrok") =>
+  uninstallClient: (provider: "cloudflare" | "ngrok" | "frps" | "frpc") =>
     apiClient.post<{ success: boolean; message: string; command?: string; output?: string; clients: TunnelClientsResponse }>(
       `/tunnel/clients/${provider}/uninstall`
     ),
@@ -30,10 +34,13 @@ export const tunnelApi = {
 
   quickConnectCloud: (payload: {
     name: string;
-    provider: "cloudflare" | "ngrok";
+    provider: "cloudflare" | "ngrok" | "frp";
     api_token: string;
     authtoken?: string;
     base_url?: string;
+    frp_server_addr?: string;
+    frp_bind_port?: number;
+    frp_token?: string;
   }) =>
     apiClient.post<{
       success: boolean;
@@ -69,4 +76,36 @@ export const tunnelApi = {
 
   remove: (id: string) =>
     apiClient.delete<{ success: boolean; message: string }>(`/tunnel/${encodeURIComponent(id)}`),
+
+  // FRP Admin (frps) endpoints
+  listFrpAdmins: () => apiClient.get<{ admins: FrpAdminRecord[] }>("/tunnel/frp/admins"),
+
+  createFrpAdmin: (payload: FrpAdminCreatePayload) =>
+    apiClient.post<{ success: boolean; admin: FrpAdminRecord }>("/tunnel/frp/admins", payload),
+
+  updateFrpAdmin: (id: number, payload: FrpAdminUpdatePayload) =>
+    apiClient.put<{ success: boolean; admin: FrpAdminRecord }>(`/tunnel/frp/admins/${id}`, payload),
+
+  startFrpAdmin: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; admin: FrpAdminRecord }>(`/tunnel/frp/admins/${id}/start`),
+
+  stopFrpAdmin: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; admin: FrpAdminRecord }>(`/tunnel/frp/admins/${id}/stop`),
+
+  restartFrpAdmin: (id: number) =>
+    apiClient.post<{ success: boolean; message: string; admin: FrpAdminRecord }>(`/tunnel/frp/admins/${id}/restart`),
+
+  getFrpAdminDashboard: (id: number) =>
+    apiClient.get<FrpAdminDashboardResponse>(`/tunnel/frp/admins/${id}/dashboard`),
+
+  clearFrpOfflineProxies: (id: number) =>
+    apiClient.delete<{ success: boolean; message: string }>(`/tunnel/frp/admins/${id}/offline-proxies`),
+
+  getFrpAdminLogs: (id: number, lines = 200) =>
+    apiClient.get<{ id: number; name: string; status: string; last_error: string; text: string }>(
+      `/tunnel/frp/admins/${id}/logs?lines=${lines}`
+    ),
+
+  deleteFrpAdmin: (id: number) =>
+    apiClient.delete<{ success: boolean; message: string }>(`/tunnel/frp/admins/${id}`),
 };

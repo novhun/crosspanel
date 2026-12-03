@@ -141,6 +141,8 @@ class TunnelService:
         os_name = get_os_type()
         cf_info = await PackageManagerService.detect_package("cloudflared")
         ng_info = await PackageManagerService.detect_package("ngrok")
+        frps_info = await PackageManagerService.detect_package("frps")
+        frpc_info = await PackageManagerService.detect_package("frpc")
         docker_avail = await DockerService.is_docker_running()
 
         if cf_info.get("installed") and cf_info.get("binary_path"):
@@ -151,6 +153,14 @@ class TunnelService:
             v = await cls._probe_binary_version(ng_info["binary_path"], ["version"])
             if v:
                 ng_info["version"] = v.replace("ngrok version ", "").strip()
+        if frps_info.get("installed") and frps_info.get("binary_path"):
+            v = await cls._probe_binary_version(frps_info["binary_path"], ["--version"])
+            if v:
+                frps_info["version"] = v.strip()
+        if frpc_info.get("installed") and frpc_info.get("binary_path"):
+            v = await cls._probe_binary_version(frpc_info["binary_path"], ["--version"])
+            if v:
+                frpc_info["version"] = v.strip()
 
         return {
             "os_type": os_name,
@@ -165,6 +175,16 @@ class TunnelService:
                     "provider": "Ngrok",
                     "binary": "ngrok",
                     **ng_info,
+                },
+                "frps": {
+                    "provider": "FRP Server (Admin)",
+                    "binary": "frps",
+                    **frps_info,
+                },
+                "frpc": {
+                    "provider": "FRP Client",
+                    "binary": "frpc",
+                    **frpc_info,
                 },
             },
         }
@@ -293,9 +313,41 @@ class TunnelService:
                 "warnings": warnings,
             }
 
+        if prov == "frp":
+            info_res = await _cloud_http(conn, "GET", "/api/serverinfo")
+            if not info_res.get("ok"):
+                raise TunnelProvisionError(_extract_api_error(info_res, "FRP Server Admin API"), status_code=502)
+            sdata = info_res.get("data") if isinstance(info_res.get("data"), dict) else {}
+            proxies: List[Dict[str, Any]] = []
+            for ptype in ("tcp", "udp", "http", "https", "stcp", "xtcp"):
+                pr_res = await _cloud_http(conn, "GET", f"/api/proxy/{ptype}")
+                if pr_res.get("ok") and isinstance(pr_res.get("data"), dict):
+                    for item in pr_res["data"].get("proxies", []) or []:
+                        proxies.append({**item, "proxy_type": ptype})
+            try:
+                cmeta = json.loads(conn.meta_json or "{}")
+            except Exception:
+                cmeta = {}
+            from urllib.parse import urlparse
+            parsed = urlparse(conn.base_url or "")
+            return {
+                "provider": "frp",
+                "connection_id": conn.id,
+                "connection_name": conn.name,
+                "server_addr": str(cmeta.get("server_addr") or parsed.hostname or ""),
+                "bind_port": int(sdata.get("bindPort") or cmeta.get("bind_port") or 7000),
+                "vhost_http_port": int(sdata.get("vhostHTTPPort") or 0),
+                "vhost_https_port": int(sdata.get("vhostHTTPSPort") or 0),
+                "subdomain_host": str(sdata.get("subdomainHost") or ""),
+                "version": str(sdata.get("version") or ""),
+                "has_frp_token": bool(cmeta.get("frp_token")),
+                "proxies": proxies,
+                "warnings": warnings,
+            }
+
         raise TunnelProvisionError(
-            f"Cloud provider '{conn.provider}' does not natively provision Cloudflare or Ngrok tunnels. "
-            "Select a Cloudflare API v4 or Ngrok API profile, or switch to Manual Connect.",
+            f"Cloud provider '{conn.provider}' does not natively provision Cloudflare, Ngrok, or FRP tunnels. "
+            "Select a Cloudflare API v4, Ngrok API, or FRP Server Admin profile, or switch to Manual Connect.",
             status_code=400,
         )
 
@@ -580,6 +632,10 @@ class TunnelService:
             tunnel_key,
             f"Starting {t_type.upper()} tunnel '{rec.name}' ({c_mode} / {exec_mode}) -> {origin_url}",
         )
+
+        if t_type == "frp":
+            from app.services.frp_service import FrpService
+            return await FrpService.launch_frpc_tunnel(db, rec)
 
         # Step 1: Resolve Auto Cloud Connect credentials / remote config
         auth_token = (rec.auth_token or "").strip()
@@ -932,13 +988,36 @@ class TunnelService:
             await db.commit()
 
     @classmethod
-    def serialize_tunnel(cls, rec: TunnelConfig, conn_map: Optional[Dict[int, CloudConnection]] = None) -> Dict[str, Any]:
+    def serialize_tunnel(
+        cls,
+        rec: TunnelConfig,
+        conn_map: Optional[Dict[int, CloudConnection]] = None,
+        frp_admin_map: Optional[Dict[int, Any]] = None,
+    ) -> Dict[str, Any]:
         conn_obj = conn_map.get(rec.cloud_connection_id) if (conn_map and rec.cloud_connection_id) else None
+        frp_adm = frp_admin_map.get(rec.frp_admin_id) if (frp_admin_map and rec.frp_admin_id) else None
         is_running = rec.status in ("active", "running")
+        t_type = (rec.tunnel_type or "cloudflare").lower()
+        frpc_toml_preview = ""
+        if t_type == "frp":
+            from app.services.frp_service import FrpService
+            srv_addr = rec.frp_server_addr or (frp_adm.server_addr if frp_adm else "127.0.0.1")
+            if srv_addr in ("0.0.0.0", "::", ""):
+                srv_addr = "127.0.0.1"
+            srv_port = rec.frp_server_port or (frp_adm.bind_port if frp_adm else 7000)
+            c_tok = ""
+            if conn_obj:
+                try:
+                    c_tok = str(json.loads(conn_obj.meta_json or "{}").get("frp_token") or "")
+                except Exception:
+                    c_tok = ""
+            tok_preview = rec.auth_token or (frp_adm.auth_token if frp_adm else "") or c_tok
+            frpc_toml_preview = FrpService.build_frpc_toml(rec, srv_addr, srv_port, tok_preview or "")
+
         return {
             "id": str(rec.id),
             "name": rec.name,
-            "tunnel_type": (rec.tunnel_type or "cloudflare").lower(),
+            "tunnel_type": t_type,
             "local_host": rec.local_host or "127.0.0.1",
             "local_port": int(rec.local_port or 8000),
             "protocol": (rec.protocol or "HTTP").upper(),
@@ -953,6 +1032,19 @@ class TunnelService:
             "has_auth_token": bool(rec.auth_token),
             "masked_auth_token": _mask_secret(rec.auth_token or ""),
             "custom_domain": rec.custom_domain or "",
+            "frp_admin_id": rec.frp_admin_id,
+            "frp_admin_name": frp_adm.name if frp_adm else None,
+            "frp_server_addr": rec.frp_server_addr or "",
+            "frp_server_port": int(rec.frp_server_port or 7000),
+            "frp_protocol": (rec.frp_protocol or "http").lower(),
+            "frp_remote_port": rec.frp_remote_port,
+            "frp_subdomain": rec.frp_subdomain or "",
+            "has_frp_secret_key": bool(rec.frp_secret_key),
+            "frp_use_encryption": True if rec.frp_use_encryption is None else bool(rec.frp_use_encryption),
+            "frp_use_compression": True if rec.frp_use_compression is None else bool(rec.frp_use_compression),
+            "frp_web_port": rec.frp_web_port,
+            "frp_custom_toml": rec.frp_custom_toml or "",
+            "generated_toml": frpc_toml_preview,
             "execution_mode": rec.execution_mode or "native",
             "https_enabled": True if rec.https_enabled is None else bool(rec.https_enabled),
             "websocket": True if rec.websocket is None else bool(rec.websocket),

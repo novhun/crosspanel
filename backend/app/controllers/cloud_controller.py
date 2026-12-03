@@ -1,3 +1,4 @@
+import base64
 import json
 import secrets
 import time
@@ -79,6 +80,21 @@ PROVIDER_PRESETS: List[Dict[str, Any]] = [
             {"label": "Reserved Domains", "method": "GET", "path": "/reserved_domains?limit=50"},
             {"label": "Online Endpoints", "method": "GET", "path": "/endpoints?limit=50"},
             {"label": "Tunnel Credentials", "method": "GET", "path": "/credentials?limit=25"},
+        ],
+    },
+    {
+        "id": "frp",
+        "name": "FRP Server Admin API (frps)",
+        "category": "dns",
+        "description": "Connect any FRP Server (frps) Admin Dashboard API to monitor active proxies/traffic and auto-configure FRP Clients (frpc).",
+        "default_base_url": "http://127.0.0.1:7500",
+        "auth_type": "basic",
+        "auth_header": "Authorization",
+        "token_hint": "Dashboard Basic credentials as user:password (default admin:admin)",
+        "sample_endpoints": [
+            {"label": "Server Info", "method": "GET", "path": "/api/serverinfo"},
+            {"label": "TCP Proxies", "method": "GET", "path": "/api/proxy/tcp"},
+            {"label": "HTTP Proxies", "method": "GET", "path": "/api/proxy/http"},
         ],
     },
     {
@@ -477,6 +493,12 @@ def _build_headers(conn: CloudConnection, extra: Optional[Dict[str, str]] = None
     if token and auth_type != "none":
         if auth_type == "bearer":
             headers[header_name] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        elif auth_type == "basic":
+            if token.lower().startswith("basic "):
+                headers[header_name] = token
+            else:
+                b64 = base64.b64encode(token.encode("utf-8")).decode("ascii")
+                headers[header_name] = f"Basic {b64}"
         else:
             headers[header_name] = token
     if extra:
@@ -1172,6 +1194,7 @@ async def test_cloud_connection(conn_id: int, db: AsyncSession = Depends(get_db)
         "crosspanel": ["/system/status", "/service/list"],
         "cloudflare": ["/user/tokens/verify", "/accounts?per_page=1", "/zones?per_page=1"],
         "ngrok": ["/reserved_domains?limit=1", "/endpoints?limit=1", "/credentials?limit=1"],
+        "frp": ["/api/serverinfo"],
         "digitalocean": ["/account", "/droplets?per_page=1", "/regions?per_page=1"],
         "hetzner": ["/servers?per_page=1", "/locations"],
         "vultr": ["/account", "/instances?per_page=1"],
@@ -1335,6 +1358,25 @@ async def fetch_cloud_resources(conn_id: int, db: AsyncSession = Depends(get_db)
                 "detail": f"{ep.get('proto', 'https')} · {ep.get('type', 'ephemeral')}",
                 "actions": [],
             })
+
+    elif prov == "frp":
+        info_res = await _cloud_http(row, "GET", "/api/serverinfo")
+        if not info_res["ok"]:
+            raise HTTPException(status_code=502, detail=_extract_api_error(info_res, "FRP Server Admin API error"))
+        s_data = info_res.get("data") if isinstance(info_res.get("data"), dict) else {}
+        extra["raw_response"] = s_data
+        for ptype in ("tcp", "udp", "http", "https", "stcp", "xtcp"):
+            p_res = await _cloud_http(row, "GET", f"/api/proxy/{ptype}")
+            if p_res.get("ok") and isinstance(p_res.get("data"), dict):
+                for pr in p_res["data"].get("proxies", []) or []:
+                    items.append({
+                        "id": str(pr.get("name") or ""),
+                        "name": pr.get("name") or "proxy",
+                        "kind": f"frp_{ptype}",
+                        "status": pr.get("status", "offline"),
+                        "detail": f"{ptype.upper()} · conns {pr.get('curConns', 0)} · in {pr.get('todayTrafficIn', 0)}B / out {pr.get('todayTrafficOut', 0)}B",
+                        "actions": [],
+                    })
 
     elif prov == "digitalocean":
         d_res = await _cloud_http(row, "GET", "/droplets?per_page=50")

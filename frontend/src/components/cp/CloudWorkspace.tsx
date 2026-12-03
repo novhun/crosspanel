@@ -123,6 +123,21 @@ const defaultPresets: CloudProviderPreset[] = [
     ],
   },
   {
+    id: "frp",
+    name: "FRP Server Admin API (frps)",
+    category: "dns",
+    description: "Connect any FRP Server (frps) Admin Dashboard API to monitor active proxies/traffic and auto-configure FRP Clients (frpc).",
+    default_base_url: "http://127.0.0.1:7500",
+    auth_type: "basic",
+    auth_header: "Authorization",
+    token_hint: "Dashboard Basic credentials as user:password (default admin:admin)",
+    sample_endpoints: [
+      { label: "Server Info", method: "GET", path: "/api/serverinfo" },
+      { label: "TCP Proxies", method: "GET", path: "/api/proxy/tcp" },
+      { label: "HTTP Proxies", method: "GET", path: "/api/proxy/http" },
+    ],
+  },
+  {
     id: "digitalocean",
     name: "DigitalOcean API v2",
     category: "compute",
@@ -1825,6 +1840,7 @@ export function CloudWorkspace() {
                 <select className={inputCls} value={form.auth_type} onChange={(e) => setForm({ ...form, auth_type: e.target.value })}>
                   <option value="bearer">Bearer Token</option>
                   <option value="api_key">Raw API Key Header</option>
+                  <option value="basic">Basic Auth (user:password)</option>
                   <option value="none">None</option>
                 </select>
               </label>

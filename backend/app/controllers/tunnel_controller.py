@@ -8,9 +8,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db
-from app.models.settings import CloudConnection, DeployedApp, TunnelConfig, Website
-from app.schemas.deploy_schemas import TunnelCreateRequest, TunnelUpdateRequest
+from app.models.settings import CloudConnection, DeployedApp, FrpAdminConfig, TunnelConfig, Website
+from app.schemas.deploy_schemas import (
+    FrpAdminCreateRequest,
+    FrpAdminUpdateRequest,
+    TunnelCreateRequest,
+    TunnelUpdateRequest,
+)
 from app.services.env_sync_service import emit_sync_event
+from app.services.frp_service import FrpService
 from app.services.package_manager import PackageManagerService
 from app.services.tunnel_service import TunnelProvisionError, TunnelService
 
@@ -19,11 +25,14 @@ router = APIRouter(prefix="/tunnel", tags=["Network Tunnels"])
 
 class CloudQuickConnectRequest(BaseModel):
     name: str
-    provider: str  # cloudflare, ngrok
+    provider: str  # cloudflare, ngrok, frp
     api_token: str
     base_url: Optional[str] = None
     authtoken: Optional[str] = None
     region: Optional[str] = ""
+    frp_server_addr: Optional[str] = ""
+    frp_bind_port: Optional[int] = 7000
+    frp_token: Optional[str] = ""
 
 
 async def _find_tunnel(db: AsyncSession, identifier: str) -> Optional[TunnelConfig]:
@@ -45,13 +54,19 @@ async def _conn_map(db: AsyncSession) -> Dict[int, CloudConnection]:
     return {c.id: c for c in res.scalars().all()}
 
 
+async def _frp_admin_map(db: AsyncSession) -> Dict[int, FrpAdminConfig]:
+    res = await db.execute(select(FrpAdminConfig))
+    return {a.id: a for a in res.scalars().all()}
+
+
 @router.get("/list")
 async def list_tunnels(db: AsyncSession = Depends(get_db)):
     res = await db.execute(select(TunnelConfig).order_by(TunnelConfig.id.desc()))
     db_tunnels = res.scalars().all()
     await TunnelService.sync_tunnel_runtime(db, db_tunnels)
     conns = await _conn_map(db)
-    return [TunnelService.serialize_tunnel(d, conns) for d in db_tunnels]
+    frp_admins = await _frp_admin_map(db)
+    return [TunnelService.serialize_tunnel(d, conns, frp_admins) for d in db_tunnels]
 
 
 @router.get("/clients")
@@ -61,7 +76,14 @@ async def get_tunnel_clients():
 
 @router.post("/clients/{provider}/install")
 async def install_tunnel_client(provider: str):
-    key_map = {"cloudflare": "cloudflared", "cloudflared": "cloudflared", "ngrok": "ngrok"}
+    key_map = {
+        "cloudflare": "cloudflared",
+        "cloudflared": "cloudflared",
+        "ngrok": "ngrok",
+        "frp": "frpc",
+        "frpc": "frpc",
+        "frps": "frps",
+    }
     pkg_key = key_map.get(provider.strip().lower())
     if not pkg_key:
         raise HTTPException(status_code=400, detail=f"Unsupported tunnel provider '{provider}'.")
@@ -72,7 +94,14 @@ async def install_tunnel_client(provider: str):
 
 @router.post("/clients/{provider}/uninstall")
 async def uninstall_tunnel_client(provider: str):
-    key_map = {"cloudflare": "cloudflared", "cloudflared": "cloudflared", "ngrok": "ngrok"}
+    key_map = {
+        "cloudflare": "cloudflared",
+        "cloudflared": "cloudflared",
+        "ngrok": "ngrok",
+        "frp": "frpc",
+        "frpc": "frpc",
+        "frps": "frps",
+    }
     pkg_key = key_map.get(provider.strip().lower())
     if not pkg_key:
         raise HTTPException(status_code=400, detail=f"Unsupported tunnel provider '{provider}'.")
@@ -126,7 +155,7 @@ async def list_tunnel_cloud_profiles(db: AsyncSession = Depends(get_db)):
     for r in rows:
         item = _serialize_conn(r)
         prov = (r.provider or "").lower()
-        item["tunnel_supported"] = prov in ("cloudflare", "ngrok")
+        item["tunnel_supported"] = prov in ("cloudflare", "ngrok", "frp")
         meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
         item["has_authtoken"] = bool(meta.get("authtoken"))
         profiles.append(item)
@@ -138,24 +167,43 @@ async def quick_connect_cloud_profile(req: CloudQuickConnectRequest, db: AsyncSe
     from app.controllers.cloud_controller import test_cloud_connection
 
     prov = req.provider.strip().lower()
-    if prov not in ("cloudflare", "ngrok"):
-        raise HTTPException(status_code=400, detail="Quick Cloud Connect supports 'cloudflare' or 'ngrok'.")
+    if prov not in ("cloudflare", "ngrok", "frp"):
+        raise HTTPException(status_code=400, detail="Quick Cloud Connect supports 'cloudflare', 'ngrok', or 'frp'.")
 
-    default_url = "https://api.cloudflare.com/client/v4" if prov == "cloudflare" else "https://api.ngrok.com"
+    if prov == "cloudflare":
+        default_url = "https://api.cloudflare.com/client/v4"
+        default_name = "Cloudflare API v4"
+        auth_type = "bearer"
+    elif prov == "ngrok":
+        default_url = "https://api.ngrok.com"
+        default_name = "Ngrok API"
+        auth_type = "bearer"
+    else:
+        default_url = "http://127.0.0.1:7500"
+        default_name = "FRP Server Admin API (frps)"
+        auth_type = "basic"
+
     base_url = (req.base_url or default_url).strip().rstrip("/")
     token = (req.api_token or "").strip()
-    if not token:
+    if not token and prov != "frp":
         raise HTTPException(status_code=400, detail="API token / key is required.")
 
     meta: Dict[str, Any] = {}
     if req.authtoken and req.authtoken.strip():
         meta["authtoken"] = req.authtoken.strip()
+    if prov == "frp":
+        if req.frp_server_addr and req.frp_server_addr.strip():
+            meta["server_addr"] = req.frp_server_addr.strip()
+        if req.frp_bind_port:
+            meta["bind_port"] = int(req.frp_bind_port)
+        if req.frp_token and req.frp_token.strip():
+            meta["frp_token"] = req.frp_token.strip()
 
     conn = CloudConnection(
-        name=req.name.strip() or ("Cloudflare API v4" if prov == "cloudflare" else "Ngrok API"),
+        name=req.name.strip() or default_name,
         provider=prov,
         base_url=base_url,
-        auth_type="bearer",
+        auth_type=auth_type if token else ("none" if prov == "frp" else auth_type),
         auth_header="Authorization",
         api_token=token,
         region=(req.region or "").strip(),
@@ -191,25 +239,256 @@ async def discover_tunnel_cloud_resources(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
+# =====================================================================
+# FRP MANAGER: ADMIN SERVERS (frps Local Hosting + Remote Admin API)
+# =====================================================================
+
+
+@router.get("/frp/admins")
+async def list_frp_admins(db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(FrpAdminConfig).order_by(FrpAdminConfig.id.desc()))
+    rows = res.scalars().all()
+    await FrpService.sync_admins_runtime(db, rows)
+    conns = await _conn_map(db)
+    return {"admins": [FrpService.serialize_admin(a, conns) for a in rows]}
+
+
+@router.post("/frp/admins")
+async def create_frp_admin(req: FrpAdminCreateRequest, db: AsyncSession = Depends(get_db)):
+    role = (req.role or "local").strip().lower()
+    if role not in ("local", "remote"):
+        raise HTTPException(status_code=400, detail="FRP Admin role must be 'local' or 'remote'.")
+    c_mode = (req.connect_mode or "manual").strip().lower()
+    if c_mode not in ("auto_cloud", "manual"):
+        raise HTTPException(status_code=400, detail="connect_mode must be 'auto_cloud' or 'manual'.")
+    if c_mode == "auto_cloud" and not req.cloud_connection_id:
+        raise HTTPException(status_code=400, detail="Select a Cloud Connect FRP profile for Auto Cloud Connect mode.")
+    if req.bind_port < 1 or req.bind_port > 65535:
+        raise HTTPException(status_code=400, detail="Bind port must be between 1 and 65535.")
+
+    adm = FrpAdminConfig(
+        name=req.name.strip() or ("Local FRP Server" if role == "local" else "Remote FRP Admin"),
+        role=role,
+        connect_mode=c_mode,
+        cloud_connection_id=req.cloud_connection_id,
+        server_addr=(req.server_addr or ("0.0.0.0" if role == "local" else "")).strip(),
+        bind_port=int(req.bind_port or 7000),
+        vhost_http_port=int(req.vhost_http_port if req.vhost_http_port is not None else 8080),
+        vhost_https_port=int(req.vhost_https_port if req.vhost_https_port is not None else 8443),
+        subdomain_host=(req.subdomain_host or "").strip(),
+        allow_ports=(req.allow_ports or "").strip(),
+        auth_token=(req.auth_token or "").strip(),
+        dashboard_url=(req.dashboard_url or "").strip(),
+        dashboard_port=int(req.dashboard_port if req.dashboard_port is not None else 7500),
+        dashboard_user=(req.dashboard_user or "admin").strip(),
+        dashboard_password=(req.dashboard_password or "admin").strip(),
+        execution_mode=(req.execution_mode or "native").lower(),
+        custom_toml=(req.custom_toml or "").strip(),
+        status="inactive",
+    )
+    db.add(adm)
+    await db.commit()
+    await db.refresh(adm)
+
+    if req.start_now:
+        try:
+            admin_out = await FrpService.launch_frps_admin(db, adm)
+        except TunnelProvisionError as exc:
+            await db.delete(adm)
+            await db.commit()
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    else:
+        conns = await _conn_map(db)
+        admin_out = FrpService.serialize_admin(adm, conns)
+
+    emit_sync_event("tunnel", "frp_admin_created", project_name=adm.name)
+    return {"success": True, "admin": admin_out}
+
+
+@router.put("/frp/admins/{admin_id}")
+async def update_frp_admin(admin_id: int, req: FrpAdminUpdateRequest, db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+
+    if req.name is not None:
+        adm.name = req.name.strip() or adm.name
+    if req.role is not None:
+        adm.role = req.role.strip().lower()
+    if req.connect_mode is not None:
+        adm.connect_mode = req.connect_mode.strip().lower()
+    if req.cloud_connection_id is not None:
+        adm.cloud_connection_id = req.cloud_connection_id or None
+    if req.server_addr is not None:
+        adm.server_addr = req.server_addr.strip()
+    if req.bind_port is not None:
+        if req.bind_port < 1 or req.bind_port > 65535:
+            raise HTTPException(status_code=400, detail="Bind port must be between 1 and 65535.")
+        adm.bind_port = int(req.bind_port)
+    if req.vhost_http_port is not None:
+        adm.vhost_http_port = int(req.vhost_http_port)
+    if req.vhost_https_port is not None:
+        adm.vhost_https_port = int(req.vhost_https_port)
+    if req.subdomain_host is not None:
+        adm.subdomain_host = req.subdomain_host.strip()
+    if req.allow_ports is not None:
+        adm.allow_ports = req.allow_ports.strip()
+    if req.auth_token is not None and req.auth_token.strip():
+        adm.auth_token = req.auth_token.strip()
+    if req.dashboard_url is not None:
+        adm.dashboard_url = req.dashboard_url.strip()
+    if req.dashboard_port is not None:
+        adm.dashboard_port = int(req.dashboard_port)
+    if req.dashboard_user is not None:
+        adm.dashboard_user = req.dashboard_user.strip()
+    if req.dashboard_password is not None and req.dashboard_password.strip():
+        adm.dashboard_password = req.dashboard_password.strip()
+    if req.execution_mode is not None:
+        adm.execution_mode = req.execution_mode.strip().lower()
+    if req.custom_toml is not None:
+        adm.custom_toml = req.custom_toml.strip()
+
+    await db.commit()
+    await db.refresh(adm)
+    conns = await _conn_map(db)
+    emit_sync_event("tunnel", "frp_admin_updated", project_name=adm.name)
+    return {"success": True, "admin": FrpService.serialize_admin(adm, conns)}
+
+
+@router.post("/frp/admins/{admin_id}/start")
+async def start_frp_admin(admin_id: int, db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+    try:
+        out = await FrpService.launch_frps_admin(db, adm)
+        emit_sync_event("tunnel", "frp_admin_started", project_name=adm.name)
+        return {"success": True, "message": f"FRP Admin '{adm.name}' online.", "admin": out}
+    except TunnelProvisionError as exc:
+        adm.status = "error"
+        adm.last_error = exc.message
+        adm.pid = None
+        await db.commit()
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@router.post("/frp/admins/{admin_id}/stop")
+async def stop_frp_admin(admin_id: int, db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+    await FrpService.stop_frps_admin(str(adm.id), pid=adm.pid, execution_mode=adm.execution_mode or "native")
+    adm.status = "inactive"
+    adm.pid = None
+    await db.commit()
+    await db.refresh(adm)
+    conns = await _conn_map(db)
+    emit_sync_event("tunnel", "frp_admin_stopped", project_name=adm.name)
+    return {"success": True, "message": f"FRP Admin '{adm.name}' stopped.", "admin": FrpService.serialize_admin(adm, conns)}
+
+
+@router.post("/frp/admins/{admin_id}/restart")
+async def restart_frp_admin(admin_id: int, db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+    try:
+        out = await FrpService.launch_frps_admin(db, adm)
+        emit_sync_event("tunnel", "frp_admin_restarted", project_name=adm.name)
+        return {"success": True, "message": f"FRP Admin '{adm.name}' restarted.", "admin": out}
+    except TunnelProvisionError as exc:
+        adm.status = "error"
+        adm.last_error = exc.message
+        adm.pid = None
+        await db.commit()
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@router.get("/frp/admins/{admin_id}/dashboard")
+async def inspect_frp_admin_dashboard(admin_id: int, db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+    cloud_conn = await db.get(CloudConnection, adm.cloud_connection_id) if adm.cloud_connection_id else None
+    dash = await FrpService.inspect_frps_admin(adm, cloud_conn=cloud_conn)
+    return {"admin": FrpService.serialize_admin(adm), **dash}
+
+
+@router.delete("/frp/admins/{admin_id}/offline-proxies")
+async def clear_frp_admin_offline_proxies(admin_id: int, db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+    cloud_conn = await db.get(CloudConnection, adm.cloud_connection_id) if adm.cloud_connection_id else None
+    return await FrpService.clear_offline_proxies(adm, cloud_conn=cloud_conn)
+
+
+@router.get("/frp/admins/{admin_id}/logs")
+async def get_frp_admin_logs(admin_id: int, lines: int = Query(200), db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+    return {
+        "id": adm.id,
+        "name": adm.name,
+        "status": adm.status,
+        "last_error": adm.last_error or "",
+        "text": FrpService.read_server_logs(adm.id, tail=max(20, min(1000, lines))),
+    }
+
+
+@router.delete("/frp/admins/{admin_id}")
+async def delete_frp_admin(admin_id: int, db: AsyncSession = Depends(get_db)):
+    adm = await db.get(FrpAdminConfig, admin_id)
+    if not adm:
+        raise HTTPException(status_code=404, detail="FRP Admin configuration not found.")
+    await FrpService.stop_frps_admin(str(adm.id), pid=adm.pid, execution_mode=adm.execution_mode or "native")
+    for p in (FrpService.server_log_path(adm.id), FrpService.server_toml_path(adm.id)):
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    name = adm.name
+    await db.delete(adm)
+    await db.commit()
+    emit_sync_event("tunnel", "frp_admin_deleted", project_name=name)
+    return {"success": True, "message": f"FRP Admin '{name}' deleted."}
+
+
+# =====================================================================
+# UNIFIED TUNNELS / FRP CLIENT (frpc) CRUD & LIFECYCLE
+# =====================================================================
+
+
 @router.post("/create")
 async def create_tunnel(req: TunnelCreateRequest, db: AsyncSession = Depends(get_db)):
     if req.local_port < 1 or req.local_port > 65535:
         raise HTTPException(status_code=400, detail="Local port must be between 1 and 65535.")
 
     t_type = (req.tunnel_type or "cloudflare").strip().lower()
-    if t_type not in ("cloudflare", "ngrok"):
-        raise HTTPException(status_code=400, detail="tunnel_type must be 'cloudflare' or 'ngrok'.")
+    if t_type not in ("cloudflare", "ngrok", "frp"):
+        raise HTTPException(status_code=400, detail="tunnel_type must be 'cloudflare', 'ngrok', or 'frp'.")
 
     c_mode = (req.connect_mode or "manual").strip().lower()
     if c_mode not in ("auto_cloud", "manual"):
         raise HTTPException(status_code=400, detail="connect_mode must be 'auto_cloud' or 'manual'.")
 
-    if c_mode == "auto_cloud" and not req.cloud_connection_id:
-        raise HTTPException(status_code=400, detail="Select a Cloud Connect API profile for Auto Cloud Connect mode.")
+    if c_mode == "auto_cloud":
+        if t_type == "frp":
+            if not req.cloud_connection_id and not req.frp_admin_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Select an FRP Cloud Connect profile or FRP Admin server for Auto mode.",
+                )
+        elif not req.cloud_connection_id:
+            raise HTTPException(status_code=400, detail="Select a Cloud Connect API profile for Auto Cloud Connect mode.")
 
     custom_dom = (req.custom_domain or "").strip().lower()
-    if not custom_dom and req.name and "." in req.name and " " not in req.name:
+    if not custom_dom and req.name and "." in req.name and " " not in req.name and t_type != "frp":
         custom_dom = req.name.strip().lower()
+
+    initial_remote = f"https://{custom_dom}" if (custom_dom and t_type != "frp") else ""
 
     db_item = TunnelConfig(
         name=req.name.strip() or (custom_dom or f"{t_type}-{req.local_port}"),
@@ -225,12 +504,23 @@ async def create_tunnel(req: TunnelCreateRequest, db: AsyncSession = Depends(get
         cloud_tunnel_id=(req.cloud_tunnel_id or "").strip(),
         auth_token=(req.auth_token or "").strip(),
         custom_domain=custom_dom,
+        frp_admin_id=req.frp_admin_id,
+        frp_server_addr=(req.frp_server_addr or "").strip(),
+        frp_server_port=int(req.frp_server_port or 7000),
+        frp_protocol=(req.frp_protocol or "http").strip().lower(),
+        frp_remote_port=req.frp_remote_port,
+        frp_subdomain=(req.frp_subdomain or "").strip().lower(),
+        frp_secret_key=(req.frp_secret_key or "").strip(),
+        frp_use_encryption=True if req.frp_use_encryption is None else bool(req.frp_use_encryption),
+        frp_use_compression=True if req.frp_use_compression is None else bool(req.frp_use_compression),
+        frp_web_port=req.frp_web_port,
+        frp_custom_toml=(req.frp_custom_toml or "").strip(),
         execution_mode=(req.execution_mode or "native").lower(),
         https_enabled=True if req.https_enabled is None else bool(req.https_enabled),
         websocket=True if req.websocket is None else bool(req.websocket),
         auto_start=True if req.auto_start is None else bool(req.auto_start),
         timeout=max(1, min(600, int(req.timeout or 30))),
-        remote_url=f"https://{custom_dom}" if custom_dom else "",
+        remote_url=initial_remote,
         status="inactive",
     )
     db.add(db_item)
@@ -241,13 +531,13 @@ async def create_tunnel(req: TunnelCreateRequest, db: AsyncSession = Depends(get
         try:
             tunnel_res = await TunnelService.launch_tunnel(db, db_item)
         except TunnelProvisionError as exc:
-            # Remove unfinished item if initial create+connect failed so user can fix input cleanly
             await db.delete(db_item)
             await db.commit()
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
     else:
         conns = await _conn_map(db)
-        tunnel_res = TunnelService.serialize_tunnel(db_item, conns)
+        frp_admins = await _frp_admin_map(db)
+        tunnel_res = TunnelService.serialize_tunnel(db_item, conns, frp_admins)
 
     emit_sync_event("tunnel", "created", project_name=db_item.name, domain=db_item.custom_domain or "")
     return {
@@ -297,6 +587,28 @@ async def update_tunnel(tunnel_id: str, req: TunnelUpdateRequest, db: AsyncSessi
             rec.auth_token = ""
         elif req.auth_token.strip():
             rec.auth_token = req.auth_token.strip()
+    if req.frp_admin_id is not None:
+        rec.frp_admin_id = req.frp_admin_id or None
+    if req.frp_server_addr is not None:
+        rec.frp_server_addr = req.frp_server_addr.strip()
+    if req.frp_server_port is not None:
+        rec.frp_server_port = int(req.frp_server_port)
+    if req.frp_protocol is not None:
+        rec.frp_protocol = req.frp_protocol.strip().lower()
+    if req.frp_remote_port is not None:
+        rec.frp_remote_port = req.frp_remote_port or None
+    if req.frp_subdomain is not None:
+        rec.frp_subdomain = req.frp_subdomain.strip().lower()
+    if req.frp_secret_key is not None and req.frp_secret_key.strip():
+        rec.frp_secret_key = req.frp_secret_key.strip()
+    if req.frp_use_encryption is not None:
+        rec.frp_use_encryption = bool(req.frp_use_encryption)
+    if req.frp_use_compression is not None:
+        rec.frp_use_compression = bool(req.frp_use_compression)
+    if req.frp_web_port is not None:
+        rec.frp_web_port = req.frp_web_port or None
+    if req.frp_custom_toml is not None:
+        rec.frp_custom_toml = req.frp_custom_toml.strip()
     if req.execution_mode is not None:
         rec.execution_mode = req.execution_mode.strip().lower()
     if req.https_enabled is not None:
@@ -316,8 +628,9 @@ async def update_tunnel(tunnel_id: str, req: TunnelUpdateRequest, db: AsyncSessi
     await db.commit()
     await db.refresh(rec)
     conns = await _conn_map(db)
+    frp_admins = await _frp_admin_map(db)
     emit_sync_event("tunnel", "updated", project_name=rec.name, domain=rec.custom_domain or "")
-    return {"success": True, "tunnel": TunnelService.serialize_tunnel(rec, conns)}
+    return {"success": True, "tunnel": TunnelService.serialize_tunnel(rec, conns, frp_admins)}
 
 
 @router.post("/{tunnel_id}/start")
@@ -347,8 +660,13 @@ async def stop_tunnel(tunnel_id: str, db: AsyncSession = Depends(get_db)):
         await db.commit()
         await db.refresh(rec)
         conns = await _conn_map(db)
+        frp_admins = await _frp_admin_map(db)
         emit_sync_event("tunnel", "stopped", project_name=rec.name, domain=rec.custom_domain or "")
-        return {"success": True, "message": f"Tunnel '{rec.name}' stopped.", "tunnel": TunnelService.serialize_tunnel(rec, conns)}
+        return {
+            "success": True,
+            "message": f"Tunnel '{rec.name}' stopped.",
+            "tunnel": TunnelService.serialize_tunnel(rec, conns, frp_admins),
+        }
 
     await TunnelService.stop_tunnel(tunnel_id)
     return {"success": True, "message": f"Tunnel {tunnel_id} stopped."}
@@ -392,12 +710,12 @@ async def delete_tunnel(tunnel_id: str, db: AsyncSession = Depends(get_db)):
     rec = await _find_tunnel(db, tunnel_id)
     if rec:
         await TunnelService.stop_tunnel(str(rec.id), pid=rec.pid, execution_mode=rec.execution_mode or "native")
-        log_file = TunnelService.log_path(str(rec.id))
-        if os.path.isfile(log_file):
-            try:
-                os.remove(log_file)
-            except Exception:
-                pass
+        for p in (TunnelService.log_path(str(rec.id)), FrpService.client_toml_path(rec.id)):
+            if os.path.isfile(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
         name = rec.name
         await db.delete(rec)
         await db.commit()

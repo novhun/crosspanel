@@ -13,7 +13,7 @@ export interface CloudProviderPreset {
   category?: "panel" | "compute" | "dns" | "paas" | "git" | "notify" | "custom" | string;
   description: string;
   default_base_url: string;
-  auth_type: "bearer" | "api_key" | "header" | "none";
+  auth_type: "bearer" | "api_key" | "header" | "basic" | "none";
   auth_header: string;
   token_hint: string;
   sample_endpoints?: CloudSampleEndpoint[];
