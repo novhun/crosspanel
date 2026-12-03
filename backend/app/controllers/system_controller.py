@@ -485,136 +485,25 @@ def _run_log_cmd(cmd: List[str], limit: int) -> List[str]:
 
 @router.get("/logs")
 async def get_system_logs(
-    lines: int = Query(60, ge=10, le=200),
+    lines: int = Query(100, ge=10, le=500),
     category: str = Query("System"),
+    db: AsyncSession = Depends(get_db),
 ):
-    sys_name = platform.system()
-    cat = category.strip().lower()
-    raw_lines: List[tuple] = []  # (source, line)
+    from app.services.log_service import collect_logs
 
-    def collect() -> List[tuple]:
-        items: List[tuple] = []
-        if cat == "website":
-            web_logs = [
-                ("nginx/error", "/var/log/nginx/error.log"),
-                ("nginx/access", "/var/log/nginx/access.log"),
-                ("apache2/error", "/var/log/apache2/error.log"),
-                ("httpd/error", "/var/log/httpd/error_log"),
-                ("nginx/error", "/opt/homebrew/var/log/nginx/error.log"),
-                ("nginx/access", "/opt/homebrew/var/log/nginx/access.log"),
-                ("nginx/error", "/usr/local/var/log/nginx/error.log"),
-            ]
-            for src, p in web_logs:
-                for line in _tail_file(p, max(10, lines // 2)):
-                    items.append((src, line))
+    return await collect_logs(category=category, lines=lines, db=db)
 
-            # Include real runtime logs from CrossPanel-managed web projects
-            if os.path.isdir(settings.PROJECTS_DIR):
-                for proj in sorted(os.listdir(settings.PROJECTS_DIR)):
-                    proj_dir = os.path.join(settings.PROJECTS_DIR, proj)
-                    if not os.path.isdir(proj_dir):
-                        continue
-                    for fn in ("runtime.log", "access.log", "error.log", "app.log"):
-                        log_path = os.path.join(proj_dir, fn)
-                        for line in _tail_file(log_path, 25):
-                            items.append((proj, line))
 
-            # Include deploy/install task logs from TaskQueueManager
-            try:
-                from app.services.task_queue import TaskQueueManager
-                for t in TaskQueueManager.list_tasks():
-                    if t.get("category") in ("install", "deploy", "update", "general"):
-                        for line in (t.get("logs") or [])[-15:]:
-                            items.append((t.get("name", "deploy")[:32], line))
-            except Exception:
-                pass
-        elif cat == "service":
-            if sys_name == "Linux":
-                out = _run_log_cmd(
-                    ["journalctl", "-u", "nginx", "-u", "mariadb", "-u", "mysql", "-u", "docker", "-u", "redis", "-n", str(lines), "--no-pager"],
-                    lines,
-                )
-                for line in out:
-                    items.append(("systemd", line))
-            elif sys_name == "Darwin":
-                for log_dir in ("/opt/homebrew/var/log", "/usr/local/var/log"):
-                    if os.path.isdir(log_dir):
-                        for root, _dirs, files in os.walk(log_dir):
-                            for fn in files:
-                                if fn.endswith(".log"):
-                                    for line in _tail_file(os.path.join(root, fn), 20):
-                                        items.append((fn, line))
-            elif sys_name == "Windows":
-                out = _run_log_cmd(
-                    ["powershell", "-NoProfile", "-Command", f"Get-EventLog -LogName Application -Newest {lines} | Format-Table -HideTableHeaders TimeGenerated,Source,Message"],
-                    lines,
-                )
-                for line in out:
-                    items.append(("EventLog", line))
+@router.post("/logs/clear")
+async def clear_system_logs(
+    category: str = Query("Panel"),
+    _admin: User = Depends(require_admin),
+):
+    from app.services.log_service import clear_managed_logs, append_panel_log
 
-            try:
-                from app.services.task_queue import TaskQueueManager
-                for t in TaskQueueManager.list_tasks():
-                    if t.get("category") in ("service", "install", "fix"):
-                        for line in (t.get("logs") or [])[-15:]:
-                            items.append((t.get("name", "service")[:32], line))
-            except Exception:
-                pass
-        else:
-            if sys_name == "Linux":
-                out = _run_log_cmd(["journalctl", "-n", str(lines), "--no-pager"], lines)
-                if out:
-                    for line in out:
-                        items.append(("journald", line))
-                else:
-                    for p in ("/var/log/syslog", "/var/log/messages"):
-                        for line in _tail_file(p, lines):
-                            items.append((os.path.basename(p), line))
-            elif sys_name == "Darwin":
-                sys_log = _tail_file("/var/log/system.log", lines)
-                if sys_log:
-                    for line in sys_log:
-                        items.append(("system.log", line))
-                else:
-                    out = _run_log_cmd(["log", "show", "--last", "2m", "--style", "compact"], lines)
-                    for line in out:
-                        items.append(("os_log", line))
-            elif sys_name == "Windows":
-                out = _run_log_cmd(
-                    ["powershell", "-NoProfile", "-Command", f"Get-EventLog -LogName System -Newest {lines} | Format-Table -HideTableHeaders TimeGenerated,Source,Message"],
-                    lines,
-                )
-                for line in out:
-                    items.append(("SystemEvent", line))
-
-            # Include CrossPanel task queue logs so system activity is always visible
-            try:
-                from app.services.task_queue import TaskQueueManager
-                for t in TaskQueueManager.list_tasks():
-                    for line in (t.get("logs") or [])[-10:]:
-                        items.append((t.get("name", "crosspanel")[:32], line))
-            except Exception:
-                pass
-        return items[-lines:]
-
-    raw_lines = await asyncio.to_thread(collect)
-    now_str = datetime.datetime.now().strftime("%H:%M:%S")
-    entries = []
-    for idx, (src, line) in enumerate(raw_lines, start=1):
-        entries.append({
-            "id": idx,
-            "time": now_str,
-            "category": category if category in ("System", "Service", "Website") else "System",
-            "source": src,
-            "level": _classify_level(line),
-            "message": line[:200],
-            "detail": line,
-        })
-
-    return {
-        "logs": [line for _src, line in raw_lines],
-        "entries": entries,
-    }
+    cleared = clear_managed_logs(category)
+    append_panel_log("Panel", "system/logs", f"Cleared managed log files for category={category}: {', '.join(cleared) or 'none'}", "Info")
+    return {"success": True, "cleared": cleared, "category": category}
 
 
 @router.get("/updates/check")

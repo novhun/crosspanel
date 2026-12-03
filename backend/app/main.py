@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
-from fastapi import Depends, FastAPI
+import time
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.db.database import init_db, AsyncSessionLocal
 from app.services.auth_service import AuthService
+from app.services.log_service import append_panel_log
 from app.controllers import (
     system_controller,
     service_controller,
@@ -35,6 +37,7 @@ async def lifespan(app: FastAPI):
         install_cli_global()
     except Exception:
         pass
+    append_panel_log("Panel", "crosspanel/startup", f"{settings.PROJECT_NAME} v{settings.VERSION} started on {settings.HOST_OS}", "Info")
     yield
     # Shutdown logic if any
 
@@ -53,6 +56,47 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def panel_audit_log_middleware(request: Request, call_next):
+    started = time.perf_counter()
+    path = request.url.path
+    method = request.method.upper()
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        append_panel_log(
+            "Panel",
+            "api/error",
+            f"{method} {path} -> 500 ({elapsed_ms}ms) unhandled {type(exc).__name__}: {exc}",
+            "Error",
+        )
+        raise
+
+    status_code = response.status_code
+    should_log = (
+        path.startswith(settings.API_PREFIX)
+        and not path.startswith(f"{settings.API_PREFIX}/system/logs")
+        and (method in ("POST", "PUT", "PATCH", "DELETE") or status_code >= 400)
+    )
+    if should_log:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        client_ip = request.client.host if request.client else "127.0.0.1"
+        level = "Error" if status_code >= 500 else ("Warning" if status_code >= 400 else "Info")
+        target_cat = "Panel"
+        if path.startswith(f"{settings.API_PREFIX}/ftp"):
+            target_cat = "FTP"
+        elif path.startswith(f"{settings.API_PREFIX}/databases"):
+            target_cat = "Database"
+        append_panel_log(
+            target_cat,
+            f"api/{method.lower()}",
+            f"{method} {path} -> {status_code} ({elapsed_ms}ms) from {client_ip}",
+            level,
+        )
+    return response
 
 # Include Routers
 _auth_deps = [Depends(auth_controller.get_current_user)]

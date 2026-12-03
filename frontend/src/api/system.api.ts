@@ -16,19 +16,34 @@ export const systemApi = {
 
   getDiagnostics: () => apiClient.get<HardwareDiagnostics>("/system/diagnostics"),
 
-  getLogs: (lines = 60, category = "System") =>
+  getLogs: (lines = 100, category = "All") =>
     apiClient.get<{
+      category?: string;
+      available_categories?: string[];
+      sources?: string[];
+      summary?: {
+        total: number;
+        info: number;
+        warning: number;
+        error: number;
+        by_category?: Record<string, number>;
+      };
       logs: string[];
       entries?: Array<{
         id: number;
         time: string;
-        category: "System" | "Service" | "Website";
+        category: "System" | "Service" | "Website" | "Database" | "Terminal" | "SSH" | "FTP" | "Panel";
         source: string;
         level: "Info" | "Warning" | "Error";
         message: string;
         detail: string;
       }>;
     }>(`/system/logs?lines=${lines}&category=${encodeURIComponent(category)}`),
+
+  clearLogs: (category: string) =>
+    apiClient.post<{ success: boolean; cleared: string[]; category: string }>(
+      `/system/logs/clear?category=${encodeURIComponent(category)}`,
+    ),
 
   checkUpdates: () =>
     apiClient.get<{
