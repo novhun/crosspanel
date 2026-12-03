@@ -224,3 +224,40 @@ class SubAccount(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+
+class CloudConnection(Base):
+    __tablename__ = "cloud_connections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    provider = Column(String(50), nullable=False, default="custom")  # crosspanel, cloudflare, digitalocean, hetzner, vultr, linode, github, custom
+    base_url = Column(String(255), nullable=False)
+    auth_type = Column(String(30), default="bearer")  # bearer, api_key, header, none
+    auth_header = Column(String(80), default="Authorization")
+    api_token = Column(Text, default="")
+    region = Column(String(80), default="")
+    status = Column(String(30), default="pending")  # connected, error, pending
+    last_message = Column(String(255), default="")
+    last_checked = Column(DateTime, nullable=True)
+    meta_json = Column(Text, default="{}")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CloudWebhook(Base):
+    __tablename__ = "cloud_webhooks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    hook_token = Column(String(100), unique=True, index=True, nullable=False)
+    secret = Column(String(120), default="")
+    feature = Column(String(50), nullable=False)  # service, docker, website, database, deploy, system
+    action = Column(String(50), nullable=False)   # restart, start, stop, toggle, ssl, backup, update
+    target = Column(String(150), default="")      # service/container/domain/db name
+    enabled = Column(Boolean, default=True)
+    run_count = Column(Integer, default=0)
+    last_triggered = Column(DateTime, nullable=True)
+    last_status = Column(String(40), default="ready")
+    last_message = Column(String(255), default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+

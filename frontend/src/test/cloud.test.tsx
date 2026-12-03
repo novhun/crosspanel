@@ -1,0 +1,67 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CloudWorkspace } from "@/components/cp/CloudWorkspace";
+
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), {
+    success: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+  }),
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("CloudWorkspace", () => {
+  it("renders real logos for cloud providers like Applications", () => {
+    render(<CloudWorkspace />);
+    expect(screen.getByAltText("Remote CrossPanel Node logo")).toHaveAttribute("src", "/icon.png");
+    expect(screen.getByAltText("Cloudflare API v4 logo")).toHaveAttribute(
+      "src",
+      "https://skillicons.dev/icons?i=cloudflare"
+    );
+    expect(screen.getByAltText("DigitalOcean API v2 logo")).toHaveAttribute(
+      "src",
+      "https://cdn.simpleicons.org/digitalocean/0080FF"
+    );
+  });
+
+  it("filters provider presets by category and search", () => {
+    render(<CloudWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "DNS & Edge" }));
+    expect(screen.getByText("Cloudflare API v4")).toBeInTheDocument();
+    expect(screen.queryByText("DigitalOcean API v2")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "All Providers" }));
+    fireEvent.change(screen.getByPlaceholderText("Search providers..."), { target: { value: "hetzner" } });
+    expect(screen.getByText("Hetzner Cloud API")).toBeInTheDocument();
+    expect(screen.queryByText("Cloudflare API v4")).not.toBeInTheDocument();
+  });
+
+  it("bridges a Panel Control command into the Webhook builder", () => {
+    render(<CloudWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "Panel Control" }));
+    fireEvent.click(screen.getByRole("button", { name: /Databases & Backups/i }));
+    fireEvent.click(screen.getByRole("button", { name: "backup" }));
+    fireEvent.change(screen.getByPlaceholderText("Enter name, domain, or ID"), {
+      target: { value: "app_prod" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Save as Inbound Webhook/i }));
+
+    expect(screen.getByPlaceholderText("Restart Nginx After Deploy")).toHaveValue(
+      "Databases & Backups: backup app_prod"
+    );
+    expect(screen.getByPlaceholderText("nginx, wordpress-native.localhost, or db name")).toHaveValue("app_prod");
+  });
+
+  it("loads provider sample endpoint into the API Console", () => {
+    render(<CloudWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "API Console" }));
+    fireEvent.click(screen.getByRole("button", { name: /Services List/i }));
+    expect(screen.getByLabelText("Endpoint path")).toHaveValue("/service/list");
+    expect(screen.getByLabelText("HTTP method")).toHaveValue("GET");
+  });
+});

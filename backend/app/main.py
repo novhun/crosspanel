@@ -20,6 +20,7 @@ from app.controllers import (
     task_controller,
     website_controller,
     sub_account_controller,
+    cloud_controller,
 )
 
 @asynccontextmanager
@@ -71,6 +72,8 @@ app.include_router(ftp_controller.router, prefix=settings.API_PREFIX, dependenci
 app.include_router(task_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(website_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
 app.include_router(sub_account_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(cloud_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(cloud_controller.public_cloud_router, prefix=settings.API_PREFIX)
 
 @app.get("/")
 async def root():

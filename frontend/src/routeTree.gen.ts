@@ -15,6 +15,7 @@ import { Route as AiRouteImport } from './routes/ai'
 import { Route as ApplicationsRouteImport } from './routes/applications'
 import { Route as AutomationRouteImport } from './routes/automation'
 import { Route as BackupsRouteImport } from './routes/backups'
+import { Route as CloudRouteImport } from './routes/cloud'
 import { Route as CronRouteImport } from './routes/cron'
 import { Route as DatabasesRouteImport } from './routes/databases'
 import { Route as DeploymentsRouteImport } from './routes/deployments'
@@ -62,6 +63,11 @@ const AutomationRoute = AutomationRouteImport.update({
 const BackupsRoute = BackupsRouteImport.update({
   id: '/backups',
   path: '/backups',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const CloudRoute = CloudRouteImport.update({
+  id: '/cloud',
+  path: '/cloud',
   getParentRoute: () => rootRouteImport,
 } as any)
 const CronRoute = CronRouteImport.update({
@@ -163,6 +169,7 @@ export interface FileRoutesByFullPath {
   '/applications': typeof ApplicationsRoute
   '/automation': typeof AutomationRoute
   '/backups': typeof BackupsRoute
+  '/cloud': typeof CloudRoute
   '/cron': typeof CronRoute
   '/databases': typeof DatabasesRoute
   '/deployments': typeof DeploymentsRoute
@@ -189,6 +196,7 @@ export interface FileRoutesByTo {
   '/applications': typeof ApplicationsRoute
   '/automation': typeof AutomationRoute
   '/backups': typeof BackupsRoute
+  '/cloud': typeof CloudRoute
   '/cron': typeof CronRoute
   '/databases': typeof DatabasesRoute
   '/deployments': typeof DeploymentsRoute
@@ -216,6 +224,7 @@ export interface FileRoutesById {
   '/applications': typeof ApplicationsRoute
   '/automation': typeof AutomationRoute
   '/backups': typeof BackupsRoute
+  '/cloud': typeof CloudRoute
   '/cron': typeof CronRoute
   '/databases': typeof DatabasesRoute
   '/deployments': typeof DeploymentsRoute
@@ -244,6 +253,7 @@ export interface FileRouteTypes {
     | '/applications'
     | '/automation'
     | '/backups'
+    | '/cloud'
     | '/cron'
     | '/databases'
     | '/deployments'
@@ -270,6 +280,7 @@ export interface FileRouteTypes {
     | '/applications'
     | '/automation'
     | '/backups'
+    | '/cloud'
     | '/cron'
     | '/databases'
     | '/deployments'
@@ -296,6 +307,7 @@ export interface FileRouteTypes {
     | '/applications'
     | '/automation'
     | '/backups'
+    | '/cloud'
     | '/cron'
     | '/databases'
     | '/deployments'
@@ -323,6 +335,7 @@ export interface RootRouteChildren {
   ApplicationsRoute: typeof ApplicationsRoute
   AutomationRoute: typeof AutomationRoute
   BackupsRoute: typeof BackupsRoute
+  CloudRoute: typeof CloudRoute
   CronRoute: typeof CronRoute
   DatabasesRoute: typeof DatabasesRoute
   DeploymentsRoute: typeof DeploymentsRoute
@@ -385,6 +398,13 @@ declare module '@tanstack/react-router' {
       path: '/backups'
       fullPath: '/backups'
       preLoaderRoute: typeof BackupsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/cloud': {
+      id: '/cloud'
+      path: '/cloud'
+      fullPath: '/cloud'
+      preLoaderRoute: typeof CloudRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/cron': {
@@ -523,6 +543,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApplicationsRoute: ApplicationsRoute,
   AutomationRoute: AutomationRoute,
   BackupsRoute: BackupsRoute,
+  CloudRoute: CloudRoute,
   CronRoute: CronRoute,
   DatabasesRoute: DatabasesRoute,
   DeploymentsRoute: DeploymentsRoute,
