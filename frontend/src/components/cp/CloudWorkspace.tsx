@@ -322,6 +322,7 @@ export function CloudWorkspace() {
     auth_header: "Authorization",
     api_token: "",
     region: "",
+    meta: {},
   });
 
   // Remote Resources & Actions
@@ -475,20 +476,26 @@ export function CloudWorkspace() {
       auth_header: p.auth_header,
       api_token: "",
       region: "",
+      meta: {},
     });
     setModalOpen(true);
   };
 
   const openEditModal = (c: CloudConnectionItem) => {
     setEditingId(c.id);
+    const normalizedAuthType =
+      c.provider === "cloudflare" && c.auth_header.trim().toLowerCase() === "authorization" && c.auth_type === "api_key"
+        ? "bearer"
+        : c.auth_type;
     setForm({
       name: c.name,
       provider: c.provider,
       base_url: c.base_url,
-      auth_type: c.auth_type,
+      auth_type: normalizedAuthType,
       auth_header: c.auth_header,
       api_token: "",
       region: c.region,
+      meta: c.meta ? { ...c.meta } : {},
     });
     setModalOpen(true);
   };
@@ -991,6 +998,11 @@ export function CloudWorkspace() {
                             <span className="flex items-center gap-1 font-mono">
                               <KeyRound className="h-3 w-3 text-cyan" />
                               {c.masked_token}
+                            </span>
+                          )}
+                          {Boolean(c.meta?.["account_id"]) && (
+                            <span className="rounded-md border border-cyan/25 bg-cyan/10 px-2 py-0.5 font-mono text-[11px] text-cyan">
+                              Account: {String(c.meta["account_id"])}
                             </span>
                           )}
                         </div>
@@ -1849,6 +1861,26 @@ export function CloudWorkspace() {
                 <input className={inputCls} value={form.auth_header} onChange={(e) => setForm({ ...form, auth_header: e.target.value })} />
               </label>
             </div>
+
+            {form.provider === "cloudflare" && (
+              <label className="block space-y-1.5 text-sm">
+                <span className="flex items-center justify-between gap-2">
+                  <span>Cloudflare Account ID</span>
+                  <span className="text-[11px] text-muted-foreground">Required for cfat_ Account API Tokens</span>
+                </span>
+                <input
+                  className={`${inputCls} font-mono`}
+                  placeholder="32-char hex Account ID (e.g. a1b2c3d4e5f6...)"
+                  value={String(form.meta?.["account_id"] || "")}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      meta: { ...(form.meta || {}), account_id: e.target.value },
+                    })
+                  }
+                />
+              </label>
+            )}
 
             {form.auth_type !== "none" && (
               <label className="block space-y-1.5 text-sm">

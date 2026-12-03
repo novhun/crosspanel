@@ -205,6 +205,7 @@ export interface TunnelCloudProfile {
   last_message: string;
   tunnel_supported: boolean;
   has_authtoken: boolean;
+  meta?: Record<string, unknown>;
 }
 
 export interface TunnelCloudResourcesResponse {

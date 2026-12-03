@@ -64,4 +64,11 @@ describe("CloudWorkspace", () => {
     expect(screen.getByLabelText("Endpoint path")).toHaveValue("/service/list");
     expect(screen.getByLabelText("HTTP method")).toHaveValue("GET");
   });
+
+  it("shows Cloudflare Account ID input and Bearer auth when adding Cloudflare API v4", () => {
+    render(<CloudWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: /Cloudflare API v4/i }));
+    expect(screen.getByText("Cloudflare Account ID")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/32-char hex Account ID/i)).toBeInTheDocument();
+  });
 });

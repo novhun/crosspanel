@@ -197,15 +197,46 @@ class TunnelService:
         warnings: List[str] = []
 
         if prov == "cloudflare":
-            acc_res = await _cloud_http(conn, "GET", "/accounts?per_page=20")
-            zone_res = await _cloud_http(conn, "GET", "/zones?per_page=50")
+            try:
+                cmeta = json.loads(conn.meta_json or "{}")
+                if not isinstance(cmeta, dict):
+                    cmeta = {}
+            except Exception:
+                cmeta = {}
+            meta_acct = str(
+                cmeta.get("account_id")
+                or (conn.region if re.fullmatch(r"[a-f0-9]{32}", (conn.region or "").strip(), flags=re.I) else "")
+                or ""
+            ).strip()
 
             accounts: List[Dict[str, Any]] = []
+            if meta_acct:
+                accounts.append({
+                    "id": meta_acct,
+                    "name": str(cmeta.get("account_name") or f"Configured Account ({meta_acct[:8]}…)"),
+                })
+
+            acc_res = await _cloud_http(conn, "GET", "/accounts?per_page=20")
             if acc_res.get("ok") and isinstance(acc_res.get("data"), dict):
+                seen_ids = {a["id"] for a in accounts}
                 for acc in acc_res["data"].get("result", []) or []:
-                    accounts.append({"id": acc.get("id", ""), "name": acc.get("name", "")})
-            else:
+                    aid = str(acc.get("id", "") or "")
+                    if aid and aid not in seen_ids:
+                        seen_ids.add(aid)
+                        accounts.append({"id": aid, "name": acc.get("name", "")})
+            elif not meta_acct:
                 warnings.append(_extract_api_error(acc_res, "Accounts lookup"))
+
+            selected_account = (
+                account_id.strip()
+                or meta_acct
+                or (accounts[0]["id"] if accounts else "")
+            )
+
+            z_path = f"/zones?account.id={selected_account}&per_page=50" if selected_account else "/zones?per_page=50"
+            zone_res = await _cloud_http(conn, "GET", z_path)
+            if not zone_res.get("ok") and selected_account:
+                zone_res = await _cloud_http(conn, "GET", "/zones?per_page=50")
 
             zones: List[Dict[str, Any]] = []
             if zone_res.get("ok") and isinstance(zone_res.get("data"), dict):
@@ -219,11 +250,8 @@ class TunnelService:
             else:
                 warnings.append(_extract_api_error(zone_res, "Zones lookup"))
 
-            selected_account = (
-                account_id.strip()
-                or (accounts[0]["id"] if accounts else "")
-                or (zones[0].get("account_id", "") if zones else "")
-            )
+            if not selected_account and zones:
+                selected_account = zones[0].get("account_id", "")
 
             cf_tunnels: List[Dict[str, Any]] = []
             if selected_account:
@@ -370,12 +398,26 @@ class TunnelService:
 
         cls.append_log(tunnel_key, f"Auto Cloud Connect: querying Cloudflare API via profile '{conn.name}'...")
 
-        acct_id = (account_id or "").strip()
+        try:
+            cmeta = json.loads(conn.meta_json or "{}")
+            if not isinstance(cmeta, dict):
+                cmeta = {}
+        except Exception:
+            cmeta = {}
+
+        acct_id = (
+            (account_id or "").strip()
+            or str(cmeta.get("account_id") or "").strip()
+            or (conn.region.strip() if re.fullmatch(r"[a-f0-9]{32}", (conn.region or "").strip(), flags=re.I) else "")
+        )
         selected_zone_id = (zone_id or "").strip()
 
         zones_list: List[Dict[str, Any]] = []
         if not selected_zone_id or not acct_id:
-            z_res = await _cloud_http(conn, "GET", "/zones?per_page=50")
+            z_path = f"/zones?account.id={acct_id}&per_page=50" if acct_id else "/zones?per_page=50"
+            z_res = await _cloud_http(conn, "GET", z_path)
+            if not z_res.get("ok") and acct_id:
+                z_res = await _cloud_http(conn, "GET", "/zones?per_page=50")
             if z_res.get("ok") and isinstance(z_res.get("data"), dict):
                 zones_list = z_res["data"].get("result", []) or []
 

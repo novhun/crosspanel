@@ -27,6 +27,7 @@ class CloudQuickConnectRequest(BaseModel):
     name: str
     provider: str  # cloudflare, ngrok, frp
     api_token: str
+    account_id: Optional[str] = ""
     base_url: Optional[str] = None
     authtoken: Optional[str] = None
     region: Optional[str] = ""
@@ -194,6 +195,8 @@ async def quick_connect_cloud_profile(req: CloudQuickConnectRequest, db: AsyncSe
         raise HTTPException(status_code=400, detail="API token / key is required.")
 
     meta: Dict[str, Any] = {}
+    if prov == "cloudflare" and req.account_id and req.account_id.strip():
+        meta["account_id"] = req.account_id.strip()
     if req.authtoken and req.authtoken.strip():
         meta["authtoken"] = req.authtoken.strip()
     if prov == "frp":

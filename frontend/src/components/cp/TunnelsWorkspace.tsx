@@ -244,6 +244,7 @@ export function TunnelsWorkspace() {
   const [quickCloudName, setQuickCloudName] = useState("");
   const [quickCloudBaseUrl, setQuickCloudBaseUrl] = useState("");
   const [quickCloudToken, setQuickCloudToken] = useState("");
+  const [quickCloudAccountId, setQuickCloudAccountId] = useState("");
   const [quickCloudAuthtoken, setQuickCloudAuthtoken] = useState("");
   const [quickCloudFrpAddr, setQuickCloudFrpAddr] = useState("");
   const [quickCloudFrpBindPort, setQuickCloudFrpBindPort] = useState("7000");
@@ -374,6 +375,7 @@ export function TunnelsWorkspace() {
     setQuickCloudName("");
     setQuickCloudBaseUrl("");
     setQuickCloudToken("");
+    setQuickCloudAccountId("");
     setQuickCloudAuthtoken("");
     setQuickCloudFrpAddr("");
     setQuickCloudFrpBindPort("7000");
@@ -387,6 +389,7 @@ export function TunnelsWorkspace() {
     } else {
       const matching = matchingCloudProfiles(provider);
       const preferredConn = matching.find((p) => p.status === "connected") || matching[0] || null;
+      const savedAcctId = preferredConn?.meta?.["account_id"] ? String(preferredConn.meta["account_id"]) : "";
       const firstFrpAdmin =
         presetFrpAdminId ?? (provider === "FRP" ? frpAdmins[0]?.id ?? null : null);
       const initialConnect: ConnectMode =
@@ -398,6 +401,7 @@ export function TunnelsWorkspace() {
         provider,
         connectMode: initialConnect,
         cloudConnectionId: initialConnect === "auto_cloud" ? (preferredConn?.id ?? null) : null,
+        cloudAccountId: initialConnect === "auto_cloud" ? savedAcctId : "",
         frpAdminId: provider === "FRP" && initialConnect === "auto_cloud" ? firstFrpAdmin : null,
         frpServerAddr:
           matchedAdm && matchedAdm.server_addr !== "0.0.0.0"
@@ -406,7 +410,7 @@ export function TunnelsWorkspace() {
         frpServerPort: matchedAdm ? String(matchedAdm.bind_port || 7000) : "7000",
       });
       if (!isTestMode && initialConnect === "auto_cloud" && preferredConn?.id && !firstFrpAdmin) {
-        discoverResourcesFor(preferredConn.id);
+        discoverResourcesFor(preferredConn.id, savedAcctId);
       }
     }
     setError("");
@@ -422,6 +426,7 @@ export function TunnelsWorkspace() {
     setQuickCloudSaving(true);
     setCloudResError("");
     try {
+      const acctInput = quickCloudAccountId.trim();
       const res = await tunnelApi.quickConnectCloud({
         name:
           quickCloudName.trim() ||
@@ -432,6 +437,7 @@ export function TunnelsWorkspace() {
             : "FRP Server Admin API (frps)"),
         provider: prov,
         api_token: quickCloudToken.trim(),
+        ...(prov === "cloudflare" && acctInput ? { account_id: acctInput } : {}),
         ...(quickCloudBaseUrl.trim() ? { base_url: quickCloudBaseUrl.trim() } : {}),
         ...(quickCloudAuthtoken.trim() ? { authtoken: quickCloudAuthtoken.trim() } : {}),
         ...(prov === "frp" && quickCloudFrpAddr.trim() ? { frp_server_addr: quickCloudFrpAddr.trim() } : {}),
@@ -441,15 +447,25 @@ export function TunnelsWorkspace() {
       await loadAll(true);
       broadcastSync("cloud", "quick_connect");
       if (res.connection?.id) {
+        const nextAcct = acctInput || (res.connection.meta?.["account_id"] ? String(res.connection.meta["account_id"]) : "");
         setForm((cur) =>
-          cur ? { ...cur, connectMode: "auto_cloud", cloudConnectionId: res.connection!.id, frpAdminId: null } : cur
+          cur
+            ? {
+                ...cur,
+                connectMode: "auto_cloud",
+                cloudConnectionId: res.connection!.id,
+                frpAdminId: null,
+                cloudAccountId: nextAcct || cur.cloudAccountId || "",
+              }
+            : cur
         );
         if (res.success) {
           toast.success(`${res.connection.name} verified and linked!`);
           setShowQuickCloud(false);
           setQuickCloudToken("");
+          setQuickCloudAccountId("");
           setQuickCloudAuthtoken("");
-          await discoverResourcesFor(res.connection.id);
+          await discoverResourcesFor(res.connection.id, nextAcct);
         } else {
           setCloudResError(res.error || "API profile saved, but verification failed. Check credentials/URL.");
         }
@@ -1370,6 +1386,7 @@ export function TunnelsWorkspace() {
                           : "Cloudflare") as Provider;
                         const match = matchingCloudProfiles(nextProv);
                         const first = match.find((p) => p.status === "connected") || match[0] || null;
+                        const firstAcct = first?.meta?.["account_id"] ? String(first.meta["account_id"]) : "";
                         const firstFrpAdmin =
                           nextProv === "FRP" && form.connectMode === "auto_cloud" ? frpAdmins[0]?.id ?? null : null;
                         setCloudResources(null);
@@ -1380,12 +1397,12 @@ export function TunnelsWorkspace() {
                           cloudConnectionId:
                             form.connectMode === "auto_cloud" && !firstFrpAdmin ? first?.id ?? null : null,
                           frpAdminId: firstFrpAdmin,
-                          cloudAccountId: "",
+                          cloudAccountId: form.connectMode === "auto_cloud" && !firstFrpAdmin ? firstAcct : "",
                           cloudZoneId: "",
                           cloudTunnelId: "",
                         });
                         if (!isTestMode && form.connectMode === "auto_cloud" && first?.id && !firstFrpAdmin) {
-                          discoverResourcesFor(first.id);
+                          discoverResourcesFor(first.id, firstAcct);
                         }
                       }}
                     >
@@ -1467,7 +1484,7 @@ export function TunnelsWorkspace() {
                             className={`${inputCls} font-mono`}
                             placeholder={
                               form.provider === "Cloudflare"
-                                ? "Cloudflare API Token"
+                                ? "Cloudflare API Token (cfat_... or User Token)"
                                 : form.provider === "FRP"
                                 ? "Admin Dashboard user:password"
                                 : "Ngrok API Key"
@@ -1476,6 +1493,15 @@ export function TunnelsWorkspace() {
                             onChange={(e) => setQuickCloudToken(e.target.value)}
                           />
                         </div>
+                        {form.provider === "Cloudflare" && (
+                          <input
+                            aria-label="Quick Connect Cloudflare Account ID"
+                            className={`${inputCls} font-mono`}
+                            placeholder="Cloudflare Account ID (32-char hex — required for cfat_ Account Tokens)"
+                            value={quickCloudAccountId}
+                            onChange={(e) => setQuickCloudAccountId(e.target.value)}
+                          />
+                        )}
                         {form.provider === "FRP" && (
                           <div className="grid gap-2 sm:grid-cols-3">
                             <input
@@ -1557,16 +1583,20 @@ export function TunnelsWorkspace() {
                           value={form.cloudConnectionId ?? ""}
                           onChange={(e) => {
                             const idVal = e.target.value ? Number(e.target.value) : null;
+                            const chosen = idVal
+                              ? matchingCloudProfiles(form.provider).find((p) => p.id === idVal)
+                              : undefined;
+                            const savedAcct = chosen?.meta?.["account_id"] ? String(chosen.meta["account_id"]) : "";
                             setForm({
                               ...form,
                               cloudConnectionId: idVal,
                               frpAdminId: null,
-                              cloudAccountId: "",
+                              cloudAccountId: savedAcct,
                               cloudZoneId: "",
                               cloudTunnelId: "",
                             });
                             if (!isTestMode && idVal) {
-                              discoverResourcesFor(idVal);
+                              discoverResourcesFor(idVal, savedAcct);
                             } else {
                               setCloudResources(null);
                             }
@@ -1593,6 +1623,23 @@ export function TunnelsWorkspace() {
                       </div>
                     )}
 
+                    {form.provider === "Cloudflare" &&
+                      form.cloudConnectionId &&
+                      (!cloudResources || cloudResources.provider !== "cloudflare") && (
+                        <label className="block space-y-1 text-xs">
+                          <span className="text-muted-foreground">
+                            Cloudflare Account ID (optional — required if using a cfat_ Account Token without saved Account ID)
+                          </span>
+                          <input
+                            aria-label="Cloudflare Account ID"
+                            className={`${inputCls} font-mono`}
+                            placeholder="32-char hex Account ID, then click Load Cloud Resources"
+                            value={form.cloudAccountId || ""}
+                            onChange={(e) => setForm({ ...form, cloudAccountId: e.target.value })}
+                          />
+                        </label>
+                      )}
+
                     {cloudResError && (
                       <p className="rounded border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
                         {cloudResError}
@@ -1603,22 +1650,32 @@ export function TunnelsWorkspace() {
                       <div className="grid gap-2.5 sm:grid-cols-3">
                         <label className="block space-y-1 text-xs">
                           <span className="text-muted-foreground">Cloudflare Account</span>
-                          <select
-                            className={inputCls}
-                            value={form.cloudAccountId || ""}
-                            onChange={(e) => {
-                              const acct = e.target.value;
-                              setForm({ ...form, cloudAccountId: acct, cloudTunnelId: "" });
-                              if (form.cloudConnectionId) discoverResourcesFor(form.cloudConnectionId, acct);
-                            }}
-                          >
-                            <option value="">Auto-detect Account</option>
-                            {(cloudResources.accounts || []).map((acc) => (
-                              <option key={acc.id} value={acc.id}>
-                                {acc.name || acc.id}
-                              </option>
-                            ))}
-                          </select>
+                          {(cloudResources.accounts || []).length > 0 ? (
+                            <select
+                              className={inputCls}
+                              value={form.cloudAccountId || ""}
+                              onChange={(e) => {
+                                const acct = e.target.value;
+                                setForm({ ...form, cloudAccountId: acct, cloudTunnelId: "" });
+                                if (form.cloudConnectionId) discoverResourcesFor(form.cloudConnectionId, acct);
+                              }}
+                            >
+                              <option value="">Auto-detect Account</option>
+                              {(cloudResources.accounts || []).map((acc) => (
+                                <option key={acc.id} value={acc.id}>
+                                  {acc.name || acc.id}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              aria-label="Cloudflare Account ID"
+                              className={`${inputCls} font-mono`}
+                              placeholder="Enter 32-char Account ID"
+                              value={form.cloudAccountId || ""}
+                              onChange={(e) => setForm({ ...form, cloudAccountId: e.target.value })}
+                            />
+                          )}
                         </label>
 
                         <label className="block space-y-1 text-xs">

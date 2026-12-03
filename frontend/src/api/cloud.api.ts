@@ -42,8 +42,9 @@ export interface CloudConnectionPayload {
   base_url: string;
   auth_type: string;
   auth_header: string;
-  api_token?: string;
-  region?: string;
+  api_token?: string | undefined;
+  region?: string | undefined;
+  meta?: Record<string, unknown> | undefined;
 }
 
 export interface CloudResourceItem {

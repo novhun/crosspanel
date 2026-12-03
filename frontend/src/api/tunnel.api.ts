@@ -36,6 +36,7 @@ export const tunnelApi = {
     name: string;
     provider: "cloudflare" | "ngrok" | "frp";
     api_token: string;
+    account_id?: string | undefined;
     authtoken?: string;
     base_url?: string;
     frp_server_addr?: string;

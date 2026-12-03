@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import secrets
 import time
 from datetime import datetime
@@ -393,7 +394,30 @@ class LocalFeatureControlRequest(BaseModel):
 
 
 def _normalize_token(token: str) -> str:
-    return (token or "").strip().strip("\"'")
+    cleaned = re.sub(r"[\r\n\t]+", "", (token or "").strip()).strip("\"'“”‘’")
+    # Remove any accidental duplicate 'Bearer ' prefix when pasted
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    return cleaned
+
+
+def _parse_conn_meta(conn: CloudConnection) -> Dict[str, Any]:
+    try:
+        meta = json.loads(conn.meta_json or "{}")
+        return meta if isinstance(meta, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cf_account_id(conn: CloudConnection) -> str:
+    meta = _parse_conn_meta(conn)
+    acct = str(meta.get("account_id") or "").strip()
+    if acct:
+        return acct
+    reg = (conn.region or "").strip()
+    if re.fullmatch(r"[a-f0-9]{32}", reg, flags=re.IGNORECASE):
+        return reg
+    return ""
 
 
 def _extract_api_error(res: Dict[str, Any], prefix: str = "") -> str:
@@ -485,13 +509,21 @@ def _validate_base_url(url: str, provider: str = "") -> str:
 
 def _build_headers(conn: CloudConnection, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     headers: Dict[str, str] = {"Accept": "application/json", "User-Agent": "CrossPanel/2.0"}
-    if (conn.provider or "").lower() == "ngrok" or "ngrok.com" in (conn.base_url or "").lower():
+    prov = (conn.provider or "").lower()
+    if prov == "ngrok" or "ngrok.com" in (conn.base_url or "").lower():
         headers["Ngrok-Version"] = "2"
     token = _normalize_token(conn.api_token or "")
     auth_type = (conn.auth_type or "bearer").lower()
     header_name = (conn.auth_header or "Authorization").strip()
+    meta = _parse_conn_meta(conn)
+
     if token and auth_type != "none":
-        if auth_type == "bearer":
+        # Cloudflare Authorization header ALWAYS requires Bearer prefix (including cfat_ account tokens)
+        if header_name.lower() == "authorization" and (
+            auth_type == "bearer" or prov == "cloudflare" or token.startswith("cfat_")
+        ):
+            headers[header_name] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        elif auth_type == "bearer":
             headers[header_name] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
         elif auth_type == "basic":
             if token.lower().startswith("basic "):
@@ -501,6 +533,10 @@ def _build_headers(conn: CloudConnection, extra: Optional[Dict[str, str]] = None
                 headers[header_name] = f"Basic {b64}"
         else:
             headers[header_name] = token
+
+    if prov == "cloudflare" and header_name.lower() == "x-auth-key" and meta.get("auth_email"):
+        headers["X-Auth-Email"] = str(meta["auth_email"]).strip()
+
     if extra:
         headers.update(extra)
     return headers
@@ -1112,12 +1148,16 @@ async def create_cloud_connection(
 ):
     prov = payload.provider.strip().lower()
     base_url = _validate_base_url(payload.base_url, prov)
+    auth_type = payload.auth_type.strip().lower()
+    auth_header = payload.auth_header.strip() or "Authorization"
+    if prov == "cloudflare" and auth_header.lower() == "authorization" and auth_type == "api_key":
+        auth_type = "bearer"
     row = CloudConnection(
         name=payload.name.strip() or prov.upper(),
         provider=prov,
         base_url=base_url,
-        auth_type=payload.auth_type.strip().lower(),
-        auth_header=payload.auth_header.strip() or "Authorization",
+        auth_type=auth_type,
+        auth_header=auth_header,
         api_token=_normalize_token(payload.api_token),
         region=payload.region.strip(),
         status="pending",
@@ -1154,6 +1194,8 @@ async def update_cloud_connection(
         row.status = "pending"
     if payload.auth_header is not None:
         row.auth_header = payload.auth_header.strip() or "Authorization"
+    if (row.provider or "").lower() == "cloudflare" and (row.auth_header or "Authorization").lower() == "authorization" and row.auth_type == "api_key":
+        row.auth_type = "bearer"
     if payload.api_token is not None and payload.api_token.strip():
         row.api_token = _normalize_token(payload.api_token)
         row.status = "pending"
@@ -1161,7 +1203,9 @@ async def update_cloud_connection(
     if payload.region is not None:
         row.region = payload.region.strip()
     if payload.meta is not None:
-        row.meta_json = json.dumps(payload.meta)
+        existing_meta = _parse_conn_meta(row)
+        existing_meta.update(payload.meta)
+        row.meta_json = json.dumps(existing_meta)
 
     await db.commit()
     await db.refresh(row)
@@ -1190,9 +1234,24 @@ async def test_cloud_connection(conn_id: int, db: AsyncSession = Depends(get_db)
 
     task_id = TaskQueueManager.create_task(f"Verify cloud API: {row.name}", category="cloud")
     prov = (row.provider or "custom").lower()
+    if prov == "cloudflare" and (row.auth_header or "Authorization").lower() == "authorization" and row.auth_type != "none":
+        row.auth_type = "bearer"
+    row.api_token = _normalize_token(row.api_token or "")
+    cf_acct_id = _cf_account_id(row) if prov == "cloudflare" else ""
+
+    cf_candidates: List[str] = []
+    if cf_acct_id:
+        cf_candidates.extend([
+            f"/accounts/{cf_acct_id}/tokens/verify",
+            f"/accounts/{cf_acct_id}/cfd_tunnel?is_deleted=false&per_page=1",
+            f"/accounts/{cf_acct_id}",
+            f"/zones?account.id={cf_acct_id}&per_page=1",
+        ])
+    cf_candidates.extend(["/user/tokens/verify", "/accounts?per_page=1", "/zones?per_page=1"])
+
     test_paths: Dict[str, List[str]] = {
         "crosspanel": ["/system/status", "/service/list"],
-        "cloudflare": ["/user/tokens/verify", "/accounts?per_page=1", "/zones?per_page=1"],
+        "cloudflare": cf_candidates,
         "ngrok": ["/reserved_domains?limit=1", "/endpoints?limit=1", "/credentials?limit=1"],
         "frp": ["/api/serverinfo"],
         "digitalocean": ["/account", "/droplets?per_page=1", "/regions?per_page=1"],
@@ -1228,13 +1287,37 @@ async def test_cloud_connection(conn_id: int, db: AsyncSession = Depends(get_db)
                 if idx > 0:
                     scoped_note = f" via {path} (primary check lacked scope)"
                 break
-            # Fallback to next endpoint when token lacks scope for primary endpoint (e.g., 403/401 on /account)
-            if res.get("status_code") not in (401, 403, 404) or idx == len(candidates) - 1:
+            # Fallback to next endpoint when token is account/zone scoped
+            fallback_codes = (400, 401, 403, 404) if prov == "cloudflare" else (401, 403, 404)
+            if res.get("status_code") not in fallback_codes or idx == len(candidates) - 1:
                 break
 
     row.last_checked = datetime.utcnow()
     err_msg: Optional[str] = None
     if res["ok"]:
+        if prov == "cloudflare" and isinstance(res.get("data"), dict):
+            meta = _parse_conn_meta(row)
+            r_data = res["data"].get("result")
+            if not meta.get("account_id"):
+                found_id = ""
+                found_name = ""
+                if isinstance(r_data, list) and r_data:
+                    first = r_data[0]
+                    if isinstance(first, dict):
+                        if isinstance(first.get("account"), dict) and first["account"].get("id"):
+                            found_id = str(first["account"]["id"])
+                            found_name = str(first["account"].get("name") or "")
+                        elif first.get("id") and "accounts" in used_path:
+                            found_id = str(first["id"])
+                            found_name = str(first.get("name") or "")
+                elif isinstance(r_data, dict) and r_data.get("id") and used_path.startswith("/accounts/"):
+                    found_id = str(r_data["id"])
+                    found_name = str(r_data.get("name") or "")
+                if found_id:
+                    meta["account_id"] = found_id
+                    if found_name:
+                        meta["account_name"] = found_name
+                    row.meta_json = json.dumps(meta)
         row.status = "connected"
         row.last_message = f"HTTP {res['status_code']} ({res['latency_ms']} ms){scoped_note}"[:250]
         TaskQueueManager.append_log(task_id, f"Connected successfully: {row.last_message}")
@@ -1243,6 +1326,8 @@ async def test_cloud_connection(conn_id: int, db: AsyncSession = Depends(get_db)
         err_msg = _extract_api_error(res)
         if prov == "digitalocean" and res.get("status_code") == 403:
             err_msg = f"{err_msg} (ensure DigitalOcean token is active and includes account:read / droplet:read scopes)"
+        elif prov == "cloudflare" and not cf_acct_id and (row.api_token or "").startswith("cfat_"):
+            err_msg = f"{err_msg} (Cloudflare Account Token 'cfat_...' detected — click Edit and enter your Cloudflare Account ID)"
         row.status = "error"
         row.last_message = err_msg[:250]
         TaskQueueManager.append_log(task_id, f"Verification failed at {used_path or '/'}: {row.last_message}")
@@ -1321,10 +1406,36 @@ async def fetch_cloud_resources(conn_id: int, db: AsyncSession = Depends(get_db)
             })
 
     elif prov == "cloudflare":
-        z_res = await _cloud_http(row, "GET", "/zones?per_page=50")
-        if not z_res["ok"]:
-            raise HTTPException(status_code=502, detail=_extract_api_error(z_res, "Cloudflare API error"))
-        zones = (z_res.get("data") or {}).get("result", []) if isinstance(z_res.get("data"), dict) else []
+        acct_id = _cf_account_id(row)
+        z_path = f"/zones?account.id={acct_id}&per_page=50" if acct_id else "/zones?per_page=50"
+        z_res = await _cloud_http(row, "GET", z_path)
+        zones = (z_res.get("data") or {}).get("result", []) if z_res.get("ok") and isinstance(z_res.get("data"), dict) else []
+        if not acct_id and zones:
+            acct_id = str((zones[0].get("account") or {}).get("id") or "")
+        if not acct_id:
+            acc_res = await _cloud_http(row, "GET", "/accounts?per_page=20")
+            if acc_res.get("ok") and isinstance(acc_res.get("data"), dict):
+                accts = acc_res["data"].get("result", []) or []
+                if accts:
+                    acct_id = str(accts[0].get("id") or "")
+
+        tun_res: Dict[str, Any] = {"ok": False}
+        if acct_id:
+            tun_res = await _cloud_http(row, "GET", f"/accounts/{acct_id}/cfd_tunnel?is_deleted=false&per_page=50")
+            if tun_res.get("ok") and isinstance(tun_res.get("data"), dict):
+                for t in tun_res["data"].get("result", []) or []:
+                    items.append({
+                        "id": str(t.get("id") or ""),
+                        "name": str(t.get("name") or t.get("id") or "tunnel"),
+                        "kind": "cf_tunnel",
+                        "status": str(t.get("status") or "inactive"),
+                        "detail": f"Tunnel ID: {str(t.get('id') or '')[:12]}… · conns {len(t.get('connections') or [])}",
+                        "actions": [],
+                    })
+
+        if not z_res.get("ok") and not tun_res.get("ok"):
+            raise HTTPException(status_code=502, detail=_extract_api_error(z_res if not acct_id else tun_res, "Cloudflare API error"))
+
         for z in zones:
             items.append({
                 "id": z.get("id"),
