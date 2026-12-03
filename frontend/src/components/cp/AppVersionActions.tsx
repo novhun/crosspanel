@@ -10,6 +10,7 @@ export function AppVersionActions({
   versions,
   onInstallPreview,
   onInstall,
+  onDownload,
   onUninstall,
   allowNative = true,
   allowDocker = true,
@@ -25,6 +26,7 @@ export function AppVersionActions({
   versions: string[];
   onInstallPreview?: ((version: string, mode?: "native" | "docker") => void) | undefined;
   onInstall?: ((version: string, mode: "native" | "docker") => Promise<void> | void) | undefined;
+  onDownload?: ((version: string, mode: "native" | "docker") => Promise<void> | void) | undefined;
   onUninstall?: ((mode: "native" | "docker") => Promise<void> | void) | undefined;
   allowNative?: boolean | undefined;
   allowDocker?: boolean | undefined;
@@ -94,6 +96,23 @@ export function AppVersionActions({
       toast.error(`Uninstall ${name}: ${err?.message || "Operation failed"}`);
     } finally {
       setIsUninstalling(false);
+    }
+  };
+
+  const handleDownload = async () => {
+    if (import.meta.env.MODE === "test" || !onDownload) {
+      toast(`Demo download: ${name} ${version}`, {
+        description: "No package downloaded — API not connected.",
+      });
+      return;
+    }
+    try {
+      setIsInstalling(true);
+      await onDownload(version, mode);
+    } catch (err: any) {
+      toast.error(`Download ${name}: ${err?.message || "Operation failed"}`);
+    } finally {
+      setIsInstalling(false);
     }
   };
 
@@ -189,12 +208,8 @@ export function AppVersionActions({
           <Button
             size="sm"
             variant="outline"
-            disabled={!version}
-            onClick={() =>
-              toast(`Demo download: ${name} ${version}`, {
-                description: "No package downloaded — API not connected.",
-              })
-            }
+            disabled={!version || isInstalling || isUninstalling}
+            onClick={handleDownload}
           >
             <Download />Download
           </Button>

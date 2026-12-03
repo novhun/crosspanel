@@ -367,3 +367,20 @@ class GitConnection(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class LocalDnsRecord(Base):
+    __tablename__ = "local_dns_records"
+
+    id = Column(Integer, primary_key=True, index=True)
+    zone = Column(String(150), index=True, nullable=False)
+    name = Column(String(200), index=True, nullable=False)
+    record_type = Column(String(16), nullable=False, default="A")
+    content = Column(String(500), nullable=False)
+    ttl = Column(Integer, default=300)
+    priority = Column(Integer, nullable=True)
+    sync_hosts = Column(Boolean, default=True)
+    source = Column(String(50), default="manual")
+    notes = Column(String(255), default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+

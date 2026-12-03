@@ -1176,10 +1176,18 @@ class TunnelService:
 
                 if key == "cloudflared":
                     if os_name == "darwin":
-                        url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{arch_eq}.tgz"
-                        resp = await client.get(url)
-                        if resp.status_code >= 400:
-                            return {"success": False, "message": f"Failed to download cloudflared (HTTP {resp.status_code})."}
+                        cand_arches = [arch_eq, "amd64"] if arch_eq != "amd64" else ["amd64"]
+                        resp = None
+                        for ca in cand_arches:
+                            url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-{ca}.tgz"
+                            r = await client.get(url)
+                            if r.status_code < 400 and len(r.content) > 1024:
+                                resp = r
+                                break
+                            resp = r
+                        if not resp or resp.status_code >= 400:
+                            code = resp.status_code if resp else "unknown"
+                            return {"success": False, "message": f"Failed to download cloudflared macOS release (HTTP {code})."}
                         target_path = os.path.join(bin_dir, "cloudflared")
                         with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
                             for m in tf.getmembers():

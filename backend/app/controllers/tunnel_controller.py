@@ -92,7 +92,14 @@ async def install_tunnel_client(provider: str):
     if not res.get("success") or not res.get("installed"):
         fb = await TunnelService.install_client_binary(pkg_key)
         if fb.get("success"):
-            res = {**res, **fb, "installed": True}
+            res = {**res, **fb, "installed": True, "requires_terminal": False}
+        elif fb.get("message"):
+            base_msg = str(res.get("message") or "").strip()
+            fb_msg = str(fb.get("message") or "").strip()
+            res = {
+                **res,
+                "message": f"{base_msg} | Standalone download: {fb_msg}" if base_msg else fb_msg,
+            }
     clients = await TunnelService.get_clients_status()
     return {**res, "clients": clients}
 

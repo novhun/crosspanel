@@ -51,6 +51,7 @@ export function SearchPalette() {
           <CommandGroup heading="Quick Actions">
             <CommandItem value="open phpmyadmin database" onSelect={() => act("Launching phpMyAdmin")}><Database className="h-4 w-4" />Launch phpMyAdmin<CommandShortcut>DB</CommandShortcut></CommandItem>
             <CommandItem value="new tunnel cloudflare ngrok" onSelect={() => go("/tunnels")}><Globe className="h-4 w-4" />Create Network Tunnel</CommandItem>
+            <CommandItem value="dns manager zones records hosts" onSelect={() => go("/dns")}><Globe className="h-4 w-4" />Open DNS Manager</CommandItem>
             <CommandItem value="deploy now git" onSelect={() => act("Deploy triggered")}><Zap className="h-4 w-4" />Deploy Now</CommandItem>
             <CommandItem value="theme dark mode" onSelect={() => { setTheme("dark"); setOpen(false); }}><Moon className="h-4 w-4" />Switch to Dark mode</CommandItem>
             <CommandItem value="theme light mode" onSelect={() => { setTheme("light"); setOpen(false); }}><Sun className="h-4 w-4" />Switch to Light mode</CommandItem>

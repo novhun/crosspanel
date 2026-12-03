@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link } from "@tanstack/react-router";
 import {
   Activity,
   AlertCircle,
@@ -1035,6 +1036,23 @@ export function CloudWorkspace() {
                           <Server className="h-3.5 w-3.5" />
                           Resources
                         </Button>
+                        {!isTestMode && (c.provider === "cloudflare" || c.provider === "digitalocean") && (
+                          <Button asChild size="sm" variant="outline">
+                            <Link
+                              to="/dns"
+                              onClick={() => {
+                                try {
+                                  sessionStorage.setItem("cp_dns_target_conn", String(c.id));
+                                } catch {
+                                  // ignore storage restriction
+                                }
+                              }}
+                            >
+                              <Globe className="h-3.5 w-3.5" />
+                              Full DNS
+                            </Link>
+                          </Button>
+                        )}
                         <Button
                           size="sm"
                           variant="outline"

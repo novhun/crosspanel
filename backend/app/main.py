@@ -21,6 +21,7 @@ from app.controllers import (
     website_controller,
     sub_account_controller,
     cloud_controller,
+    dns_controller,
 )
 
 @asynccontextmanager
@@ -75,6 +76,7 @@ app.include_router(website_controller.router, prefix=settings.API_PREFIX, depend
 app.include_router(sub_account_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
 app.include_router(cloud_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(cloud_controller.public_cloud_router, prefix=settings.API_PREFIX)
+app.include_router(dns_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 
 @app.get("/")
 async def root():

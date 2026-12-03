@@ -995,7 +995,7 @@ class PackageManagerService:
                     "message": "Homebrew is not installed on macOS. Install Homebrew and run the command in Terminal.",
                 }
             brew_pkg = spec.get("brew_pkg", "")
-            inner_cmd = install_cmd.replace("brew ", f'"{brew_bin}" ')
+            inner_cmd = install_cmd.replace("brew ", f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" ')
             if not spec.get("serverless") and not spec.get("brew_cask") and brew_pkg:
                 inner_cmd += f' && ("{brew_bin}" services start {brew_pkg} 2>/dev/null || true)'
             res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd)

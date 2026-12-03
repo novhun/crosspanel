@@ -19,6 +19,7 @@ import { Route as CloudRouteImport } from './routes/cloud'
 import { Route as CronRouteImport } from './routes/cron'
 import { Route as DatabasesRouteImport } from './routes/databases'
 import { Route as DeploymentsRouteImport } from './routes/deployments'
+import { Route as DnsRouteImport } from './routes/dns'
 import { Route as DockerRouteImport } from './routes/docker'
 import { Route as FilesRouteImport } from './routes/files'
 import { Route as FtpRouteImport } from './routes/ftp'
@@ -83,6 +84,11 @@ const DatabasesRoute = DatabasesRouteImport.update({
 const DeploymentsRoute = DeploymentsRouteImport.update({
   id: '/deployments',
   path: '/deployments',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DnsRoute = DnsRouteImport.update({
+  id: '/dns',
+  path: '/dns',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DockerRoute = DockerRouteImport.update({
@@ -173,6 +179,7 @@ export interface FileRoutesByFullPath {
   '/cron': typeof CronRoute
   '/databases': typeof DatabasesRoute
   '/deployments': typeof DeploymentsRoute
+  '/dns': typeof DnsRoute
   '/docker': typeof DockerRoute
   '/files': typeof FilesRoute
   '/ftp': typeof FtpRoute
@@ -200,6 +207,7 @@ export interface FileRoutesByTo {
   '/cron': typeof CronRoute
   '/databases': typeof DatabasesRoute
   '/deployments': typeof DeploymentsRoute
+  '/dns': typeof DnsRoute
   '/docker': typeof DockerRoute
   '/files': typeof FilesRoute
   '/ftp': typeof FtpRoute
@@ -228,6 +236,7 @@ export interface FileRoutesById {
   '/cron': typeof CronRoute
   '/databases': typeof DatabasesRoute
   '/deployments': typeof DeploymentsRoute
+  '/dns': typeof DnsRoute
   '/docker': typeof DockerRoute
   '/files': typeof FilesRoute
   '/ftp': typeof FtpRoute
@@ -257,6 +266,7 @@ export interface FileRouteTypes {
     | '/cron'
     | '/databases'
     | '/deployments'
+    | '/dns'
     | '/docker'
     | '/files'
     | '/ftp'
@@ -284,6 +294,7 @@ export interface FileRouteTypes {
     | '/cron'
     | '/databases'
     | '/deployments'
+    | '/dns'
     | '/docker'
     | '/files'
     | '/ftp'
@@ -311,6 +322,7 @@ export interface FileRouteTypes {
     | '/cron'
     | '/databases'
     | '/deployments'
+    | '/dns'
     | '/docker'
     | '/files'
     | '/ftp'
@@ -339,6 +351,7 @@ export interface RootRouteChildren {
   CronRoute: typeof CronRoute
   DatabasesRoute: typeof DatabasesRoute
   DeploymentsRoute: typeof DeploymentsRoute
+  DnsRoute: typeof DnsRoute
   DockerRoute: typeof DockerRoute
   FilesRoute: typeof FilesRoute
   FtpRoute: typeof FtpRoute
@@ -426,6 +439,13 @@ declare module '@tanstack/react-router' {
       path: '/deployments'
       fullPath: '/deployments'
       preLoaderRoute: typeof DeploymentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dns': {
+      id: '/dns'
+      path: '/dns'
+      fullPath: '/dns'
+      preLoaderRoute: typeof DnsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/docker': {
@@ -547,6 +567,7 @@ const rootRouteChildren: RootRouteChildren = {
   CronRoute: CronRoute,
   DatabasesRoute: DatabasesRoute,
   DeploymentsRoute: DeploymentsRoute,
+  DnsRoute: DnsRoute,
   DockerRoute: DockerRoute,
   FilesRoute: FilesRoute,
   FtpRoute: FtpRoute,

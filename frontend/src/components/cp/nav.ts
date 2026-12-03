@@ -1,9 +1,10 @@
-import { Home, Boxes, Container, Database, Rocket, SquareTerminal, Globe, Workflow, ShieldCheck, FolderOpen, Settings, Info, PanelsTopLeft, ServerCog, Archive, Users, Clock, FileText, Bot, ArrowLeftRight, Cloud } from "lucide-react";
+import { Home, Boxes, Container, Database, Rocket, SquareTerminal, Globe, Workflow, ShieldCheck, FolderOpen, Settings, Info, PanelsTopLeft, ServerCog, Archive, Users, Clock, FileText, Bot, ArrowLeftRight, Cloud, Network } from "lucide-react";
 export const mainNav = [
   { title: "Dashboard", url: "/", icon: Home },
   { title: "Applications", url: "/applications", icon: Boxes },
   { title: "Docker", url: "/docker", icon: Container },
   { title: "Website", url: "/website", icon: PanelsTopLeft },
+  { title: "DNS Manager", url: "/dns", icon: Network },
   { title: "Service", url: "/service", icon: ServerCog },
   { title: "Databases", url: "/databases", icon: Database },
   { title: "Deployments", url: "/deployments", icon: Rocket },

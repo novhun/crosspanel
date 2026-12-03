@@ -1187,6 +1187,23 @@ export function TunnelsWorkspace() {
                         record(item.title, `Client version selected: ${version} · ${os} · ${architecture}`);
                       }
                     }}
+                    onDownload={
+                      isTestMode
+                        ? undefined
+                        : async (_version, mode) => {
+                            if (mode === "docker") {
+                              toast.success(`${item.title} Docker image ready for Docker execution mode`);
+                              return;
+                            }
+                            const res = await tunnelApi.installClient(item.apiKey);
+                            await loadAll(true);
+                            if (res.success) {
+                              toast.success(res.message || `${item.title} downloaded`);
+                            } else {
+                              toast.error(res.message || `Failed to download ${item.title}`);
+                            }
+                          }
+                    }
                     onInstall={
                       isTestMode
                         ? undefined
@@ -1200,7 +1217,11 @@ export function TunnelsWorkspace() {
                             if (res.success) {
                               toast.success(res.message || `${item.title} installed`);
                             } else {
-                              toast.error(res.message || `Failed to install ${item.title}`);
+                              toast.error(
+                                res.requires_terminal && res.command
+                                  ? `${res.message || `Install failed`} — Run: ${res.command}`
+                                  : res.message || `Failed to install ${item.title}`
+                              );
                             }
                           }
                     }

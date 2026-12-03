@@ -20,12 +20,16 @@ export const tunnelApi = {
 
   installClient: (provider: "cloudflare" | "ngrok" | "frps" | "frpc") =>
     apiClient.post<{ success: boolean; message: string; command?: string; output?: string; requires_terminal?: boolean; clients: TunnelClientsResponse }>(
-      `/tunnel/clients/${provider}/install`
+      `/tunnel/clients/${provider}/install`,
+      undefined,
+      { timeoutMs: 300000 }
     ),
 
   uninstallClient: (provider: "cloudflare" | "ngrok" | "frps" | "frpc") =>
     apiClient.post<{ success: boolean; message: string; command?: string; output?: string; clients: TunnelClientsResponse }>(
-      `/tunnel/clients/${provider}/uninstall`
+      `/tunnel/clients/${provider}/uninstall`,
+      undefined,
+      { timeoutMs: 180000 }
     ),
 
   getTargets: () => apiClient.get<{ targets: TunnelTargetOption[] }>("/tunnel/targets"),
