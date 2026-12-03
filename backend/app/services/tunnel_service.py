@@ -479,19 +479,35 @@ class TunnelService:
             if not cf_tunnel_id:
                 raise TunnelProvisionError("Cloudflare API created tunnel without returning a tunnel ID.", status_code=502)
 
-        origin_url = f"{(protocol or 'HTTP').lower()}://{local_host}:{int(local_port)}"
-        ingress: List[Dict[str, Any]] = []
+        cf_origin_host = "127.0.0.1" if (local_host or "").strip().lower() == "localhost" else (local_host or "127.0.0.1")
+        origin_url = f"{(protocol or 'HTTP').lower()}://{cf_origin_host}:{int(local_port)}"
+        new_rule: Dict[str, Any] = {
+            "service": origin_url,
+            "originRequest": {
+                "noTLSVerify": (protocol or "HTTP").upper() == "HTTPS",
+                "connectTimeout": max(1, min(600, int(timeout or 30))),
+            },
+        }
         if clean_domain:
-            ingress.append({
-                "hostname": clean_domain,
-                "service": origin_url,
-                "originRequest": {
-                    "noTLSVerify": (protocol or "HTTP").upper() == "HTTPS",
-                    "connectTimeout": max(1, min(600, int(timeout or 30))),
-                },
-            })
-        else:
-            ingress.append({"service": origin_url})
+            new_rule["hostname"] = clean_domain
+
+        existing_ingress: List[Dict[str, Any]] = []
+        if cloud_tunnel_id and clean_domain:
+            cur_cfg_res = await _cloud_http(
+                conn,
+                "GET",
+                f"/accounts/{acct_id}/cfd_tunnel/{cf_tunnel_id}/configurations",
+            )
+            if cur_cfg_res.get("ok") and isinstance(cur_cfg_res.get("data"), dict):
+                cur_cfg = ((cur_cfg_res["data"].get("result") or {}).get("config")) or {}
+                for rule in cur_cfg.get("ingress", []) or []:
+                    if not isinstance(rule, dict):
+                        continue
+                    rhost = str(rule.get("hostname") or "").strip().lower()
+                    if rhost and rhost != clean_domain:
+                        existing_ingress.append(rule)
+
+        ingress: List[Dict[str, Any]] = [new_rule] + existing_ingress
         if clean_domain:
             ingress.append({"service": "http_status:404"})
 
@@ -508,6 +524,7 @@ class TunnelService:
             raise TunnelProvisionError(err, status_code=502)
 
         dns_record_id = ""
+        dns_warning = ""
         if clean_domain and selected_zone_id:
             target_cname = f"{cf_tunnel_id}.cfargotunnel.com"
             cls.append_log(tunnel_key, f"Syncing Cloudflare DNS CNAME: {clean_domain} -> {target_cname}...")
@@ -528,29 +545,61 @@ class TunnelService:
                 "proxied": True,
                 "ttl": 1,
             }
-            if existing_records:
-                rec_id = str(existing_records[0].get("id") or "")
-                dns_upd = await _cloud_http(
-                    conn,
-                    "PUT",
-                    f"/zones/{selected_zone_id}/dns_records/{rec_id}",
-                    json_body=cname_body,
-                )
-                if dns_upd.get("ok"):
-                    dns_record_id = rec_id
-                else:
-                    cls.append_log(tunnel_key, f"Warning: DNS update failed: {_extract_api_error(dns_upd)}")
+            if not existing_dns.get("ok"):
+                err_txt = _extract_api_error(existing_dns)
+                cls.append_log(tunnel_key, f"Warning: DNS lookup failed: {err_txt}")
+                if existing_dns.get("status_code") == 403:
+                    dns_warning = (
+                        f"Tunnel daemon connected, but Cloudflare DNS CNAME could not be synced ({err_txt}). "
+                        f"Your token lacks a Zone -> DNS -> Edit policy, or update DNS manually: "
+                        f"delete conflicting A/AAAA records for {clean_domain} and add CNAME {clean_domain} -> {target_cname} (Proxied)."
+                    )
             else:
-                dns_crt = await _cloud_http(
-                    conn,
-                    "POST",
-                    f"/zones/{selected_zone_id}/dns_records",
-                    json_body=cname_body,
+                existing_cname = next(
+                    (r for r in existing_records if str(r.get("type") or "").upper() == "CNAME"),
+                    None,
                 )
-                if dns_crt.get("ok") and isinstance(dns_crt.get("data"), dict):
-                    dns_record_id = str(((dns_crt["data"] or {}).get("result") or {}).get("id") or "")
+                # Remove conflicting A/AAAA records so CNAME can be created cleanly
+                for rec_item in existing_records:
+                    if str(rec_item.get("type") or "").upper() in ("A", "AAAA") and rec_item.get("id"):
+                        await _cloud_http(
+                            conn,
+                            "DELETE",
+                            f"/zones/{selected_zone_id}/dns_records/{rec_item['id']}",
+                        )
+                if existing_cname and existing_cname.get("id"):
+                    rec_id = str(existing_cname["id"])
+                    dns_upd = await _cloud_http(
+                        conn,
+                        "PUT",
+                        f"/zones/{selected_zone_id}/dns_records/{rec_id}",
+                        json_body=cname_body,
+                    )
+                    if dns_upd.get("ok"):
+                        dns_record_id = rec_id
+                    else:
+                        err_txt = _extract_api_error(dns_upd)
+                        cls.append_log(tunnel_key, f"Warning: DNS update failed: {err_txt}")
+                        dns_warning = (
+                            f"Tunnel daemon connected, but DNS CNAME update failed ({err_txt}). "
+                            f"Point CNAME {clean_domain} -> {target_cname} (Proxied) in Cloudflare DNS."
+                        )
                 else:
-                    cls.append_log(tunnel_key, f"Warning: DNS CNAME creation failed: {_extract_api_error(dns_crt)}")
+                    dns_crt = await _cloud_http(
+                        conn,
+                        "POST",
+                        f"/zones/{selected_zone_id}/dns_records",
+                        json_body=cname_body,
+                    )
+                    if dns_crt.get("ok") and isinstance(dns_crt.get("data"), dict):
+                        dns_record_id = str(((dns_crt["data"] or {}).get("result") or {}).get("id") or "")
+                    else:
+                        err_txt = _extract_api_error(dns_crt)
+                        cls.append_log(tunnel_key, f"Warning: DNS CNAME creation failed: {err_txt}")
+                        dns_warning = (
+                            f"Tunnel daemon connected, but DNS CNAME creation failed ({err_txt}). "
+                            f"Delete any conflicting A/AAAA record and add CNAME {clean_domain} -> {target_cname} (Proxied) in Cloudflare DNS."
+                        )
 
         cls.append_log(tunnel_key, "Fetching Cloudflare Tunnel connector token...")
         tok_res = await _cloud_http(conn, "GET", f"/accounts/{acct_id}/cfd_tunnel/{cf_tunnel_id}/token")
@@ -571,6 +620,7 @@ class TunnelService:
             "cloud_zone_id": selected_zone_id,
             "cloud_tunnel_id": cf_tunnel_id,
             "cloud_dns_record_id": dns_record_id,
+            "dns_warning": dns_warning,
             "auth_token": connector_token,
             "remote_url": remote_url,
         }
@@ -681,6 +731,7 @@ class TunnelService:
 
         # Step 1: Resolve Auto Cloud Connect credentials / remote config
         auth_token = (rec.auth_token or "").strip()
+        dns_warning = ""
         if c_mode == "auto_cloud":
             if not rec.cloud_connection_id:
                 raise TunnelProvisionError("Auto Cloud Connect requires selecting a Cloud Connect API profile.", status_code=400)
@@ -706,6 +757,7 @@ class TunnelService:
                 rec.cloud_zone_id = prov_res["cloud_zone_id"]
                 rec.cloud_tunnel_id = prov_res["cloud_tunnel_id"]
                 rec.cloud_dns_record_id = prov_res["cloud_dns_record_id"]
+                dns_warning = str(prov_res.get("dns_warning") or "")
                 rec.auth_token = prov_res["auth_token"]
                 rec.remote_url = prov_res["remote_url"]
                 auth_token = prov_res["auth_token"]
@@ -961,7 +1013,7 @@ class TunnelService:
         rec.remote_url = remote_url
         rec.pid = pid
         rec.status = "active"
-        rec.last_error = ""
+        rec.last_error = dns_warning
         await db.commit()
         await db.refresh(rec)
 

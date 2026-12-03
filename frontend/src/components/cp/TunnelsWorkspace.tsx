@@ -1019,7 +1019,13 @@ export function TunnelsWorkspace() {
                   </div>
 
                   {tunnel.lastError && (
-                    <div className="mb-4 flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                    <div
+                      className={`mb-4 flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+                        tunnel.running
+                          ? "border-warning/40 bg-warning/10 text-warning"
+                          : "border-destructive/30 bg-destructive/10 text-destructive"
+                      }`}
+                    >
                       <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
                       <span className="break-words">{tunnel.lastError}</span>
                     </div>
