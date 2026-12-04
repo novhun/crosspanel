@@ -11,18 +11,38 @@ import {
   Copy,
   Check,
   Shield,
+  ShieldCheck,
   Smartphone,
   Laptop,
+  CheckCircle2,
+  AlertTriangle,
+  Clock,
 } from "lucide-react";
 import { toast } from "sonner";
-import { Panel, Pill, inputCls } from "@/components/cp/ui";
+import { Pill, inputCls } from "@/components/cp/ui";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { loginPathError, passwordPreviewError } from "@/components/cp/settings-security";
 import { authApi, ApiTokenItem, AuthSessionItem, TwoFactorSetupResponse } from "@/api/auth.api";
+import { cn } from "@/lib/utils";
 
-export function SettingsSecurity() {
+export interface SettingsSecuritySummary {
+  twoFactorEnabled: boolean;
+  tokensCount: number;
+  sessionsCount: number;
+  loginPath: string;
+  username?: string | undefined;
+  email?: string | undefined;
+  role?: string | undefined;
+}
+
+interface SettingsSecurityProps {
+  section?: "all" | "security" | "access" | undefined;
+  onSummaryChange?: ((summary: SettingsSecuritySummary) => void) | undefined;
+}
+
+export function SettingsSecurity({ section = "all", onSummaryChange }: SettingsSecurityProps) {
   const [dialog, setDialog] = useState<"password" | "path" | "new_token" | "2fa_setup" | "2fa_disable" | undefined>();
   const [passwords, setPasswords] = useState({ current: "", next: "", confirmation: "" });
   const [shown, setShown] = useState(false);
@@ -34,6 +54,7 @@ export function SettingsSecurity() {
 
   // 2FA & Tokens & Sessions
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
+  const [accountMeta, setAccountMeta] = useState<{ username?: string; email?: string; role?: string }>({});
   const [twoFactorSetup, setTwoFactorSetup] = useState<TwoFactorSetupResponse | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState("");
   const [disablePassword, setDisablePassword] = useState("");
@@ -45,6 +66,24 @@ export function SettingsSecurity() {
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  const emitSummary = (
+    next2FA: boolean,
+    nextTokens: ApiTokenItem[],
+    nextSessions: AuthSessionItem[],
+    nextPath: string,
+    meta = accountMeta
+  ) => {
+    onSummaryChange?.({
+      twoFactorEnabled: next2FA,
+      tokensCount: nextTokens.length,
+      sessionsCount: nextSessions.length,
+      loginPath: nextPath,
+      ...(meta.username ? { username: meta.username } : {}),
+      ...(meta.email ? { email: meta.email } : {}),
+      ...(meta.role ? { role: meta.role } : {}),
+    });
+  };
+
   const loadSecurityData = async () => {
     if (import.meta.env.MODE === "test") return;
     try {
@@ -54,19 +93,25 @@ export function SettingsSecurity() {
         authApi.getSessions().catch(() => []),
         authApi.getGeneralSettings().catch(() => null),
       ]);
+      const next2FA = Boolean(meRes?.user?.two_factor_enabled);
+      const nextTokens = Array.isArray(tokensRes) ? tokensRes : [];
+      const nextSessions = Array.isArray(sessionsRes) ? sessionsRes : [];
+      const nextPath = genSettings?.login_path || savedPath;
+      const nextMeta = meRes?.user
+        ? { username: meRes.user.username, email: meRes.user.email, role: meRes.user.role }
+        : accountMeta;
+
       if (meRes?.user) {
-        setTwoFactorEnabled(meRes.user.two_factor_enabled);
+        setTwoFactorEnabled(next2FA);
+        setAccountMeta(nextMeta);
       }
-      if (Array.isArray(tokensRes)) {
-        setTokens(tokensRes);
-      }
-      if (Array.isArray(sessionsRes)) {
-        setSessions(sessionsRes);
-      }
+      setTokens(nextTokens);
+      setSessions(nextSessions);
       if (genSettings?.login_path) {
         setSavedPath(genSettings.login_path);
         setPath(genSettings.login_path);
       }
+      emitSummary(next2FA, nextTokens, nextSessions, nextPath, nextMeta);
     } catch {
       // Offline fallback
     }
@@ -121,14 +166,16 @@ export function SettingsSecurity() {
         });
         if (res.success) {
           setPasswordChanged(true);
-          toast.success("Admin password changed and encrypted in database!");
+          toast.success("Password updated and hashed with PBKDF2-HMAC-SHA256.");
           close();
         }
       } else {
         const res = await authApi.saveGeneralSettings({ login_path: path.trim() });
         if (res.success) {
-          setSavedPath(path.trim());
-          toast.success("Custom login path saved successfully!");
+          const updatedPath = path.trim();
+          setSavedPath(updatedPath);
+          emitSummary(twoFactorEnabled, tokens, sessions, updatedPath);
+          toast.success("Custom login path saved successfully.");
           close();
         }
       }
@@ -160,7 +207,7 @@ export function SettingsSecurity() {
     try {
       const res = await authApi.revokeToken(tokenId);
       if (res.success) {
-        toast.success("API Token revoked.");
+        toast.success("API token revoked.");
         loadSecurityData();
       }
     } catch (err: any) {
@@ -224,6 +271,7 @@ export function SettingsSecurity() {
       if (res.success) {
         setTwoFactorEnabled(true);
         syncLocalUser2FA(true);
+        emitSummary(true, tokens, sessions, savedPath);
         toast.success(res.message || "2FA enabled!");
         setTwoFactorSetup(null);
         setTwoFactorCode("");
@@ -253,6 +301,7 @@ export function SettingsSecurity() {
       if (res.success) {
         setTwoFactorEnabled(false);
         syncLocalUser2FA(false);
+        emitSummary(false, tokens, sessions, savedPath);
         toast.success(res.message || "2FA disabled.");
         setTwoFactorCode("");
         setDisablePassword("");
@@ -265,154 +314,272 @@ export function SettingsSecurity() {
     }
   };
 
+  const showSecurity = section === "all" || section === "security";
+  const showAccess = section === "all" || section === "access";
+
   return (
     <>
-      <Panel
-        title="Admin Security & Authentication"
-        icon={LockKeyhole}
-        className="lg:col-span-2"
-        action={<Pill tone="success">● Real Security Engine Connected</Pill>}
-      >
-        <div className="grid gap-6 sm:grid-cols-2">
-          {/* Admin Password */}
-          <div className="space-y-3 rounded-xl border border-border bg-card/50 p-4">
-            <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-cyan" />
-              <h3 className="text-sm font-semibold">Admin Password</h3>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {passwordChanged
-                ? "Password updated & hashed with PBKDF2-HMAC-SHA256"
-                : "Protected with 200,000 salt iterations in database"}
-            </p>
-            <Button variant="outline" size="sm" onClick={() => open("password")}>
-              <KeyRound className="mr-1.5 size-3.5" />Change Password
-            </Button>
-          </div>
-
-          {/* Login Path */}
-          <div className="space-y-3 rounded-xl border border-border bg-card/50 p-4">
-            <div className="flex items-center gap-2">
-              <Route className="h-4 w-4 text-cyan" />
-              <h3 className="text-sm font-semibold">Custom Login Path</h3>
-            </div>
-            <p className="break-all font-mono text-sm text-foreground">
-              {savedPath} <span className="font-sans text-xs text-muted-foreground">· Active URL prefix</span>
-            </p>
-            <Button variant="outline" size="sm" onClick={() => open("path")}>
-              <Route className="mr-1.5 size-3.5" />Change Login Path
-            </Button>
-          </div>
-
-          {/* Two-Factor Authentication */}
-          <div className="space-y-3 rounded-xl border border-border bg-card/50 p-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Smartphone className="h-4 w-4 text-indigo-400" />
-                <h3 className="text-sm font-semibold">Two-Factor Auth (2FA)</h3>
-                <Pill tone={twoFactorEnabled ? "success" : "muted"}>
-                  {twoFactorEnabled ? "Active" : "Off"}
-                </Pill>
-              </div>
-              <Switch checked={twoFactorEnabled} disabled={twoFactorBusy} onCheckedChange={handleToggle2FA} />
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {twoFactorEnabled
-                ? "TOTP 6-digit code is required every time you sign in to this account."
-                : "Scan QR code with Google Authenticator, Authy, 1Password, or Apple Passwords."}
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {twoFactorEnabled ? (
-                <>
-                  <Button variant="outline" size="sm" disabled={twoFactorBusy} onClick={start2FASetup}>
-                    <Shield className="mr-1.5 size-3.5" />Re-configure QR
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="text-destructive border-destructive/40"
-                    disabled={twoFactorBusy}
-                    onClick={() => handleToggle2FA(false)}
+      <div className="space-y-6">
+        {showSecurity && (
+          <>
+            {/* Two-Factor Authentication Feature Banner */}
+            <div
+              className={cn(
+                "overflow-hidden rounded-2xl border bg-card/80 backdrop-blur-sm transition-colors",
+                twoFactorEnabled ? "border-success/35" : "border-border"
+              )}
+            >
+              <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-4">
+                  <div
+                    className={cn(
+                      "grid size-11 shrink-0 place-items-center rounded-xl border",
+                      twoFactorEnabled
+                        ? "border-success/30 bg-success/10 text-success"
+                        : "border-cyan/30 bg-cyan/10 text-cyan"
+                    )}
                   >
-                    Disable 2FA
+                    <Smartphone className="size-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-display text-base font-semibold text-foreground">
+                        Two-Factor Authentication (2FA)
+                      </h3>
+                      <Pill tone={twoFactorEnabled ? "success" : "warning"}>
+                        {twoFactorEnabled ? "Protected · TOTP Active" : "Not Enabled"}
+                      </Pill>
+                    </div>
+                    <p className="max-w-xl text-xs leading-relaxed text-muted-foreground">
+                      {twoFactorEnabled
+                        ? "Your account requires a 6-digit RFC 6238 authenticator code on every sign-in. Compatible with Google Authenticator, Authy, 1Password, and Apple Passwords."
+                        : "Add an extra layer of account protection. Scan an offline QR code with Google Authenticator, Authy, 1Password, or Apple Passwords to require a 6-digit code at login."}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-3 self-end sm:self-center">
+                  <Switch checked={twoFactorEnabled} disabled={twoFactorBusy} onCheckedChange={handleToggle2FA} />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 bg-secondary/20 px-5 py-3">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  {twoFactorEnabled ? (
+                    <>
+                      <CheckCircle2 className="size-3.5 text-success" />
+                      <span>Active on {accountMeta.email || accountMeta.username || "this account"} · Offline QR secrets never leave your server</span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle className="size-3.5 text-warning" />
+                      <span>Recommended for all Administrator &amp; Operator accounts</span>
+                    </>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {twoFactorEnabled ? (
+                    <>
+                      <Button variant="outline" size="sm" disabled={twoFactorBusy} onClick={start2FASetup}>
+                        <Shield className="mr-1.5 size-3.5" />Re-configure QR
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="border-destructive/40 text-destructive hover:bg-destructive/10"
+                        disabled={twoFactorBusy}
+                        onClick={() => handleToggle2FA(false)}
+                      >
+                        Disable 2FA
+                      </Button>
+                    </>
+                  ) : (
+                    <Button size="sm" disabled={twoFactorBusy} onClick={() => handleToggle2FA(true)}>
+                      <ShieldCheck className="mr-1.5 size-3.5" />
+                      {twoFactorBusy ? "Generating QR..." : "Setup 2FA Authenticator"}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Credentials & Console Endpoint Settings List */}
+            <div className="overflow-hidden rounded-2xl border border-border bg-card/80 backdrop-blur-sm">
+              <div className="border-b border-border/80 px-5 py-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-foreground">
+                      <LockKeyhole className="size-4 text-cyan" /> Credentials &amp; Sign-in Endpoint
+                    </h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Manage password encryption and customize where the administrator login portal is served.
+                    </p>
+                  </div>
+                  <Pill tone="success">PBKDF2 · JWT</Pill>
+                </div>
+              </div>
+
+              <div className="divide-y divide-border/70">
+                {/* Password Row */}
+                <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-start gap-3.5">
+                    <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-border bg-secondary/50 text-cyan">
+                      <KeyRound className="size-4" />
+                    </div>
+                    <div>
+                      <div className="text-sm font-medium text-foreground">Account Password</div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        {passwordChanged
+                          ? "Updated recently · Hashed with PBKDF2-HMAC-SHA256 (200,000 iterations)"
+                          : "Hashed with PBKDF2-HMAC-SHA256 (200,000 iterations + per-user cryptographic salt)"}
+                      </p>
+                    </div>
+                  </div>
+                  <Button variant="outline" size="sm" className="shrink-0 self-start sm:self-center" onClick={() => open("password")}>
+                    <KeyRound className="mr-1.5 size-3.5" />Change Password
                   </Button>
-                </>
-              ) : (
-                <Button variant="outline" size="sm" disabled={twoFactorBusy} onClick={() => handleToggle2FA(true)}>
-                  <Smartphone className="mr-1.5 size-3.5" />{twoFactorBusy ? "Generating QR..." : "Setup 2FA Authenticator"}
+                </div>
+
+                {/* Custom Login Path Row */}
+                <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-start gap-3.5">
+                    <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-border bg-secondary/50 text-cyan">
+                      <Route className="size-4" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">Custom Login Path</span>
+                        <code className="rounded-md border border-border bg-secondary/60 px-2 py-0.5 font-mono text-[11px] text-cyan">
+                          {savedPath}
+                        </code>
+                      </div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        Obscure the default sign-in endpoint to reduce automated credential-stuffing bots.
+                      </p>
+                    </div>
+                  </div>
+                  <Button variant="outline" size="sm" className="shrink-0 self-start sm:self-center" onClick={() => open("path")}>
+                    <Route className="mr-1.5 size-3.5" />Change Path
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {showAccess && (
+          <>
+            {/* API Access Tokens */}
+            <div className="overflow-hidden rounded-2xl border border-border bg-card/80 backdrop-blur-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 px-5 py-4">
+                <div className="flex items-center gap-3">
+                  <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-warning/30 bg-warning/10 text-warning">
+                    <Key className="size-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-display text-sm font-semibold text-foreground">Personal API Access Tokens</h3>
+                    <p className="text-xs text-muted-foreground">
+                      Authenticate CLI tools, CI/CD pipelines, and external scripts via <code className="font-mono text-foreground">X-API-Key</code>.
+                    </p>
+                  </div>
+                </div>
+                <Button size="sm" onClick={() => open("new_token")}>
+                  <Plus className="mr-1.5 size-3.5" />Generate Token
                 </Button>
+              </div>
+
+              {tokens.length > 0 ? (
+                <div className="divide-y divide-border/70">
+                  {tokens.map((t) => (
+                    <div
+                      key={t.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-secondary/20"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-medium text-foreground">{t.name}</span>
+                          <Pill tone="muted">Active</Pill>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+                          <code className="font-mono text-cyan">{t.token_masked}</code>
+                          {t.created_at && (
+                            <span className="inline-flex items-center gap-1 text-[11px]">
+                              <Clock className="size-3" />
+                              Created {new Date(t.created_at).toLocaleDateString()}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        onClick={() => handleRevokeToken(t.id)}
+                      >
+                        <Trash2 className="mr-1.5 size-3.5" />Revoke
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center px-5 py-10 text-center">
+                  <div className="grid size-10 place-items-center rounded-xl border border-border bg-secondary/40 text-muted-foreground">
+                    <Key className="size-4" />
+                  </div>
+                  <p className="mt-3 text-sm font-medium text-foreground">No active API tokens</p>
+                  <p className="mt-1 max-w-sm text-xs text-muted-foreground">
+                    Generate a scoped token to automate deployments, backups, or server telemetry from CI/CD.
+                  </p>
+                </div>
               )}
             </div>
-          </div>
 
-          {/* API Access Tokens */}
-          <div className="space-y-3 rounded-xl border border-border bg-card/50 p-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Key className="h-4 w-4 text-warning" />
-                <h3 className="text-sm font-semibold">API Access Tokens</h3>
-              </div>
-              <Button size="sm" variant="ghost" onClick={() => open("new_token")}>
-                <Plus className="mr-1 size-3.5" />New Key
-              </Button>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              {tokens.length} active API {tokens.length === 1 ? "token" : "tokens"} for CLI & automated scripts
-            </p>
-          </div>
-        </div>
-
-        {/* API Tokens List */}
-        {tokens.length > 0 && (
-          <div className="mt-5 border-t border-border pt-4">
-            <h4 className="text-xs font-semibold text-muted-foreground mb-3 uppercase tracking-wider">
-              Active API Tokens
-            </h4>
-            <div className="space-y-2">
-              {tokens.map((t) => (
-                <div
-                  key={t.id}
-                  className="flex items-center justify-between rounded-lg border border-border bg-secondary/30 p-2.5 text-xs font-mono"
-                >
+            {/* Active Sessions */}
+            <div className="overflow-hidden rounded-2xl border border-border bg-card/80 backdrop-blur-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 px-5 py-4">
+                <div className="flex items-center gap-3">
+                  <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-cyan/30 bg-cyan/10 text-cyan">
+                    <Laptop className="size-4" />
+                  </div>
                   <div>
-                    <span className="font-semibold text-foreground mr-2 font-sans">{t.name}</span>
-                    <span className="text-muted-foreground">{t.token_masked}</span>
+                    <h3 className="font-display text-sm font-semibold text-foreground">Recent Sign-In Sessions</h3>
+                    <p className="text-xs text-muted-foreground">
+                      Audit recent browser and console sessions authenticated with your account.
+                    </p>
                   </div>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="size-7 text-destructive"
-                    onClick={() => handleRevokeToken(t.id)}
-                    title="Revoke Token"
-                  >
-                    <Trash2 className="size-3.5" />
-                  </Button>
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
+                <Pill tone="muted">{sessions.length} recorded</Pill>
+              </div>
 
-        {/* Active Sessions */}
-        {sessions.length > 0 && (
-          <div className="mt-5 border-t border-border pt-4">
-            <h4 className="text-xs font-semibold text-muted-foreground mb-3 uppercase tracking-wider">
-              Recent Admin Sessions
-            </h4>
-            <div className="grid gap-2 sm:grid-cols-2 text-xs">
-              {sessions.slice(0, 4).map((s) => (
-                <div key={s.id} className="flex items-center gap-3 rounded-lg border border-border p-2.5 bg-card/40">
-                  <Laptop className="size-4 text-cyan shrink-0" />
-                  <div className="min-w-0 flex-1 truncate">
-                    <div className="font-mono text-foreground">{s.ip_address}</div>
-                    <div className="text-[11px] text-muted-foreground truncate">{s.user_agent}</div>
-                  </div>
+              {sessions.length > 0 ? (
+                <div className="divide-y divide-border/70">
+                  {sessions.slice(0, 6).map((s, idx) => (
+                    <div key={s.id} className="flex items-center justify-between gap-4 px-5 py-3.5">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <div className="grid size-8 shrink-0 place-items-center rounded-lg bg-secondary/60 text-cyan">
+                          <Laptop className="size-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-semibold text-foreground">{s.ip_address}</span>
+                            {idx === 0 && <Pill tone="success">Current</Pill>}
+                          </div>
+                          <p className="truncate text-[11px] text-muted-foreground">{s.user_agent}</p>
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                        {s.last_active ? new Date(s.last_active).toLocaleString() : "Active"}
+                      </span>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              ) : (
+                <div className="px-5 py-8 text-center text-xs text-muted-foreground">
+                  No recent sessions recorded yet.
+                </div>
+              )}
             </div>
-          </div>
+          </>
         )}
-      </Panel>
+      </div>
 
       {/* DIALOG: PASSWORD & PATH */}
       <Dialog
@@ -529,7 +696,7 @@ export function SettingsSecurity() {
           {revealedToken ? (
             <div className="space-y-4 pt-2">
               <div className="flex items-center gap-2 rounded-lg border border-border bg-secondary p-3">
-                <code className="text-xs font-mono text-cyan break-all flex-1 select-all">{revealedToken}</code>
+                <code className="flex-1 select-all break-all font-mono text-xs text-cyan">{revealedToken}</code>
                 <Button
                   size="icon"
                   variant="outline"
@@ -588,7 +755,7 @@ export function SettingsSecurity() {
           }
         }}
       >
-        <DialogContent className="max-w-md max-h-[90dvh] overflow-y-auto">
+        <DialogContent className="max-h-[90dvh] max-w-md overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Smartphone className="size-4 text-cyan" />Enable Two-Factor Authentication (2FA)
@@ -610,7 +777,7 @@ export function SettingsSecurity() {
                     Can&apos;t scan? Enter this setup key manually ({twoFactorSetup.issuer} · {twoFactorSetup.account}):
                   </div>
                   <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2">
-                    <code className="flex-1 text-xs font-mono font-semibold text-cyan tracking-wider select-all">
+                    <code className="flex-1 select-all font-mono text-xs font-semibold tracking-wider text-cyan">
                       {twoFactorSetup.secret_formatted}
                     </code>
                     <Button

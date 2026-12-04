@@ -1,7 +1,10 @@
 from contextlib import asynccontextmanager
+import os
 import time
-from fastapi import Depends, FastAPI, Request
+from typing import Optional
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
 from app.core.config import settings
 from app.db.database import init_db, AsyncSessionLocal
 from app.services.auth_service import AuthService
@@ -146,16 +149,18 @@ app.include_router(ai_controller.router, prefix=settings.API_PREFIX, dependencie
 app.include_router(cron_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(backup_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 
-@app.get("/")
-async def root():
+@app.get("/api/info", tags=["Health"])
+async def api_info():
     return {
         "name": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "os": settings.HOST_OS,
         "target_os": settings.TARGET_OS,
         "docs_url": "/docs",
-        "open_source": "Free Forever & Open-Source"
+        "ui_enabled": _resolve_frontend_ui_dir() is not None,
+        "open_source": "Free Forever & Open-Source",
     }
+
 
 @app.get("/healthz", tags=["Health"])
 @app.get("/api/health", tags=["Health"])
@@ -164,8 +169,142 @@ async def health_check():
         "status": "healthy",
         "name": settings.PROJECT_NAME,
         "version": settings.VERSION,
-        "host_os": settings.HOST_OS
+        "host_os": settings.HOST_OS,
     }
+
+
+# ---------------------------------------------------------------------------
+# Built-in Frontend UI Serving (Single-Port Mode on http://localhost:8000/)
+# ---------------------------------------------------------------------------
+_BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_PROJECT_ROOT = os.path.abspath(os.path.join(_BACKEND_DIR, ".."))
+_RESERVED_BACKEND_PREFIXES = ("api", "docs", "redoc", "openapi.json", "healthz")
+
+
+def _resolve_frontend_ui_dir() -> Optional[str]:
+    candidates = [
+        os.environ.get("CROSSPANEL_UI_DIR") or "",
+        os.path.join(_PROJECT_ROOT, "frontend", ".output", "public"),
+        os.path.join(_PROJECT_ROOT, "frontend", "dist", "client"),
+        os.path.join(_PROJECT_ROOT, "frontend", "dist"),
+        os.path.join(_BACKEND_DIR, "static"),
+    ]
+    for directory in candidates:
+        if not directory or not os.path.isdir(directory):
+            continue
+        if os.path.isfile(os.path.join(directory, "index.html")):
+            return directory
+        assets_dir = os.path.join(directory, "assets")
+        if os.path.isdir(assets_dir):
+            if any(
+                name.startswith("index-") and name.endswith(".js")
+                for name in os.listdir(assets_dir)
+            ):
+                return directory
+    return None
+
+
+def _build_spa_shell_html(ui_dir: str) -> Optional[str]:
+    index_html = os.path.join(ui_dir, "index.html")
+    if os.path.isfile(index_html):
+        with open(index_html, "r", encoding="utf-8") as f:
+            return f.read()
+
+    assets_dir = os.path.join(ui_dir, "assets")
+    if not os.path.isdir(assets_dir):
+        return None
+
+    files = sorted(os.listdir(assets_dir))
+    entry_js = next((f for f in files if f.startswith("index-") and f.endswith(".js")), None)
+    if not entry_js:
+        return None
+    styles_css = next((f for f in files if f.startswith("styles-") and f.endswith(".css")), None)
+    style_tag = f'<link rel="stylesheet" href="/assets/{styles_css}"/>' if styles_css else ""
+
+    tsr_bootstrap = (
+        "<script>"
+        "window.$_TSR={"
+        "t:new Map(),"
+        "buffer:[],"
+        "initialized:false,"
+        "h:function(){},"
+        "router:{"
+        "manifest:{routes:{__root__:{preloads:[],assets:[]}}},"
+        "matches:[]"
+        "}"
+        "};"
+        "</script>"
+    )
+
+    return (
+        "<!DOCTYPE html>"
+        '<html lang="en" class="dark">'
+        "<head>"
+        '<meta charset="utf-8"/>'
+        '<meta name="viewport" content="width=device-width, initial-scale=1"/>'
+        f"<title>{settings.PROJECT_NAME} — All-in-One DevOps Workspace</title>"
+        '<meta name="description" content="Open-source, cross-platform control panel for Linux, macOS and Windows."/>'
+        f"{style_tag}"
+        '<link rel="icon" href="/favicon.ico" type="image/x-icon"/>'
+        '<link rel="preconnect" href="https://fonts.googleapis.com"/>'
+        '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Sora:wght@500;600;700&family=JetBrains+Mono:wght@400;600&display=swap"/>'
+        f"{tsr_bootstrap}"
+        "</head>"
+        "<body>"
+        f'<script type="module" async src="/assets/{entry_js}"></script>'
+        "</body>"
+        "</html>"
+    )
+
+
+def _serve_frontend_response(full_path: str = ""):
+    ui_dir = _resolve_frontend_ui_dir()
+    if not ui_dir:
+        return {
+            "name": settings.PROJECT_NAME,
+            "version": settings.VERSION,
+            "os": settings.HOST_OS,
+            "target_os": settings.TARGET_OS,
+            "docs_url": "/docs",
+            "ui_status": "Frontend not built yet. Run `cd frontend && npm run build` to serve UI on port 8000.",
+            "open_source": "Free Forever & Open-Source",
+        }
+
+    cleaned = full_path.lstrip("/")
+    if cleaned:
+        real_ui_dir = os.path.realpath(ui_dir)
+        candidate = os.path.realpath(os.path.join(real_ui_dir, cleaned))
+        if (
+            os.path.commonpath([real_ui_dir, candidate]) == real_ui_dir
+            and os.path.isfile(candidate)
+        ):
+            headers = (
+                {"Cache-Control": "public, max-age=31536000, immutable"}
+                if cleaned.startswith("assets/")
+                else {"Cache-Control": "public, max-age=3600"}
+            )
+            return FileResponse(candidate, headers=headers)
+        # Missing static asset (e.g., /assets/missing.js) should return 404, not HTML
+        if cleaned.startswith("assets/") or "." in os.path.basename(cleaned):
+            raise HTTPException(status_code=404, detail="Static asset not found")
+
+    html = _build_spa_shell_html(ui_dir)
+    if not html:
+        raise HTTPException(status_code=404, detail="Frontend entry bundle not found")
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/", include_in_schema=False)
+async def serve_frontend_root():
+    return _serve_frontend_response("")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_frontend_spa(full_path: str):
+    first_segment = full_path.lstrip("/").split("/", 1)[0]
+    if first_segment in _RESERVED_BACKEND_PREFIXES:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return _serve_frontend_response(full_path)
 
 if __name__ == "__main__":
     import uvicorn
