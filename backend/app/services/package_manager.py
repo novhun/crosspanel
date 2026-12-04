@@ -1097,10 +1097,10 @@ class PackageManagerService:
         choco_exe = cls._find_choco()
         if winget_exe and re.match(r"^winget(?:\.exe)?\b", text, flags=re.IGNORECASE):
             safe = winget_exe.replace("'", "''")
-            text = re.sub(r"^winget(?:\.exe)?\b", f"& '{safe}'", text, count=1, flags=re.IGNORECASE)
+            text = re.sub(r"^winget(?:\.exe)?\b", lambda _: f"& '{safe}'", text, count=1, flags=re.IGNORECASE)
         elif choco_exe and re.match(r"^choco(?:\.exe)?\b", text, flags=re.IGNORECASE):
             safe = choco_exe.replace("'", "''")
-            text = re.sub(r"^choco(?:\.exe)?\b", f"& '{safe}'", text, count=1, flags=re.IGNORECASE)
+            text = re.sub(r"^choco(?:\.exe)?\b", lambda _: f"& '{safe}'", text, count=1, flags=re.IGNORECASE)
         return text
 
     @classmethod
@@ -1185,8 +1185,20 @@ class PackageManagerService:
                 "elevated command shell",
                 "administrator",
                 "0x80070005",
+                "0x800702e4",
+                "0x80070643",
+                "exit code: 1603",
+                "exit code: 1925",
+                "exit code: 1625",
+                "error 1603",
+                "must be run as",
+                "permission denied",
             )
-            needs_elevation = (not ps_res["success"]) and any(k in low_combined for k in elevation_markers)
+            msi_elevation_codes = (1603, 1925, 1625, 740, -1978335189)
+            needs_elevation = (not ps_res["success"]) and (
+                any(k in low_combined for k in elevation_markers)
+                or ps_res.get("exit_code") in msi_elevation_codes
+            )
             if needs_elevation and not cls._is_windows_admin() and os.environ.get("CROSSPANEL_NO_UAC") != "1":
                 cls._emit_log(task_id, "Requesting Windows Administrator (UAC) elevation...")
                 uac_res = await cls._run_windows_elevated(prepared_cmd, timeout=timeout)
@@ -2771,7 +2783,20 @@ class PackageManagerService:
             return {"success": False, "requires_terminal": False, "message": f"Native uninstaller not available for {name} on {os_name}."}
 
         if spec.get("npm_global_pkg"):
-            res = await cls.run_privileged(uninstall_cmd, display_cmd=uninstall_cmd)
+            if os_name == "windows":
+                npm_bin = cls.find_binary(["npm.cmd", "npm"], service_key="nodejs") or cls.find_binary(["npm.cmd", "npm"])
+                if not npm_bin:
+                    return {"success": False, "requires_terminal": False, "message": "npm is not installed on this host."}
+                exec_res = await cls.run_exec([npm_bin, "uninstall", "-g", spec["npm_global_pkg"]], timeout=180.0, env=cls._windows_ps_env())
+                res = {
+                    "success": exec_res["success"],
+                    "requires_terminal": False,
+                    "command": uninstall_cmd,
+                    "output": exec_res["stdout"] or exec_res["stderr"],
+                    "message": f"{spec['display_name']} uninstalled." if exec_res["success"] else (exec_res["stderr"] or exec_res["stdout"] or "npm uninstall failed."),
+                }
+            else:
+                res = await cls.run_privileged(uninstall_cmd, display_cmd=uninstall_cmd)
             after = await cls.detect_package(key)
             res["installed"] = after["installed"]
             res["manager"] = "npm"
@@ -2798,6 +2823,19 @@ class PackageManagerService:
                 inner_cmd = uninstall_cmd.replace("sudo ", "")
             res = await cls.run_privileged(inner_cmd, display_cmd=uninstall_cmd)
         elif os_name == "windows":
+            if manager == "portable":
+                if cls._find_winget() and spec.get("winget_id"):
+                    uninstall_cmd = f"winget uninstall --id {spec['winget_id']} -e --silent"
+                    manager = "winget"
+                elif cls._find_choco() and spec.get("choco_pkg"):
+                    uninstall_cmd = f"choco uninstall {spec['choco_pkg']} -y"
+                    manager = "chocolatey"
+                else:
+                    return {
+                        "success": False,
+                        "requires_terminal": False,
+                        "message": f"{spec['display_name']} is installed outside CrossPanel's portable directory; uninstall it via Windows Settings -> Apps.",
+                    }
             inner_cmd = (
                 f"Stop-Service -Name '{active_service}' -Force -ErrorAction SilentlyContinue; {uninstall_cmd}"
                 if not spec.get("serverless")

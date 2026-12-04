@@ -2646,6 +2646,12 @@ async def uninstall_catalog_app(req: CatalogUninstallRequest, db: AsyncSession =
 
     if spec["native_kind"] == "os_package":
         res = await PackageManagerService.uninstall_package(spec["pkg_key"])
+    elif spec["native_kind"] == "db_tool":
+        from types import SimpleNamespace
+        from app.controllers.database_controller import DbToolActionRequest, uninstall_database_tool
+
+        cli_admin = SimpleNamespace(id=0, username="cli", email="cli@localhost", role="superadmin", is_active=True)
+        res = await uninstall_database_tool(spec.get("tool_id") or slug, DbToolActionRequest(mode="native"), _admin=cli_admin)
     else:
         res = {"success": True, "requires_terminal": False, "message": f"{spec['name']} native installation removed from {app_dir}."}
 
