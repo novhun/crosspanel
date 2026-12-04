@@ -27,6 +27,7 @@ from app.controllers import (
     waf_controller,
     ai_controller,
     cron_controller,
+    backup_controller,
 )
 
 @asynccontextmanager
@@ -143,6 +144,7 @@ app.include_router(dns_controller.router, prefix=settings.API_PREFIX, dependenci
 app.include_router(waf_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(ai_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(cron_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(backup_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 
 @app.get("/")
 async def root():
