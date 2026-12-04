@@ -1106,16 +1106,24 @@ class PackageManagerService:
     @classmethod
     async def _run_windows_elevated(cls, ps_cmd: str, timeout: float = 240.0) -> Dict[str, Any]:
         """Run a PowerShell command via UAC RunAs elevation and capture its log & exit code."""
-        with tempfile.TemporaryDirectory(prefix="cp_uac_") as tmp_dir:
+        tmp_dir = tempfile.mkdtemp(prefix="cp_uac_")
+        try:
             script_path = os.path.join(tmp_dir, "run.ps1")
             log_path = os.path.join(tmp_dir, "out.log")
             code_path = os.path.join(tmp_dir, "exit.txt")
+            # Pre-create output files owned by the current user so the non-elevated backend
+            # can always read them after the elevated Admin process writes to them.
+            for pre_file in (log_path, code_path):
+                with open(pre_file, "w", encoding="utf-8") as pf:
+                    pf.write("")
+
             wrapped = (
                 "$ErrorActionPreference = 'Continue'\n"
                 f"$out = & {{ {ps_cmd} }} 2>&1 | Out-String\n"
                 "$rc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n"
-                f"[System.IO.File]::WriteAllText('{log_path.replace(chr(39), chr(39)*2)}', $out)\n"
-                f"[System.IO.File]::WriteAllText('{code_path.replace(chr(39), chr(39)*2)}', [string]$rc)\n"
+                f"try {{ [System.IO.File]::WriteAllText('{log_path.replace(chr(39), chr(39)*2)}', $out) }} catch {{}}\n"
+                f"try {{ [System.IO.File]::WriteAllText('{code_path.replace(chr(39), chr(39)*2)}', [string]$rc) }} catch {{}}\n"
+                "exit $rc\n"
             )
             with open(script_path, "w", encoding="utf-8") as f:
                 f.write(wrapped)
@@ -1131,21 +1139,29 @@ class PackageManagerService:
                 env=cls._windows_ps_env(),
             )
             out_text = ""
-            if os.path.isfile(log_path):
-                with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
-                    out_text = lf.read().strip()
+            try:
+                if os.path.isfile(log_path):
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                        out_text = lf.read().strip()
+            except OSError:
+                pass
             rc = launch_res["exit_code"]
-            if os.path.isfile(code_path):
-                with open(code_path, "r", encoding="utf-8", errors="replace") as cf:
-                    raw_rc = cf.read().strip()
-                    if raw_rc.lstrip("-").isdigit():
-                        rc = int(raw_rc)
+            try:
+                if os.path.isfile(code_path):
+                    with open(code_path, "r", encoding="utf-8", errors="replace") as cf:
+                        raw_rc = cf.read().strip()
+                        if raw_rc.lstrip("-").isdigit():
+                            rc = int(raw_rc)
+            except OSError:
+                pass
             return {
-                "success": launch_res["success"] and rc == 0,
+                "success": rc == 0,
                 "stdout": out_text,
-                "stderr": launch_res["stderr"] if not launch_res["success"] else "",
+                "stderr": launch_res["stderr"] if rc != 0 and not out_text else "",
                 "exit_code": rc,
             }
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     @classmethod
     async def run_privileged(
