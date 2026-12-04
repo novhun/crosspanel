@@ -230,6 +230,8 @@ export function TunnelsWorkspace() {
   const [busyTunnelId, setBusyTunnelId] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [removing, setRemoving] = useState<Tunnel>();
+  const [deleteCloudAlso, setDeleteCloudAlso] = useState(true);
+  const [deleting, setDeleting] = useState(false);
   const [logsModal, setLogsModal] = useState<{ tunnel: Tunnel; text: string; loading: boolean } | null>(null);
   const [events, setEvents] = useState<Array<{ id: number; domain: string; message: string; time: string }>>(
     isTestMode ? [{ id: 0, domain: "Panel", message: "Sample tunnel inventory loaded", time: "Sample" }] : []
@@ -342,7 +344,13 @@ export function TunnelsWorkspace() {
           if (!cur) return cur;
           const nextAccountId = cur.cloudAccountId || res.selected_account_id || res.accounts?.[0]?.id || "";
           const nextZoneId = cur.cloudZoneId || res.zones?.[0]?.id || "";
-          return { ...cur, cloudAccountId: nextAccountId, cloudZoneId: nextZoneId };
+          const nextTunnelId = cur.cloudTunnelId || res.recommended_tunnel_id || "";
+          return {
+            ...cur,
+            cloudAccountId: nextAccountId,
+            cloudZoneId: nextZoneId,
+            cloudTunnelId: nextTunnelId,
+          };
         });
       } else if (res.provider === "frp") {
         setForm((cur) => {
@@ -1744,6 +1752,9 @@ export function TunnelsWorkspace() {
                             {(cloudResources.tunnels || []).map((ct) => (
                               <option key={ct.id} value={ct.id}>
                                 Reuse: {ct.name} ({ct.status})
+                                {cloudResources.recommended_tunnel_id === ct.id
+                                  ? ` · This Host${cloudResources.host_device ? ` (${cloudResources.host_device})` : ""}`
+                                  : ""}
                               </option>
                             ))}
                           </select>
@@ -2234,7 +2245,10 @@ export function TunnelsWorkspace() {
       <Dialog
         open={removing !== undefined}
         onOpenChange={(open) => {
-          if (!open) setRemoving(undefined);
+          if (!open) {
+            setRemoving(undefined);
+            setDeleteCloudAlso(true);
+          }
         }}
       >
         <DialogContent>
@@ -2242,16 +2256,44 @@ export function TunnelsWorkspace() {
             <DialogTitle>Delete Tunnel?</DialogTitle>
             <DialogDescription className="break-all">{removing?.domain}</DialogDescription>
           </DialogHeader>
+          {removing && removing.provider === "Cloudflare" && removing.connectMode === "auto_cloud" && (
+            <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-secondary/40 px-3.5 py-3 text-xs">
+              <span>
+                <strong className="block text-foreground">Delete from Cloudflare Cloud API</strong>
+                <span className="text-muted-foreground">
+                  Also remove the remote Cloudflare Tunnel and its DNS CNAME record.
+                </span>
+              </span>
+              <Switch
+                aria-label="Delete remote Cloudflare tunnel and DNS"
+                checked={deleteCloudAlso}
+                onCheckedChange={setDeleteCloudAlso}
+              />
+            </label>
+          )}
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setRemoving(undefined)}>
+            <Button variant="outline" disabled={deleting} onClick={() => setRemoving(undefined)}>
               Cancel
             </Button>
             <Button
               variant="destructive"
+              disabled={deleting}
               onClick={async () => {
                 if (!removing) return;
                 if (!isTestMode) {
-                  await tunnelApi.remove(String(removing.id)).catch(() => {});
+                  setDeleting(true);
+                  try {
+                    const res = await tunnelApi.remove(String(removing.id), deleteCloudAlso);
+                    if (res?.cloud_cleanup?.warnings?.length) {
+                      toast.warning(res.message);
+                    } else if (res?.message) {
+                      toast.success(res.message);
+                    }
+                  } catch {
+                    toast.error(`Failed to delete tunnel ${removing.domain}`);
+                  } finally {
+                    setDeleting(false);
+                  }
                   broadcastSync("tunnel", "deleted");
                   await loadAll(true);
                 } else {
@@ -2259,9 +2301,10 @@ export function TunnelsWorkspace() {
                 }
                 record(removing.domain, "Tunnel removed");
                 setRemoving(undefined);
+                setDeleteCloudAlso(true);
               }}
             >
-              Delete Tunnel
+              {deleting ? "Deleting..." : "Delete Tunnel"}
             </Button>
           </div>
         </DialogContent>

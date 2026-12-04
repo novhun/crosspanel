@@ -216,6 +216,9 @@ export interface TunnelCloudResourcesResponse {
   selected_account_id?: string;
   zones?: Array<{ id: string; name: string; status: string; account_id?: string }>;
   tunnels?: Array<{ id: string; name: string; status: string; remote_config?: boolean }>;
+  recommended_tunnel_id?: string;
+  recommended_tunnel_name?: string;
+  host_device?: string;
   reserved_domains?: Array<{ id: string; domain: string; region: string; cname_target?: string }>;
   endpoints?: Array<{ id: string; url: string; hostport: string; proto: string }>;
   credentials?: Array<{ id: string; description: string }>;

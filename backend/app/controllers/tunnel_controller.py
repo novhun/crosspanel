@@ -249,7 +249,7 @@ async def discover_tunnel_cloud_resources(
     if not conn:
         raise HTTPException(status_code=404, detail="Cloud Connect profile not found.")
     try:
-        return await TunnelService.discover_cloud_resources(conn, account_id=account_id)
+        return await TunnelService.discover_cloud_resources(conn, account_id=account_id, db=db)
     except TunnelProvisionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -721,10 +721,35 @@ async def get_tunnel_logs(tunnel_id: str, lines: int = Query(200), db: AsyncSess
 
 
 @router.delete("/{tunnel_id}")
-async def delete_tunnel(tunnel_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_tunnel(
+    tunnel_id: str,
+    delete_cloud: bool = Query(True, description="Also delete linked Cloudflare tunnel and DNS CNAME via Cloud API"),
+    db: AsyncSession = Depends(get_db),
+):
     rec = await _find_tunnel(db, tunnel_id)
     if rec:
         await TunnelService.stop_tunnel(str(rec.id), pid=rec.pid, execution_mode=rec.execution_mode or "native")
+
+        cloud_cleanup: Optional[Dict[str, Any]] = None
+        if (
+            delete_cloud
+            and (rec.tunnel_type or "").lower() == "cloudflare"
+            and rec.cloud_connection_id
+            and (rec.cloud_tunnel_id or rec.cloud_dns_record_id)
+        ):
+            conn = await db.get(CloudConnection, rec.cloud_connection_id)
+            if conn:
+                try:
+                    cloud_cleanup = await TunnelService.cleanup_cloudflare_cloud_tunnel(conn, rec)
+                except Exception as exc:
+                    cloud_cleanup = {
+                        "attempted": True,
+                        "provider": "cloudflare",
+                        "tunnel_deleted": False,
+                        "dns_deleted": False,
+                        "warnings": [str(exc)],
+                    }
+
         for p in (TunnelService.log_path(str(rec.id)), FrpService.client_toml_path(rec.id)):
             if os.path.isfile(p):
                 try:
@@ -735,7 +760,20 @@ async def delete_tunnel(tunnel_id: str, db: AsyncSession = Depends(get_db)):
         await db.delete(rec)
         await db.commit()
         emit_sync_event("tunnel", "deleted", project_name=name)
-        return {"success": True, "message": f"Tunnel '{name}' deleted."}
+
+        msg = f"Tunnel '{name}' deleted."
+        if cloud_cleanup and cloud_cleanup.get("attempted"):
+            parts = []
+            if cloud_cleanup.get("tunnel_deleted"):
+                parts.append("remote Cloudflare tunnel removed")
+            if cloud_cleanup.get("dns_deleted"):
+                parts.append("Cloudflare DNS CNAME removed")
+            if parts:
+                msg = f"Tunnel '{name}' deleted ({', '.join(parts)})."
+            elif cloud_cleanup.get("warnings"):
+                msg = f"Tunnel '{name}' deleted locally (Cloudflare cleanup warning: {cloud_cleanup['warnings'][0]})."
+
+        return {"success": True, "message": msg, "cloud_cleanup": cloud_cleanup}
 
     await TunnelService.stop_tunnel(tunnel_id)
     return {"success": True, "message": f"Tunnel {tunnel_id} deleted."}

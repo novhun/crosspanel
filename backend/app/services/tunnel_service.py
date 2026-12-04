@@ -190,7 +190,12 @@ class TunnelService:
         }
 
     @classmethod
-    async def discover_cloud_resources(cls, conn: CloudConnection, account_id: str = "") -> Dict[str, Any]:
+    async def discover_cloud_resources(
+        cls,
+        conn: CloudConnection,
+        account_id: str = "",
+        db: Optional[AsyncSession] = None,
+    ) -> Dict[str, Any]:
         from app.controllers.cloud_controller import _cloud_http, _extract_api_error
 
         prov = (conn.provider or "").lower()
@@ -274,6 +279,60 @@ class TunnelService:
             if not accounts and not zones and not cf_tunnels and warnings:
                 raise TunnelProvisionError(warnings[0], status_code=502)
 
+            # Match the best Cloudflare Tunnel for the current host device
+            import platform
+            import socket
+            raw_hostname = (socket.gethostname() or "").strip()
+            clean_host = re.sub(r"\.local$", "", raw_hostname, flags=re.IGNORECASE).strip()
+            host_tokens = {
+                tok
+                for tok in re.split(r"[^a-z0-9]+", clean_host.lower())
+                if len(tok) >= 2 and tok not in ("my", "the", "local", "lan", "home", "mrs", "mr", "ms", "pc")
+            }
+            os_name = platform.system().lower()
+            existing_local_ids = set()
+            if db is not None:
+                try:
+                    ex_res = await db.execute(
+                        select(TunnelConfig.cloud_tunnel_id).where(
+                            TunnelConfig.tunnel_type == "cloudflare",
+                            TunnelConfig.cloud_tunnel_id != "",
+                        )
+                    )
+                    existing_local_ids = {str(r[0]).strip() for r in ex_res.all() if r and r[0]}
+                except Exception:
+                    pass
+
+            recommended_id = ""
+            recommended_name = ""
+            best_score = 0
+            for t in cf_tunnels:
+                tid = str(t.get("id") or "")
+                tname = str(t.get("name") or "")
+                tlow = tname.lower()
+                t_tokens = {tok for tok in re.split(r"[^a-z0-9]+", tlow) if len(tok) >= 2}
+                score = 0
+                if tid and tid in existing_local_ids:
+                    score += 100
+                if clean_host and clean_host.lower() in tlow:
+                    score += 50
+                overlap = host_tokens & t_tokens
+                score += len(overlap) * 20
+                if os_name == "darwin" and any(k in tlow for k in ("mac", "macbook", "darwin")):
+                    score += 10
+                elif os_name == "linux" and any(k in tlow for k in ("linux", "ubuntu", "debian")):
+                    score += 5
+                elif os_name == "windows" and any(k in tlow for k in ("win", "windows")):
+                    score += 5
+                if any(k in tlow for k in ("crosspanel", "onepanel")):
+                    score += 8
+                if str(t.get("status") or "").lower() in ("healthy", "active"):
+                    score += 4
+                if score > best_score:
+                    best_score = score
+                    recommended_id = tid
+                    recommended_name = tname
+
             return {
                 "provider": "cloudflare",
                 "connection_id": conn.id,
@@ -282,6 +341,9 @@ class TunnelService:
                 "selected_account_id": selected_account,
                 "zones": zones,
                 "tunnels": cf_tunnels,
+                "recommended_tunnel_id": recommended_id if best_score >= 10 else "",
+                "recommended_tunnel_name": recommended_name if best_score >= 10 else "",
+                "host_device": clean_host or raw_hostname,
                 "warnings": warnings,
             }
 
@@ -626,6 +688,88 @@ class TunnelService:
         }
 
     @classmethod
+    async def cleanup_cloudflare_cloud_tunnel(
+        cls,
+        conn: CloudConnection,
+        rec: TunnelConfig,
+    ) -> Dict[str, Any]:
+        """Delete the remote Cloudflare Tunnel (after clearing edge connections) and its DNS CNAME record."""
+        from app.services.log_service import append_panel_log
+
+        acct_id = (rec.cloud_account_id or "").strip()
+        zone_id = (rec.cloud_zone_id or "").strip()
+        cf_tunnel_id = (rec.cloud_tunnel_id or "").strip()
+        dns_record_id = (rec.cloud_dns_record_id or "").strip()
+        clean_domain = (rec.custom_domain or "").strip().lower()
+
+        result: Dict[str, Any] = {
+            "attempted": False,
+            "provider": "cloudflare",
+            "tunnel_deleted": False,
+            "dns_deleted": False,
+            "warnings": [],
+        }
+
+        if not acct_id and not zone_id and not cf_tunnel_id:
+            return result
+        result["attempted"] = True
+
+        # 1. Remove DNS CNAME record if present (by saved ID or by matching hostname -> tunnel target)
+        if zone_id:
+            target_record_ids: List[str] = []
+            if dns_record_id:
+                target_record_ids.append(dns_record_id)
+            elif clean_domain and cf_tunnel_id:
+                expected_target = f"{cf_tunnel_id}.cfargotunnel.com"
+                list_res = await _cloud_http(
+                    conn,
+                    "GET",
+                    f"/zones/{zone_id}/dns_records?type=CNAME&name={clean_domain}",
+                )
+                if list_res.get("ok") and isinstance(list_res.get("data"), dict):
+                    for item in (list_res["data"].get("result") or []):
+                        if str(item.get("content") or "").strip().lower() == expected_target.lower() and item.get("id"):
+                            target_record_ids.append(str(item["id"]))
+
+            for rid in target_record_ids:
+                del_dns = await _cloud_http(conn, "DELETE", f"/zones/{zone_id}/dns_records/{rid}")
+                if del_dns.get("ok") or del_dns.get("status_code") == 404:
+                    result["dns_deleted"] = True
+                else:
+                    result["warnings"].append(
+                        f"DNS record cleanup failed: {_extract_api_error(del_dns, 'HTTP error')}"
+                    )
+
+        # 2. Clear active Cloudflare edge connections, then delete the remote Named Tunnel
+        if acct_id and cf_tunnel_id:
+            # Clear lingering connections so Cloudflare does not reject DELETE with "active connections"
+            await _cloud_http(conn, "DELETE", f"/accounts/{acct_id}/cfd_tunnel/{cf_tunnel_id}/connections")
+            del_tun = await _cloud_http(
+                conn,
+                "DELETE",
+                f"/accounts/{acct_id}/cfd_tunnel/{cf_tunnel_id}?cascade=true",
+            )
+            if del_tun.get("ok") or del_tun.get("status_code") == 404:
+                result["tunnel_deleted"] = True
+            else:
+                # Fallback without ?cascade=true in case older API rejects query param
+                del_tun2 = await _cloud_http(conn, "DELETE", f"/accounts/{acct_id}/cfd_tunnel/{cf_tunnel_id}")
+                if del_tun2.get("ok") or del_tun2.get("status_code") == 404:
+                    result["tunnel_deleted"] = True
+                else:
+                    result["warnings"].append(
+                        f"Cloudflare tunnel delete failed: {_extract_api_error(del_tun2, 'HTTP error')}"
+                    )
+
+        append_panel_log(
+            "Service",
+            f"tunnel/{rec.name}",
+            f"Cloudflare cloud cleanup: tunnel_deleted={result['tunnel_deleted']}, dns_deleted={result['dns_deleted']}, warnings={len(result['warnings'])}",
+            "Warning" if result["warnings"] else "Info",
+        )
+        return result
+
+    @classmethod
     async def provision_ngrok_cloud_tunnel(
         cls,
         db: AsyncSession,
@@ -885,7 +1029,7 @@ class TunnelService:
 
                 # Detach child process and write directly to the tunnel log file so
                 # cloudflared survives backend reloads without SIGPIPE.
-                log_path = cls._log_path(tunnel_key)
+                log_path = cls.log_path(tunnel_key)
                 log_fp = open(log_path, "ab")
                 try:
                     proc = await asyncio.create_subprocess_exec(

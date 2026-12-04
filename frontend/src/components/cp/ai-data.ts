@@ -1,5 +1,5 @@
-export type AiTool = { name: string; group: string; description: string; args: string; safety: string; write: boolean };
-const tool = (name: string, group: string, description: string, args: string, write = false, safety = "Read-only preview. No server data is accessed."): AiTool => ({ name, group, description, args, write, safety });
+export type AiTool = { name: string; group: string; description: string; args: string; safety: string; write: boolean; executable?: boolean };
+const tool = (name: string, group: string, description: string, args: string, write = false, safety = "Read-only live server tool."): AiTool => ({ name, group, description, args, write, safety, executable: true });
 export const aiTools: AiTool[] = [
   tool("Glob Find", "Files", "Fast filename matching, not content search. Results sorted by modification time; maximum 100 results with a truncation hint.", "pattern: **/*.py\npath: /www/server/panel/"),
   tool("Grep Search", "Files", "Regex content search grouped by file with line numbers; maximum 100 matches. Use Glob Find for filenames and Run Command with rg for complex analysis.", "pattern: error.*timeout\ninclude: **/*.conf\npath: /www/server/panel/"),

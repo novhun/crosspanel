@@ -84,10 +84,13 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
       }
 
       let errorDetail: unknown;
-      try {
-        errorDetail = await response.json();
-      } catch {
-        errorDetail = await response.text();
+      const rawText = await response.text().catch(() => "");
+      if (rawText) {
+        try {
+          errorDetail = JSON.parse(rawText);
+        } catch {
+          errorDetail = rawText;
+        }
       }
 
       const error: ApiError = {

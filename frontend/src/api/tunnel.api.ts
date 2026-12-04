@@ -79,8 +79,18 @@ export const tunnelApi = {
       `/tunnel/${encodeURIComponent(id)}/logs?lines=${lines}`
     ),
 
-  remove: (id: string) =>
-    apiClient.delete<{ success: boolean; message: string }>(`/tunnel/${encodeURIComponent(id)}`),
+  remove: (id: string, deleteCloud = true) =>
+    apiClient.delete<{
+      success: boolean;
+      message: string;
+      cloud_cleanup?: {
+        attempted: boolean;
+        provider: string;
+        tunnel_deleted: boolean;
+        dns_deleted: boolean;
+        warnings: string[];
+      } | null;
+    }>(`/tunnel/${encodeURIComponent(id)}?delete_cloud=${deleteCloud ? "true" : "false"}`),
 
   // FRP Admin (frps) endpoints
   listFrpAdmins: () => apiClient.get<{ admins: FrpAdminRecord[] }>("/tunnel/frp/admins"),

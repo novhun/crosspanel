@@ -9,3 +9,4 @@ export * from "./auth.api";
 export * from "./files.api";
 export * from "./ftp.api";
 export * from "./tasks.api";
+export * from "./ai.api";
