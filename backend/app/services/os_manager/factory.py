@@ -39,10 +39,10 @@ class UnifiedOSManager(BaseOSManager):
         else:
             return await LinuxCommands.get_service_status(service_name)
 
-    async def start_service(self, service_name: str) -> Dict[str, Any]:
+    async def start_service(self, service_name: str, port: Optional[int] = None) -> Dict[str, Any]:
         os_type = self.os_name
         if os_type == "windows":
-            return await WindowsCommands.start_service(service_name)
+            return await WindowsCommands.start_service(service_name, port=port)
         elif os_type == "mac":
             return await MacCommands.start_service(service_name)
         else:
@@ -57,10 +57,10 @@ class UnifiedOSManager(BaseOSManager):
         else:
             return await LinuxCommands.stop_service(service_name)
 
-    async def restart_service(self, service_name: str) -> Dict[str, Any]:
+    async def restart_service(self, service_name: str, port: Optional[int] = None) -> Dict[str, Any]:
         os_type = self.os_name
         if os_type == "windows":
-            return await WindowsCommands.restart_service(service_name)
+            return await WindowsCommands.restart_service(service_name, port=port)
         elif os_type == "mac":
             return await MacCommands.restart_service(service_name)
         else:

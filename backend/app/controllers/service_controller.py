@@ -79,9 +79,48 @@ def _collect_service_metrics() -> Dict[str, Dict[str, float]]:
     return metrics
 
 
-def _resolve_config_path(canon: str) -> str:
+def _resolve_config_path(canon: str, binary_path: Optional[str] = None) -> str:
+    if get_os_type() == "windows":
+        from app.services.package_manager import PACKAGE_CATALOG, PackageManagerService
+
+        svc_dir = PackageManagerService.get_service_dir(canon)
+        win_rel_map: Dict[str, List[str]] = {
+            "nginx": [os.path.join(svc_dir, "conf", "nginx.conf"), r"C:\nginx\conf\nginx.conf"],
+            "apache": [os.path.join(svc_dir, "conf", "httpd.conf"), r"C:\Apache24\conf\httpd.conf"],
+            "php-fpm": [os.path.join(svc_dir, "php.ini"), os.path.join(svc_dir, "php.ini-development"), r"C:\php\php.ini"],
+            "mariadb": [os.path.join(svc_dir, "my.ini"), os.path.join(svc_dir, "data", "my.ini")],
+            "postgresql": [os.path.join(svc_dir, "data", "postgresql.conf")],
+            "redis": [os.path.join(svc_dir, "redis.windows.conf"), os.path.join(svc_dir, "redis.conf")],
+            "memcached": [os.path.join(svc_dir, "memcached.conf")],
+            "supervisor": [os.path.join(svc_dir, "supervisord.conf")],
+            "docker": [os.path.expandvars(r"%USERPROFILE%\.docker\daemon.json")],
+        }
+        candidates = list(win_rel_map.get(canon, [os.path.join(svc_dir, f"{canon}.conf")]))
+        spec = PACKAGE_CATALOG.get(canon, {})
+        bin_hit = binary_path or PackageManagerService.find_binary(
+            spec.get("binaries", []), spec.get("binary_globs_win"), service_key=canon
+        )
+        if bin_hit:
+            bdir = os.path.dirname(bin_hit)
+            rdir = os.path.dirname(bdir) if os.path.basename(bdir).lower() == "bin" else bdir
+            rel_names = {
+                "nginx": ["conf/nginx.conf"],
+                "apache": ["conf/httpd.conf"],
+                "php-fpm": ["php.ini", "php.ini-development"],
+                "mariadb": ["my.ini", "data/my.ini"],
+                "postgresql": ["data/postgresql.conf", "../data/postgresql.conf"],
+                "redis": ["redis.windows.conf", "redis.conf"],
+                "supervisor": ["supervisord.conf"],
+            }.get(canon, [f"{canon}.conf"])
+            for rn in rel_names:
+                candidates.insert(0, os.path.normpath(os.path.join(rdir, rn)))
+        for p in candidates:
+            if os.path.isfile(p):
+                return p
+        return candidates[0] if candidates else os.path.join(svc_dir, f"{canon}.conf")
+
     candidates_map: Dict[str, List[str]] = {
-        "nginx": ["/opt/homebrew/etc/nginx/nginx.conf", "/usr/local/etc/nginx/nginx.conf", "/etc/nginx/nginx.conf", "C:\\nginx\\conf\\nginx.conf"],
+        "nginx": ["/opt/homebrew/etc/nginx/nginx.conf", "/usr/local/etc/nginx/nginx.conf", "/etc/nginx/nginx.conf"],
         "apache": ["/opt/homebrew/etc/httpd/httpd.conf", "/usr/local/etc/httpd/httpd.conf", "/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf"],
         "php-fpm": ["/opt/homebrew/etc/php/8.3/php-fpm.conf", "/opt/homebrew/etc/php/8.2/php-fpm.conf", "/etc/php/8.3/fpm/php-fpm.conf", "/etc/php-fpm.conf"],
         "mariadb": ["/opt/homebrew/etc/my.cnf", "/usr/local/etc/my.cnf", "/etc/mysql/mariadb.conf.d/50-server.cnf", "/etc/my.cnf"],
@@ -316,7 +355,7 @@ async def list_services(db: AsyncSession = Depends(get_db)):
             "os_type": os_type,
             "cpu_percent": round(proc_metrics.get(svc.name, {}).get("cpu", 0.0), 1),
             "memory_mb": round(proc_metrics.get(svc.name, {}).get("mem_mb", 0.0), 1),
-            "config_path": _resolve_config_path(svc.name),
+            "config_path": _resolve_config_path(svc.name, binary_path=native_info.get("binary_path")),
         })
 
     return output
@@ -607,6 +646,36 @@ async def end_unmanaged_port(
     }
 
 
+@router.post("/{service_name}/download")
+async def download_service_endpoint(
+    service_name: str,
+    req: InstallRequest = InstallRequest(),
+):
+    from app.services.package_manager import PackageManagerService
+
+    canon = _canonical_service_name(service_name)
+    mode = (req.mode or "native").lower()
+    if mode == "docker":
+        return {
+            "success": False,
+            "requires_terminal": False,
+            "name": canon,
+            "mode": mode,
+            "message": "Switch to Native mode to download portable binaries, or click Install in Docker mode to pull the image.",
+        }
+    res = await PackageManagerService.download_package(canon, version=req.version)
+    return {
+        "success": bool(res.get("success", False)),
+        "name": canon,
+        "mode": mode,
+        "version": res.get("version") or req.version or "latest",
+        "requires_terminal": bool(res.get("requires_terminal", False)),
+        "command": res.get("command") or "",
+        "path": res.get("path") or "",
+        "message": res.get("message") or "",
+    }
+
+
 @router.post("/{service_name}/install")
 async def install_service_endpoint(
     service_name: str,
@@ -715,7 +784,7 @@ async def start_service(
             raise HTTPException(status_code=400, detail="Docker mode unsupported for this service")
         res = await DockerService.start_service_container(canon)
     else:
-        res = await os_manager_factory.start_service(canon)
+        res = await os_manager_factory.start_service(canon, port=svc.default_port if svc else None)
 
     return {
         "success": bool(res.get("success", False)),
@@ -767,7 +836,7 @@ async def restart_service(
     if target_mode == "docker":
         res = await DockerService.restart_service_container(canon)
     else:
-        res = await os_manager_factory.restart_service(canon)
+        res = await os_manager_factory.restart_service(canon, port=svc.default_port if svc else None)
 
     return {
         "success": bool(res.get("success", False)),
@@ -804,7 +873,8 @@ async def get_service_config(service_name: str, db: AsyncSession = Depends(get_d
     canon = _canonical_service_name(service_name)
     result = await db.execute(select(ManagedService).where(ManagedService.name == canon))
     svc = result.scalar_one_or_none()
-    config_path = _resolve_config_path(canon)
+    info = await os_manager_factory.get_service_status(canon)
+    config_path = _resolve_config_path(canon, binary_path=info.get("binary_path"))
     exists = os.path.isfile(config_path)
     content = ""
     if exists and os.access(config_path, os.R_OK):
@@ -835,7 +905,8 @@ async def save_service_config(
         svc.default_port = req.default_port
         await db.commit()
 
-    config_path = _resolve_config_path(canon)
+    info = await os_manager_factory.get_service_status(canon)
+    config_path = _resolve_config_path(canon, binary_path=info.get("binary_path"))
     file_written = False
     file_message = ""
     if req.content is not None and req.content.strip():

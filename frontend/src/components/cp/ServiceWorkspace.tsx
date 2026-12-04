@@ -284,6 +284,26 @@ export function ServiceWorkspace() {
     }
   }
 
+  async function downloadService(displayName: string, mode: "native" | "docker", version: string) {
+    const canon = getCanonicalServiceName(displayName);
+    setBusyKey(`${canon}:download`);
+    try {
+      const res = await serviceApi.download(canon, mode, version);
+      const ok = handleActionResponse(
+        `Download ${displayName} (${version || "latest"})`,
+        res,
+        `${displayName} package downloaded`
+      );
+      if (ok) {
+        record(displayName, `Downloaded archive (${version || "latest"})`);
+      }
+    } catch (e: any) {
+      toast.error(e?.message || `Failed to download ${displayName}`);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   async function uninstallService(displayName: string, mode: "native" | "docker") {
     const canon = getCanonicalServiceName(displayName);
     setBusyKey(`${canon}:uninstall`);
@@ -832,6 +852,9 @@ export function ServiceWorkspace() {
                     uninstallCommand={raw?.uninstall_command}
                     onInstall={async (version, mode) => {
                       await installService(service.name, mode, version);
+                    }}
+                    onDownload={async (version, mode) => {
+                      await downloadService(service.name, mode, version);
                     }}
                     onUninstall={async (mode) => {
                       await uninstallService(service.name, mode);

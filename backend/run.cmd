@@ -82,7 +82,7 @@ echo Press Ctrl+C to stop the server.
 echo ===================================================
 echo.
 
-venv\Scripts\python.exe -m uvicorn app.main:app --host %HOST% --port %PORT% --reload --reload-dir app --reload-exclude "data/*" %*
+venv\Scripts\python.exe -m uvicorn app.main:app --host %HOST% --port %PORT% --reload --reload-dir app --reload-exclude data %*
 
 if errorlevel 1 (
     echo.

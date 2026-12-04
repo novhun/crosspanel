@@ -23,6 +23,13 @@ export const serviceApi = {
       { timeoutMs: 300000 }
     ),
 
+  download: (serviceName: string, mode?: "native" | "docker", version?: string) =>
+    apiClient.post<ServiceActionResult & { path?: string }>(
+      `/service/${serviceName}/download`,
+      { mode: mode || "native", version: version || "latest" },
+      { timeoutMs: 300000 }
+    ),
+
   uninstall: (serviceName: string, mode?: "native" | "docker") =>
     apiClient.post<ServiceActionResult>(
       `/service/${serviceName}/uninstall`,

@@ -1,11 +1,17 @@
 import asyncio
+import ctypes
+import datetime
 import glob
 import json
 import os
 import platform
+import re
 import shutil
+import ssl
 import subprocess
+import tempfile
 import urllib.request
+from urllib.parse import urljoin
 import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -39,6 +45,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "nginx",
         "winget_id": "nginxinc.nginx",
         "choco_pkg": "nginx",
+        "portable_win": True,
         "service_names": ["nginx"],
         "binaries": ["nginx", "nginx.exe"],
         "binary_globs_win": [r"C:\laragon\bin\nginx\*\nginx.exe", r"C:\nginx*\nginx.exe"],
@@ -53,10 +60,11 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "httpd",
         "winget_id": "ApacheLounge.httpd",
         "choco_pkg": "apache-httpd",
+        "portable_win": True,
         "service_names": ["apache2", "httpd", "Apache2.4"],
         "binaries": ["apache2", "httpd", "httpd.exe"],
-        "binary_globs_win": [r"C:\laragon\bin\apache\*\bin\httpd.exe", r"C:\Apache24\bin\httpd.exe"],
-        "default_port": 80,
+        "binary_globs_win": [r"C:\laragon\bin\apache\*\bin\httpd.exe", r"C:\Apache24\bin\httpd.exe", r"C:\Apache*\bin\httpd.exe"],
+        "default_port": 8081,
     },
     "php-fpm": {
         "display_name": "PHP-FPM",
@@ -65,11 +73,12 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "dnf_pkg": "php-fpm",
         "pacman_pkg": "php-fpm",
         "brew_pkg": "php",
-        "winget_id": "PHP.PHP",
+        "winget_id": "PHP.PHP.8.3",
         "choco_pkg": "php",
+        "portable_win": True,
         "service_names": ["php8.4-fpm", "php8.3-fpm", "php8.2-fpm", "php8.1-fpm", "php-fpm", "php"],
-        "binaries": ["php-fpm8.4", "php-fpm8.3", "php-fpm8.2", "php-fpm8.1", "php-fpm", "php", "php-cgi.exe"],
-        "binary_globs_win": [r"C:\laragon\bin\php\*\php-cgi.exe", r"C:\php\php-cgi.exe", r"C:\tools\php*\php.exe"],
+        "binaries": ["php-fpm8.4", "php-fpm8.3", "php-fpm8.2", "php-fpm8.1", "php-fpm", "php", "php-cgi.exe", "php.exe"],
+        "binary_globs_win": [r"C:\laragon\bin\php\*\php-cgi.exe", r"C:\php*\php-cgi.exe", r"C:\tools\php*\php-cgi.exe", r"C:\tools\php*\php.exe"],
         "default_port": 9000,
     },
     "mariadb": {
@@ -81,6 +90,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "mariadb",
         "winget_id": "MariaDB.Server",
         "choco_pkg": "mariadb",
+        "portable_win": True,
         "service_names": ["mariadb", "mysql", "MySQL80", "MySQL57"],
         "binaries": ["mariadbd", "mysqld", "mariadb", "mariadbd.exe", "mysqld.exe"],
         "binary_globs_win": [
@@ -112,10 +122,11 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "dnf_pkg": "postgresql-server",
         "pacman_pkg": "postgresql",
         "brew_pkg": "postgresql@16",
-        "winget_id": "PostgreSQL.PostgreSQL",
+        "winget_id": "PostgreSQL.PostgreSQL.17",
         "choco_pkg": "postgresql",
-        "service_names": ["postgresql", "postgresql@16", "postgresql-x64-17", "postgresql-x64-16", "postgresql-x64-15"],
-        "binaries": ["postgres", "psql", "pg_ctl", "postgres.exe"],
+        "portable_win": True,
+        "service_names": ["postgresql", "postgresql@16", "postgresql-x64-18", "postgresql-x64-17", "postgresql-x64-16", "postgresql-x64-15"],
+        "binaries": ["postgres", "psql", "pg_ctl", "postgres.exe", "pg_ctl.exe", "psql.exe"],
         "binary_globs_win": [r"C:\Program Files\PostgreSQL\*\bin\postgres.exe", r"C:\laragon\bin\postgresql\*\bin\postgres.exe"],
         "default_port": 5432,
     },
@@ -128,8 +139,9 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "redis",
         "winget_id": "Redis.Redis",
         "choco_pkg": "redis-64",
+        "portable_win": True,
         "service_names": ["redis-server", "redis", "Redis"],
-        "binaries": ["redis-server", "redis-cli", "redis-server.exe"],
+        "binaries": ["redis-server", "redis-cli", "redis-server.exe", "redis-cli.exe"],
         "binary_globs_win": [r"C:\Program Files\Redis\redis-server.exe", r"C:\laragon\bin\redis\*\redis-server.exe"],
         "default_port": 6379,
     },
@@ -172,8 +184,10 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "pacman_pkg": "memcached",
         "brew_pkg": "memcached",
         "choco_pkg": "memcached",
+        "portable_win": True,
         "service_names": ["memcached"],
         "binaries": ["memcached", "memcached.exe"],
+        "binary_globs_win": [r"C:\memcached\memcached.exe", r"C:\Program Files\memcached\memcached.exe"],
         "default_port": 11211,
     },
     "supervisor": {
@@ -183,8 +197,9 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "dnf_pkg": "supervisor",
         "pacman_pkg": "supervisor",
         "brew_pkg": "supervisor",
+        "portable_win": True,
         "service_names": ["supervisor", "supervisord"],
-        "binaries": ["supervisord", "supervisorctl"],
+        "binaries": ["supervisord", "supervisorctl", "supervisord.exe"],
         "default_port": 9001,
     },
     "docker": {
@@ -622,11 +637,114 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
 
 
 class PackageManagerService:
+    @classmethod
+    def managed_services_dir(cls) -> str:
+        path = os.path.join(settings.DATA_DIR, "services")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @classmethod
+    def get_service_dir(cls, service_key: str) -> str:
+        return os.path.join(cls.managed_services_dir(), service_key.lower())
+
+    @classmethod
+    def get_service_log_path(cls, service_key: str) -> str:
+        log_dir = os.path.join(settings.DATA_DIR, "logs", "services")
+        os.makedirs(log_dir, exist_ok=True)
+        return os.path.join(log_dir, f"{service_key.lower()}.log")
+
     @staticmethod
-    def find_binary(names: List[str], win_globs: Optional[List[str]] = None) -> Optional[str]:
-        extra_dirs: List[str] = []
+    def _is_windows_admin() -> bool:
         if os.name != "nt":
-            extra_dirs = [
+            return False
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _find_winget() -> Optional[str]:
+        if os.name != "nt":
+            return None
+        hit = shutil.which("winget")
+        if hit:
+            return hit
+        local_apps = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe")
+        if os.path.isfile(local_apps):
+            return local_apps
+        for pattern in (r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller*\winget.exe",):
+            matches = glob.glob(pattern)
+            if matches:
+                return matches[0]
+        return None
+
+    @staticmethod
+    def _find_choco() -> Optional[str]:
+        if os.name != "nt":
+            return None
+        hit = shutil.which("choco")
+        if hit:
+            return hit
+        fallback = r"C:\ProgramData\chocolatey\bin\choco.exe"
+        return fallback if os.path.isfile(fallback) else None
+
+    @staticmethod
+    def _find_scoop() -> Optional[str]:
+        if os.name != "nt":
+            return None
+        hit = shutil.which("scoop")
+        if hit:
+            return hit
+        fallback = os.path.expanduser(r"~\scoop\shims\scoop.cmd")
+        return fallback if os.path.isfile(fallback) else None
+
+    @classmethod
+    def _find_managed_binary(cls, service_key: str, names: List[str]) -> Optional[str]:
+        svc_dir = cls.get_service_dir(service_key)
+        if not os.path.isdir(svc_dir):
+            return None
+        candidate_dirs = [
+            svc_dir,
+            os.path.join(svc_dir, "bin"),
+            os.path.join(svc_dir, "pgsql", "bin"),
+        ]
+        try:
+            for entry in os.listdir(svc_dir):
+                sub = os.path.join(svc_dir, entry)
+                if os.path.isdir(sub):
+                    candidate_dirs.append(sub)
+                    candidate_dirs.append(os.path.join(sub, "bin"))
+        except OSError:
+            pass
+        for folder in candidate_dirs:
+            if not os.path.isdir(folder):
+                continue
+            for name in names:
+                cand = os.path.join(folder, name)
+                if os.path.isfile(cand):
+                    return cand
+        return None
+
+    @staticmethod
+    def find_binary(names: List[str], win_globs: Optional[List[str]] = None, service_key: Optional[str] = None) -> Optional[str]:
+        if service_key:
+            managed_hit = PackageManagerService._find_managed_binary(service_key, names)
+            if managed_hit:
+                return managed_hit
+
+        extra_dirs: List[str] = []
+        services_root = os.path.join(settings.DATA_DIR, "services")
+        if os.path.isdir(services_root):
+            try:
+                for entry in os.listdir(services_root):
+                    sub = os.path.join(services_root, entry)
+                    if os.path.isdir(sub):
+                        extra_dirs.extend([sub, os.path.join(sub, "bin"), os.path.join(sub, "pgsql", "bin")])
+            except OSError:
+                pass
+
+        if os.name != "nt":
+            extra_dirs.extend([
                 "/usr/sbin",
                 "/sbin",
                 "/usr/local/sbin",
@@ -647,15 +765,17 @@ class PackageManagerService:
                 os.path.expanduser("~/flutter/bin"),
                 os.path.expanduser("~/fvm/default/bin"),
                 os.path.expanduser("~/snap/flutter/common/flutter/bin"),
-            ]
+            ])
         else:
-            extra_dirs = [
+            extra_dirs.extend([
+                os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps"),
+                os.path.expanduser(r"~\scoop\shims"),
                 os.path.expanduser(r"~\development\flutter\bin"),
                 os.path.expanduser(r"~\flutter\bin"),
                 os.path.expanduser(r"~\fvm\default\bin"),
                 r"C:\src\flutter\bin",
                 r"C:\flutter\bin",
-            ]
+            ])
         for env_key in ("FLUTTER_HOME", "FLUTTER_ROOT"):
             val = (os.environ.get(env_key) or "").strip()
             if val:
@@ -669,6 +789,18 @@ class PackageManagerService:
             hit = shutil.which(name, path=search_path)
             if hit:
                 return hit
+        if os.name == "nt":
+            wg_root = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages")
+            if os.path.isdir(wg_root):
+                for name in names:
+                    for pattern in (
+                        os.path.join(wg_root, "*", name),
+                        os.path.join(wg_root, "*", "*", name),
+                        os.path.join(wg_root, "*", "*", "bin", name),
+                    ):
+                        matches = glob.glob(pattern)
+                        if matches:
+                            return matches[0]
         if win_globs:
             for pattern in win_globs:
                 matches = glob.glob(pattern)
@@ -729,6 +861,74 @@ class PackageManagerService:
             return {"success": False, "stdout": "", "stderr": str(e), "exit_code": -1}
 
     @classmethod
+    def _windows_ps_env(cls) -> Dict[str, str]:
+        env = os.environ.copy()
+        extra = [
+            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps"),
+            r"C:\ProgramData\chocolatey\bin",
+            os.path.expanduser(r"~\scoop\shims"),
+        ]
+        env["PATH"] = os.pathsep.join([p for p in extra if p] + [env.get("PATH", "")])
+        return env
+
+    @classmethod
+    def _prepare_windows_ps_cmd(cls, cmd: str) -> str:
+        text = cmd.strip()
+        winget_exe = cls._find_winget()
+        choco_exe = cls._find_choco()
+        if winget_exe and re.match(r"^winget(?:\.exe)?\b", text, flags=re.IGNORECASE):
+            safe = winget_exe.replace("'", "''")
+            text = re.sub(r"^winget(?:\.exe)?\b", f"& '{safe}'", text, count=1, flags=re.IGNORECASE)
+        elif choco_exe and re.match(r"^choco(?:\.exe)?\b", text, flags=re.IGNORECASE):
+            safe = choco_exe.replace("'", "''")
+            text = re.sub(r"^choco(?:\.exe)?\b", f"& '{safe}'", text, count=1, flags=re.IGNORECASE)
+        return text
+
+    @classmethod
+    async def _run_windows_elevated(cls, ps_cmd: str, timeout: float = 240.0) -> Dict[str, Any]:
+        """Run a PowerShell command via UAC RunAs elevation and capture its log & exit code."""
+        with tempfile.TemporaryDirectory(prefix="cp_uac_") as tmp_dir:
+            script_path = os.path.join(tmp_dir, "run.ps1")
+            log_path = os.path.join(tmp_dir, "out.log")
+            code_path = os.path.join(tmp_dir, "exit.txt")
+            wrapped = (
+                "$ErrorActionPreference = 'Continue'\n"
+                f"$out = & {{ {ps_cmd} }} 2>&1 | Out-String\n"
+                "$rc = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } elseif ($?) { 0 } else { 1 }\n"
+                f"[System.IO.File]::WriteAllText('{log_path.replace(chr(39), chr(39)*2)}', $out)\n"
+                f"[System.IO.File]::WriteAllText('{code_path.replace(chr(39), chr(39)*2)}', [string]$rc)\n"
+            )
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(wrapped)
+
+            arg_str = f"-NoProfile -ExecutionPolicy Bypass -File \"{script_path}\""
+            launcher = (
+                f"$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '{arg_str.replace(chr(39), chr(39)*2)}' "
+                "-Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode"
+            )
+            launch_res = await cls.run_exec(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", launcher],
+                timeout=timeout,
+                env=cls._windows_ps_env(),
+            )
+            out_text = ""
+            if os.path.isfile(log_path):
+                with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                    out_text = lf.read().strip()
+            rc = launch_res["exit_code"]
+            if os.path.isfile(code_path):
+                with open(code_path, "r", encoding="utf-8", errors="replace") as cf:
+                    raw_rc = cf.read().strip()
+                    if raw_rc.lstrip("-").isdigit():
+                        rc = int(raw_rc)
+            return {
+                "success": launch_res["success"] and rc == 0,
+                "stdout": out_text,
+                "stderr": launch_res["stderr"] if not launch_res["success"] else "",
+                "exit_code": rc,
+            }
+
+    @classmethod
     async def run_privileged(cls, inner_cmd: str, display_cmd: Optional[str] = None, timeout: float = 240.0) -> Dict[str, Any]:
         os_name = get_os_type()
         if os_name == "darwin":
@@ -743,20 +943,39 @@ class PackageManagerService:
             }
 
         if os_name == "windows":
+            prepared_cmd = cls._prepare_windows_ps_cmd(inner_cmd)
             ps_res = await cls.run_exec(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", inner_cmd],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", prepared_cmd],
                 timeout=timeout,
+                env=cls._windows_ps_env(),
             )
-            err = ps_res["stderr"] or ps_res["stdout"]
-            needs_term = (not ps_res["success"]) and any(
-                k in err.lower() for k in ("access is denied", "requires elevation", "administrator", "0x80070005")
+            combined = "\n".join(p for p in (ps_res["stdout"], ps_res["stderr"]) if p).strip()
+            low_combined = combined.lower()
+            elevation_markers = (
+                "access is denied",
+                "access to the path",
+                "requires elevation",
+                "elevated command shell",
+                "administrator",
+                "0x80070005",
             )
+            needs_elevation = (not ps_res["success"]) and any(k in low_combined for k in elevation_markers)
+            if needs_elevation and not cls._is_windows_admin() and os.environ.get("CROSSPANEL_NO_UAC") != "1":
+                uac_res = await cls._run_windows_elevated(prepared_cmd, timeout=timeout)
+                uac_out = uac_res["stdout"] or uac_res["stderr"] or combined
+                return {
+                    "success": uac_res["success"],
+                    "requires_terminal": False,
+                    "command": display_cmd or inner_cmd,
+                    "output": uac_out,
+                    "message": "Completed successfully with Administrator approval." if uac_res["success"] else (uac_out or "Administrator approval cancelled or command failed."),
+                }
             return {
                 "success": ps_res["success"],
-                "requires_terminal": needs_term,
+                "requires_terminal": needs_elevation,
                 "command": display_cmd or inner_cmd,
-                "output": ps_res["stdout"] or ps_res["stderr"],
-                "message": "Completed successfully." if ps_res["success"] else (err or "Command failed."),
+                "output": combined,
+                "message": "Completed successfully." if ps_res["success"] else (ps_res["stderr"] or ps_res["stdout"] or "Command failed."),
             }
 
         # Linux elevation strategy: root -> sudo -n -> pkexec -> interactive XTermTerminal prompt
@@ -809,7 +1028,14 @@ class PackageManagerService:
         }
 
     @classmethod
-    def _build_commands(cls, spec: Dict[str, Any], os_name: str, active_service: str, pkg_override: Optional[str] = None) -> Tuple[str, str, str]:
+    def _build_commands(
+        cls,
+        spec: Dict[str, Any],
+        os_name: str,
+        active_service: str,
+        pkg_override: Optional[str] = None,
+        pkg_key: Optional[str] = None,
+    ) -> Tuple[str, str, str]:
         """Return (display_install_cmd, display_uninstall_cmd, manager_name)."""
         if spec.get("npm_global_pkg"):
             npm_pkg = spec["npm_global_pkg"]
@@ -858,14 +1084,28 @@ class PackageManagerService:
             return install_cmd, uninstall_cmd, "homebrew"
 
         if os_name == "windows":
-            if shutil.which("winget") and spec.get("winget_id"):
+            key = (pkg_key or "").lower()
+            if spec.get("portable_win") and key:
+                svc_dir = cls.get_service_dir(key)
+                if os.path.isdir(svc_dir) and cls._find_managed_binary(key, spec.get("binaries", [])):
+                    return (
+                        f"portable install {key} -> {svc_dir}",
+                        f"portable uninstall {key} ({svc_dir})",
+                        "portable",
+                    )
+                return (
+                    f"portable install {key} (native Windows ZIP)",
+                    f"portable uninstall {key}",
+                    "portable",
+                )
+            if cls._find_winget() and spec.get("winget_id"):
                 wid = spec["winget_id"]
                 return (
                     f"winget install --id {wid} -e --accept-package-agreements --accept-source-agreements --silent",
                     f"winget uninstall --id {wid} -e --silent",
                     "winget",
                 )
-            if shutil.which("choco") and spec.get("choco_pkg"):
+            if cls._find_choco() and spec.get("choco_pkg"):
                 cpkg = spec["choco_pkg"]
                 return (
                     f"choco install {cpkg} -y --no-progress",
@@ -879,10 +1119,564 @@ class PackageManagerService:
                     f"winget uninstall --id {wid} -e",
                     "winget",
                 )
-            cpkg = spec.get("choco_pkg", spec.get("display_name", "").lower())
-            return f"choco install {cpkg} -y", f"choco uninstall {cpkg} -y", "chocolatey"
+            if spec.get("choco_pkg"):
+                cpkg = spec["choco_pkg"]
+                return f"choco install {cpkg} -y", f"choco uninstall {cpkg} -y", "chocolatey"
+            return "", "", "unsupported"
 
         return "", "", "unsupported"
+
+    @staticmethod
+    def _http_get_bytes(url: str, timeout: float = 30.0) -> bytes:
+        ctx = ssl.create_default_context()
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CrossPanel/1.0",
+                "Accept": "*/*",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.read()
+
+    @classmethod
+    def _http_get_json(cls, url: str, timeout: float = 15.0) -> Any:
+        raw = cls._http_get_bytes(url, timeout=timeout)
+        return json.loads(raw.decode("utf-8", errors="replace"))
+
+    @classmethod
+    def _download_url_to_file(cls, url: str, dest_path: str, timeout: float = 20.0) -> int:
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        part_path = f"{dest_path}.part"
+        ctx = ssl.create_default_context()
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CrossPanel/1.0",
+                "Accept": "*/*",
+            },
+        )
+        total = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp, open(part_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    total += len(chunk)
+            if total <= 1024:
+                raise ValueError(f"Downloaded archive too small ({total} bytes)")
+            os.replace(part_path, dest_path)
+            return total
+        except Exception:
+            try:
+                if os.path.isfile(part_path):
+                    os.remove(part_path)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _safe_extract_zip(zip_path: str, dest_dir: str) -> None:
+        """Extract a ZIP safely into dest_dir, stripping a redundant single root folder if present."""
+        os.makedirs(dest_dir, exist_ok=True)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = [n for n in zf.namelist() if n and not n.endswith("/")]
+            top_roots = {n.replace("\\", "/").split("/", 1)[0] for n in names}
+            has_nested = all("/" in n.replace("\\", "/") for n in names) if names else False
+            strip_prefix = f"{next(iter(top_roots))}/" if len(top_roots) == 1 and has_nested else ""
+
+            real_dest = os.path.realpath(dest_dir)
+            for member in zf.infolist():
+                norm_name = member.filename.replace("\\", "/")
+                if strip_prefix and norm_name.startswith(strip_prefix):
+                    rel = norm_name[len(strip_prefix):]
+                else:
+                    rel = norm_name
+                if not rel or rel.endswith("/"):
+                    continue
+                target_path = os.path.realpath(os.path.join(real_dest, rel))
+                if os.path.commonpath([real_dest, target_path]) != real_dest:
+                    raise ValueError(f"Unsafe ZIP entry path: {member.filename}")
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                with zf.open(member, "r") as src, open(target_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+    @classmethod
+    def _resolve_win_portable_sources(cls, key: str, version: Optional[str] = None) -> Tuple[List[str], str]:
+        """Return (candidate_urls, resolved_version) for native portable Windows ZIP installation."""
+        req_ver = (version or "").strip()
+        if req_ver.lower() in ("", "latest"):
+            req_ver = ""
+
+        if key == "nginx":
+            urls: List[str] = []
+            ver = req_ver or "1.26.2"
+            if req_ver and re.match(r"^\d+\.\d+\.\d+$", req_ver):
+                urls.append(f"https://nginx.org/download/nginx-{req_ver}.zip")
+            try:
+                html = cls._http_get_bytes("https://nginx.org/en/download.html", timeout=10.0).decode("utf-8", errors="replace")
+                matches = re.findall(r'href="/download/nginx-(\d+\.\d+\.\d+)\.zip"', html)
+                if not req_ver and matches:
+                    ver = matches[0]
+                for m in matches[:4]:
+                    u = f"https://nginx.org/download/nginx-{m}.zip"
+                    if u not in urls:
+                        urls.append(u)
+            except Exception:
+                pass
+            if not urls:
+                urls.append(f"https://nginx.org/download/nginx-{ver}.zip")
+            return urls, ver
+
+        if key == "apache":
+            fallback = "https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.71-261112-Win64-VS18.zip"
+            try:
+                html = cls._http_get_bytes("https://www.apachelounge.com/download/", timeout=12.0).decode("utf-8", errors="replace")
+                m = re.search(r'href="([^"]*?/binaries/httpd-(2\.4\.\d+)[^"]*?Win64[^"]*?\.zip)"', html, flags=re.IGNORECASE)
+                if m:
+                    return [urljoin("https://www.apachelounge.com", m.group(1)), fallback], m.group(2)
+            except Exception:
+                pass
+            return [fallback], "2.4.71"
+
+        if key == "php-fpm":
+            minor = "8.3"
+            m = re.match(r"^(\d+\.\d+)", req_ver)
+            if m:
+                minor = m.group(1)
+            urls: List[str] = []
+            resolved_ver = req_ver or minor
+            try:
+                rel = cls._http_get_json("https://windows.php.net/downloads/releases/releases.json", timeout=12.0)
+                entry = rel.get(minor)
+                if not entry:
+                    for cand_minor in sorted(rel.keys(), reverse=True):
+                        if cand_minor.startswith("8.") and isinstance(rel[cand_minor], dict):
+                            entry = rel[cand_minor]
+                            minor = cand_minor
+                            break
+                if isinstance(entry, dict):
+                    resolved_ver = str(entry.get("version") or resolved_ver)
+                    for k_var, v_var in entry.items():
+                        if k_var.startswith("ts-") and "-x64" in k_var and isinstance(v_var, dict) and isinstance(v_var.get("zip"), dict):
+                            zpath = v_var["zip"].get("path")
+                            if zpath:
+                                urls.append(f"https://windows.php.net/downloads/releases/{zpath}")
+                                urls.append(f"https://downloads.php.net/~windows/releases/archives/{zpath}")
+                                break
+            except Exception:
+                pass
+            if not urls:
+                resolved_ver = "8.3.37"
+                urls = [
+                    "https://windows.php.net/downloads/releases/php-8.3.37-Win32-vs16-x64.zip",
+                    "https://downloads.php.net/~windows/releases/archives/php-8.3.37-Win32-vs16-x64.zip",
+                ]
+            return urls, resolved_ver
+
+        if key == "mariadb":
+            urls: List[str] = []
+            target_major = ""
+            m_ver = re.match(r"^(\d+\.\d+)", req_ver)
+            if m_ver:
+                target_major = m_ver.group(1)
+            resolved_ver = req_ver or "11.4"
+            if req_ver and re.match(r"^\d+\.\d+\.\d+$", req_ver):
+                urls.append(f"https://archive.mariadb.org/mariadb-{req_ver}/winx64-packages/mariadb-{req_ver}-winx64.zip")
+            try:
+                idx = cls._http_get_json("https://downloads.mariadb.org/rest-api/mariadb/", timeout=10.0)
+                majors = idx.get("major_releases") or []
+                picked_id = None
+                if target_major:
+                    for mr in majors:
+                        if str(mr.get("release_id", "")) == target_major:
+                            picked_id = target_major
+                            break
+                if not picked_id:
+                    for mr in majors:
+                        if str(mr.get("release_status", "")).lower() == "stable":
+                            picked_id = str(mr.get("release_id"))
+                            break
+                if target_major and not picked_id:
+                    picked_id = target_major
+                if picked_id:
+                    rel_data = cls._http_get_json(f"https://downloads.mariadb.org/rest-api/mariadb/{picked_id}/", timeout=10.0)
+                    for rel_ver, rel_obj in (rel_data.get("releases") or {}).items():
+                        if not req_ver or not urls:
+                            resolved_ver = rel_ver
+                        for f in rel_obj.get("files") or []:
+                            fname = str(f.get("file_name", ""))
+                            if fname.endswith("winx64.zip"):
+                                # Prefer direct MariaDB archive CDN to avoid flaky GeoIP mirror timeouts
+                                archive_url = f"https://archive.mariadb.org/mariadb-{rel_ver}/winx64-packages/{fname}"
+                                if archive_url not in urls:
+                                    urls.append(archive_url)
+                                dl_url = str(f.get("file_download_url") or "")
+                                if dl_url.startswith("http://"):
+                                    dl_url = "https://" + dl_url[len("http://"):]
+                                if dl_url and dl_url not in urls:
+                                    urls.append(dl_url)
+                        if urls:
+                            break
+            except Exception:
+                pass
+            for ver_fb in ("11.4.14", "13.1.2"):
+                fb = f"https://archive.mariadb.org/mariadb-{ver_fb}/winx64-packages/mariadb-{ver_fb}-winx64.zip"
+                if fb not in urls:
+                    urls.append(fb)
+            if resolved_ver in ("", "11.4"):
+                resolved_ver = "11.4.14"
+            return urls, resolved_ver
+
+        if key == "postgresql":
+            if req_ver.startswith("16"):
+                tag, resolved_ver = "16.8-1", "16.8"
+            else:
+                tag, resolved_ver = "17.4-1", "17.4"
+            return [
+                f"https://get.enterprisedb.com/postgresql/postgresql-{tag}-windows-x64-binaries.zip",
+                "https://get.enterprisedb.com/postgresql/postgresql-16.8-1-windows-x64-binaries.zip",
+            ], resolved_ver
+
+        if key == "redis":
+            fallback = "https://github.com/tporadowski/redis/releases/download/v5.0.14.1/Redis-x64-5.0.14.1.zip"
+            return [fallback], "5.0.14.1"
+
+        if key == "memcached":
+            fallback = "https://github.com/jefyt/memcached-windows/releases/download/1.6.8_mingw_libressl/memcached-1.6.8-win64-mingw.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/jefyt/memcached-windows/releases/latest", timeout=10.0)
+                for asset in rel.get("assets") or []:
+                    name = str(asset.get("name", ""))
+                    if name.startswith("memcached-") and name.endswith("-win64-mingw.zip") and asset.get("browser_download_url"):
+                        ver_m = re.search(r"memcached-(\d+\.\d+\.\d+)", name)
+                        return [asset["browser_download_url"], fallback], (ver_m.group(1) if ver_m else "1.6.8")
+            except Exception:
+                pass
+            return [fallback], "1.6.8"
+
+        if key == "supervisor":
+            fallback = "https://github.com/ochinchina/supervisord/releases/download/v0.7.3/supervisord_0.7.3_Windows_64-bit.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/ochinchina/supervisord/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "v0.7.3")).lstrip("v")
+                for asset in rel.get("assets") or []:
+                    name = str(asset.get("name", ""))
+                    if "Windows_64-bit.zip" in name and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "0.7.3"
+
+        return [], ""
+
+    @classmethod
+    def _post_install_win_portable(cls, key: str, svc_dir: str, default_port: int) -> None:
+        """Prepare directories and clean non-conflicting defaults for a newly unpacked Windows portable service."""
+        if key == "nginx":
+            os.makedirs(os.path.join(svc_dir, "logs"), exist_ok=True)
+            os.makedirs(os.path.join(svc_dir, "temp"), exist_ok=True)
+
+        elif key == "apache":
+            os.makedirs(os.path.join(svc_dir, "logs"), exist_ok=True)
+            conf_path = os.path.join(svc_dir, "conf", "httpd.conf")
+            if os.path.isfile(conf_path):
+                with open(conf_path, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+                fwd_root = svc_dir.replace("\\", "/")
+                txt = re.sub(r'(?m)^Define\s+SRVROOT\s+".*?"', f'Define SRVROOT "{fwd_root}"', txt)
+                port_val = default_port or 8081
+                txt = re.sub(r"(?m)^Listen\s+\d+", f"Listen {port_val}", txt)
+                txt = re.sub(r"(?m)^#?\s*ServerName\s+www\.example\.com:\d+", f"ServerName localhost:{port_val}", txt)
+                with open(conf_path, "w", encoding="utf-8") as f:
+                    f.write(txt)
+
+        elif key == "php-fpm":
+            ini_path = os.path.join(svc_dir, "php.ini")
+            dev_ini = os.path.join(svc_dir, "php.ini-development")
+            if not os.path.isfile(ini_path) and os.path.isfile(dev_ini):
+                with open(dev_ini, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+                txt = txt.replace(';extension_dir = "ext"', 'extension_dir = "ext"')
+                with open(ini_path, "w", encoding="utf-8") as f:
+                    f.write(txt)
+
+        elif key == "mariadb":
+            data_dir = os.path.join(svc_dir, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            ini_path = os.path.join(svc_dir, "my.ini")
+            if not os.path.isfile(ini_path):
+                with open(ini_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        "[mysqld]\n"
+                        f"datadir={data_dir.replace(chr(92), '/')}\n"
+                        f"port={default_port or 3306}\n"
+                        "bind-address=127.0.0.1\n"
+                    )
+            if not os.path.isdir(os.path.join(data_dir, "mysql")):
+                init_exe = cls._find_managed_binary(key, ["mariadb-install-db.exe", "mysql_install_db.exe"])
+                if init_exe:
+                    subprocess.run(
+                        [init_exe, f"--datadir={data_dir}"],
+                        cwd=os.path.dirname(init_exe),
+                        capture_output=True,
+                        timeout=120,
+                    )
+
+        elif key == "postgresql":
+            data_dir = os.path.join(svc_dir, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            if not os.path.isfile(os.path.join(data_dir, "PG_VERSION")):
+                initdb = cls._find_managed_binary(key, ["initdb.exe"])
+                if initdb:
+                    subprocess.run(
+                        [initdb, "-D", data_dir, "-U", "postgres", "-A", "trust", "-E", "UTF8"],
+                        cwd=os.path.dirname(initdb),
+                        capture_output=True,
+                        timeout=120,
+                    )
+
+        elif key == "supervisor":
+            conf_path = os.path.join(svc_dir, "supervisord.conf")
+            if not os.path.isfile(conf_path):
+                port_val = default_port or 9001
+                log_file = cls.get_service_log_path("supervisor").replace("\\", "/")
+                with open(conf_path, "w", encoding="utf-8") as f:
+                    f.write(
+                        "[supervisord]\n"
+                        f"logfile={log_file}\n"
+                        "logfile_maxbytes=10MB\n"
+                        "loglevel=info\n\n"
+                        "[inet_http_server]\n"
+                        f"port=127.0.0.1:{port_val}\n"
+                    )
+
+    @classmethod
+    def _download_portable_archive(
+        cls, key: str, spec: Dict[str, Any], version: Optional[str]
+    ) -> Dict[str, Any]:
+        """Resolve and download a Windows portable ZIP into data/downloads/<key>, trying mirrors with fast timeout."""
+        urls, resolved_ver = cls._resolve_win_portable_sources(key, version)
+        if not urls:
+            return {"success": False, "message": f"No Windows portable download URL found for {key}."}
+
+        dl_dir = os.path.join(settings.DATA_DIR, "downloads", key)
+        os.makedirs(dl_dir, exist_ok=True)
+        last_err = ""
+        for url in urls:
+            filename = os.path.basename(url.split("?")[0]) or f"{key}-{resolved_ver or 'latest'}.zip"
+            dest = os.path.join(dl_dir, filename)
+            try:
+                size_bytes = cls._download_url_to_file(url, dest, timeout=20.0)
+                return {
+                    "success": True,
+                    "path": dest,
+                    "used_url": url,
+                    "version": resolved_ver,
+                    "size_bytes": size_bytes,
+                }
+            except Exception as exc:
+                last_err = f"{url}: {exc}"
+
+        return {
+            "success": False,
+            "output": last_err,
+            "message": f"Failed to download {spec['display_name']} archive: {last_err}",
+        }
+
+    @classmethod
+    def _install_win_portable_sync(cls, key: str, spec: Dict[str, Any], version: Optional[str]) -> Dict[str, Any]:
+        dl_res = cls._download_portable_archive(key, spec, version)
+        if not dl_res.get("success"):
+            return {
+                "success": False,
+                "requires_terminal": False,
+                "command": f"portable install {key}",
+                "output": dl_res.get("output") or "",
+                "message": dl_res.get("message") or f"Failed to download {spec['display_name']}.",
+            }
+
+        svc_dir = cls.get_service_dir(key)
+        downloaded_zip = dl_res["path"]
+        used_url = dl_res["used_url"]
+        resolved_ver = dl_res["version"]
+
+        try:
+            # Preserve persistent databases when reinstalling/upgrading
+            preserved_data = None
+            data_sub = os.path.join(svc_dir, "data")
+            if key in ("mariadb", "postgresql") and os.path.isdir(data_sub):
+                preserved_data = os.path.join(settings.DATA_DIR, "services", f".{key}_data_bak")
+                if os.path.isdir(preserved_data):
+                    shutil.rmtree(preserved_data, ignore_errors=True)
+                shutil.move(data_sub, preserved_data)
+
+            if os.path.isdir(svc_dir):
+                shutil.rmtree(svc_dir, ignore_errors=True)
+
+            cls._safe_extract_zip(downloaded_zip, svc_dir)
+
+            if preserved_data and os.path.isdir(preserved_data):
+                if os.path.isdir(data_sub):
+                    shutil.rmtree(data_sub, ignore_errors=True)
+                shutil.move(preserved_data, data_sub)
+
+            cls._post_install_win_portable(key, svc_dir, int(spec.get("default_port") or 0))
+
+            meta_path = os.path.join(svc_dir, ".crosspanel_meta.json")
+            with open(meta_path, "w", encoding="utf-8") as mf:
+                json.dump(
+                    {
+                        "name": key,
+                        "version": resolved_ver,
+                        "source_url": used_url,
+                        "archive_path": downloaded_zip,
+                        "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    },
+                    mf,
+                    indent=2,
+                )
+
+            bin_path = cls._find_managed_binary(key, spec.get("binaries", []))
+            return {
+                "success": True,
+                "requires_terminal": False,
+                "command": f"portable install {key} ({used_url})",
+                "output": f"Downloaded {used_url} -> extracted to {svc_dir}\nBinary: {bin_path or svc_dir}",
+                "version": resolved_ver,
+                "message": f"{spec['display_name']} {resolved_ver} installed natively in Windows portable mode ({svc_dir}).",
+            }
+        except Exception as exc:
+            return {
+                "success": False,
+                "requires_terminal": False,
+                "command": f"portable install {key}",
+                "output": str(exc),
+                "message": f"Extraction/setup failed for {spec['display_name']}: {exc}",
+            }
+
+    @classmethod
+    async def download_package(cls, name: str, version: Optional[str] = None) -> Dict[str, Any]:
+        """Download installer/portable archive to local downloads cache without extracting/modifying host."""
+        key = name.lower()
+        spec = PACKAGE_CATALOG.get(key)
+        if not spec:
+            return {"success": False, "message": f"No package recipe defined for '{name}'."}
+        os_name = get_os_type()
+        if os_name == "windows" and spec.get("portable_win"):
+            def _dl() -> Dict[str, Any]:
+                dl_res = cls._download_portable_archive(key, spec, version)
+                if not dl_res.get("success"):
+                    return {"success": False, "message": dl_res.get("message") or "Download failed"}
+                size_mb = round(dl_res["size_bytes"] / (1024 * 1024), 2)
+                return {
+                    "success": True,
+                    "name": key,
+                    "version": dl_res["version"],
+                    "path": dl_res["path"],
+                    "size_mb": size_mb,
+                    "message": f"Downloaded {spec['display_name']} {dl_res['version']} ({size_mb} MB) to {dl_res['path']}",
+                }
+
+            return await asyncio.to_thread(_dl)
+
+        info = await cls.detect_package(key)
+        return {
+            "success": False,
+            "requires_terminal": True,
+            "command": info.get("install_command") or "",
+            "message": f"Direct ZIP download is available for portable Windows packages; use Install to run `{info.get('install_command') or key}`.",
+        }
+
+    @classmethod
+    def _detect_win_version(cls, key: str, binary_path: Optional[str]) -> str:
+        svc_dir = cls.get_service_dir(key)
+        meta_file = os.path.join(svc_dir, ".crosspanel_meta.json")
+        if os.path.isfile(meta_file):
+            try:
+                with open(meta_file, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                ver = str(meta.get("version") or "").strip()
+                if ver:
+                    return ver
+            except Exception:
+                pass
+
+        if not binary_path or not os.path.isfile(binary_path):
+            return ""
+
+        flag_map = {
+            "nginx": "-v",
+            "apache": "-v",
+            "php-fpm": "-v",
+            "mariadb": "--version",
+            "mysql": "--version",
+            "postgresql": "--version",
+            "redis": "--version",
+            "memcached": "-h",
+            "supervisor": "version",
+            "docker": "--version",
+        }
+        flag = flag_map.get(key, "--version")
+        try:
+            res = subprocess.run(
+                [binary_path, flag],
+                cwd=os.path.dirname(binary_path),
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            text = (res.stdout or "") + "\n" + (res.stderr or "")
+            first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+            m = re.search(r"(\d+\.\d+(?:\.\d+)*)", first_line)
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _check_win_registry_installed(terms: List[str]) -> Optional[str]:
+        """Fast check against Windows Uninstall registry keys; returns matching version or None."""
+        if os.name != "nt":
+            return None
+        try:
+            import winreg
+        except ImportError:
+            return None
+        clean_terms = [t.lower() for t in terms if t]
+        roots = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        ]
+        for hive, subkey in roots:
+            try:
+                with winreg.OpenKey(hive, subkey) as key_handle:
+                    sub_count, _, _ = winreg.QueryInfoKey(key_handle)
+                    for i in range(sub_count):
+                        try:
+                            sub_name = winreg.EnumKey(key_handle, i)
+                            with winreg.OpenKey(key_handle, sub_name) as item:
+                                disp, _ = winreg.QueryValueEx(item, "DisplayName")
+                                low = str(disp).lower()
+                                matched = any(
+                                    re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", low)
+                                    for t in clean_terms
+                                )
+                                if matched:
+                                    try:
+                                        ver, _ = winreg.QueryValueEx(item, "DisplayVersion")
+                                        return str(ver) or "installed"
+                                    except OSError:
+                                        return "installed"
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return None
 
     @classmethod
     async def detect_package(cls, name: str) -> Dict[str, Any]:
@@ -907,7 +1701,7 @@ class PackageManagerService:
 
         service_names = spec.get("service_names", [])
         active_service = service_names[0] if service_names else key
-        binary_path = cls.find_binary(spec.get("binaries", []), spec.get("binary_globs_win"))
+        binary_path = cls.find_binary(spec.get("binaries", []), spec.get("binary_globs_win"), service_key=key)
         installed = False
         version = ""
         running = False
@@ -996,46 +1790,64 @@ class PackageManagerService:
                 installed = True
 
         elif os_name == "windows":
-            for svc in service_names:
-                ps = await cls.run_exec(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                     f"Get-Service -Name '{svc}' -ErrorAction SilentlyContinue | Select-Object -Property Name, Status | ConvertTo-Json"],
-                    timeout=5.0,
-                )
-                if ps["success"] and ps["stdout"]:
+            import psutil
+
+            if hasattr(psutil, "win_service_get"):
+                for svc in service_names:
                     try:
-                        data = json.loads(ps["stdout"])
-                        if isinstance(data, list):
-                            data = data[0]
-                        st_val = str(data.get("Status", "")).lower()
+                        win_svc = psutil.win_service_get(svc)
+                        svc_info = win_svc.as_dict()
                         installed = True
                         active_service = svc
-                        running = "running" in st_val or st_val == "4"
+                        running = str(svc_info.get("status", "")).lower() == "running"
+                        if not binary_path:
+                            bp_raw = str(svc_info.get("binpath") or "").strip()
+                            exe_m = re.match(r'^"([^"]+)"|^(\S+)', bp_raw)
+                            cand_exe = (exe_m.group(1) or exe_m.group(2)) if exe_m else ""
+                            if cand_exe and os.path.isfile(cand_exe):
+                                binary_path = cand_exe
                         break
                     except Exception:
-                        pass
-            if not running and spec.get("binaries"):
-                proc_names = ",".join(f"'{os.path.splitext(b)[0]}'" for b in spec["binaries"])
-                ps_proc = await cls.run_exec(
-                    ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                     f"Get-Process -Name {proc_names} -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ProcessName"],
-                    timeout=4.0,
-                )
-                if ps_proc["success"] and ps_proc["stdout"]:
-                    installed = True
-                    running = True
+                        continue
+
+            if (not running or not binary_path) and spec.get("binaries"):
+                target_exes = {os.path.splitext(b)[0].lower() for b in spec["binaries"]}
+                try:
+                    for proc in psutil.process_iter(["name", "exe"]):
+                        pname = os.path.splitext((proc.info.get("name") or "").lower())[0]
+                        if pname in target_exes:
+                            # Disambiguate mysqld shared by mysql and mariadb if exe lives in opposite folder
+                            exe_path = proc.info.get("exe") or ""
+                            exe_low = exe_path.lower()
+                            if key == "mysql" and "mariadb" in exe_low:
+                                continue
+                            if key == "mariadb" and "\\mysql server" in exe_low:
+                                continue
+                            installed = True
+                            running = True
+                            if exe_path and os.path.isfile(exe_path):
+                                binary_path = exe_path
+                            break
+                except Exception:
+                    pass
+
             if not installed and binary_path:
                 installed = True
-            if not installed and shutil.which("winget") and spec.get("winget_id"):
-                w_res = await cls.run_exec(["winget", "list", "--id", spec["winget_id"], "-e"], timeout=8.0)
-                if w_res["success"] and spec["winget_id"].lower() in w_res["stdout"].lower():
+
+            if not installed:
+                reg_ver = cls._check_win_registry_installed([spec.get("display_name", ""), key])
+                if reg_ver:
                     installed = True
+                    version = "" if reg_ver == "installed" else reg_ver
+
+            if installed and not version:
+                version = cls._detect_win_version(key, binary_path)
 
         # Special built-in check for sqlite3 (Python includes sqlite3 runtime, CLI may also be installed)
         if key == "sqlite" and not installed:
             installed = bool(binary_path)
 
-        install_cmd, uninstall_cmd, manager = cls._build_commands(spec, os_name, active_service, matched_pkg)
+        install_cmd, uninstall_cmd, manager = cls._build_commands(spec, os_name, active_service, matched_pkg, pkg_key=key)
         return {
             "name": name,
             "system_name": active_service,
@@ -1061,8 +1873,8 @@ class PackageManagerService:
         os_name = get_os_type()
         info = await cls.detect_package(key)
         active_service = info["system_name"]
-        install_cmd, _, manager = cls._build_commands(spec, os_name, active_service)
-        if not install_cmd:
+        install_cmd, _, manager = cls._build_commands(spec, os_name, active_service, pkg_key=key)
+        if not install_cmd and not (os_name == "windows" and spec.get("portable_win")):
             return {"success": False, "requires_terminal": False, "message": f"Native installer not available for {name} on {os_name}."}
 
         if spec.get("npm_global_pkg"):
@@ -1074,6 +1886,40 @@ class PackageManagerService:
             res["installed"] = after["installed"] or res.get("success", False)
             res["version"] = after["version"]
             res["manager"] = "npm"
+            return res
+
+        if os_name == "windows":
+            # Prefer self-contained native Windows portable ZIP install when supported (works cleanly without UAC/Admin)
+            if spec.get("portable_win"):
+                p_res = await asyncio.to_thread(cls._install_win_portable_sync, key, spec, version)
+                if p_res.get("success") or not install_cmd:
+                    after = await cls.detect_package(key)
+                    p_res["installed"] = after["installed"] or bool(p_res.get("success"))
+                    p_res["version"] = p_res.get("version") or after["version"]
+                    p_res["manager"] = "portable"
+                    return p_res
+
+            # Adjust versioned winget ID for PHP / PostgreSQL if user selected a specific version
+            win_cmd = install_cmd
+            if version and version.lower() not in ("", "latest") and spec.get("winget_id"):
+                wid = spec["winget_id"]
+                target_wid = wid
+                if key == "php-fpm":
+                    m = re.match(r"^(\d+\.\d+)", version.strip())
+                    if m:
+                        target_wid = f"PHP.PHP.{m.group(1)}"
+                elif key == "postgresql":
+                    m = re.match(r"^(\d+)", version.strip())
+                    if m:
+                        target_wid = f"PostgreSQL.PostgreSQL.{m.group(1)}"
+                if target_wid != wid:
+                    win_cmd = win_cmd.replace(wid, target_wid)
+
+            res = await cls.run_privileged(win_cmd, display_cmd=win_cmd, timeout=360.0)
+            after = await cls.detect_package(key)
+            res["installed"] = after["installed"] or bool(res.get("success"))
+            res["version"] = after["version"]
+            res["manager"] = manager
             return res
 
         if os_name == "linux":
@@ -1135,6 +1981,23 @@ class PackageManagerService:
         info = await cls.detect_package(key)
         active_service = info["system_name"]
 
+        # Remove CrossPanel portable Windows installation cleanly first if present
+        if os_name == "windows":
+            svc_dir = cls.get_service_dir(key)
+            if os.path.isdir(svc_dir):
+                shutil.rmtree(svc_dir, ignore_errors=True)
+                after = await cls.detect_package(key)
+                if not after["installed"]:
+                    return {
+                        "success": True,
+                        "requires_terminal": False,
+                        "command": f"Remove-Item -Recurse -Force '{svc_dir}'",
+                        "output": f"Removed portable installation directory {svc_dir}.",
+                        "installed": False,
+                        "manager": "portable",
+                        "message": f"{spec['display_name']} portable native installation removed cleanly.",
+                    }
+
         # Find which apt/dnf package is actually installed if alternatives exist
         pkg_override = None
         if os_name == "linux" and shutil.which("dpkg-query"):
@@ -1150,7 +2013,7 @@ class PackageManagerService:
             if installed_pkgs:
                 pkg_override = " ".join(installed_pkgs)
 
-        _, uninstall_cmd, manager = cls._build_commands(spec, os_name, active_service, pkg_override)
+        _, uninstall_cmd, manager = cls._build_commands(spec, os_name, active_service, pkg_override, pkg_key=key)
         if not uninstall_cmd:
             return {"success": False, "requires_terminal": False, "message": f"Native uninstaller not available for {name} on {os_name}."}
 
@@ -1216,6 +2079,22 @@ class PackageManagerService:
             inner_cmd = f"brew services {action} {brew_pkg}"
             return await cls.run_privileged(inner_cmd, display_cmd=inner_cmd, timeout=30.0)
         if os_name == "windows":
+            import psutil
+
+            has_win_svc = False
+            if hasattr(psutil, "win_service_get"):
+                try:
+                    psutil.win_service_get(svc)
+                    has_win_svc = True
+                except Exception:
+                    has_win_svc = False
+            if not has_win_svc:
+                return {
+                    "success": False,
+                    "requires_terminal": False,
+                    "no_windows_service": True,
+                    "message": f"'{svc}' is not registered as a Windows Service (use portable binary launch).",
+                }
             ps_verb = {"start": "Start-Service", "stop": "Stop-Service", "restart": "Restart-Service"}[action]
             inner_cmd = f"{ps_verb} -Name '{svc}'"
             return await cls.run_privileged(inner_cmd, display_cmd=f'powershell -Command "{inner_cmd}"', timeout=30.0)
@@ -1223,8 +2102,9 @@ class PackageManagerService:
 
     @classmethod
     async def get_service_logs(cls, name: str, lines: int = 80) -> str:
-        info = await cls.detect_package(name.lower())
-        svc = info.get("system_name") or name.lower()
+        key = name.lower()
+        info = await cls.detect_package(key)
+        svc = info.get("system_name") or key
         os_name = get_os_type()
         if os_name == "linux":
             if shutil.which("journalctl"):
@@ -1238,10 +2118,36 @@ class PackageManagerService:
             _, out, _ = await cls.run_shell(f"tail -n {int(lines)} /opt/homebrew/var/log/{svc}/*.log /usr/local/var/log/{svc}/*.log 2>/dev/null", timeout=5.0)
             return out or f"[macOS] No Homebrew logs found for {svc}."
         if os_name == "windows":
+            chunks: List[str] = []
+            svc_dir = cls.get_service_dir(key)
+            log_candidates = [
+                cls.get_service_log_path(key),
+                os.path.join(svc_dir, "logs", "error.log"),
+                os.path.join(svc_dir, "logs", "access.log"),
+            ]
+            if info.get("binary_path"):
+                bin_parent = os.path.dirname(os.path.dirname(info["binary_path"]))
+                log_candidates.extend([
+                    os.path.join(bin_parent, "logs", "error.log"),
+                    os.path.join(os.path.dirname(info["binary_path"]), "logs", "error.log"),
+                ])
+            for lp in dict.fromkeys(log_candidates):
+                if os.path.isfile(lp):
+                    try:
+                        with open(lp, "r", encoding="utf-8", errors="replace") as lf:
+                            tail = lf.readlines()[-int(lines):]
+                        text = "".join(tail).strip()
+                        if text:
+                            chunks.append(f"=== {lp} ===\n{text}")
+                    except Exception:
+                        pass
+            if chunks:
+                return "\n\n".join(chunks)
+
             res = await cls.run_exec(
                 ["powershell", "-NoProfile", "-Command",
                  f"Get-EventLog -LogName Application -Source '*{svc}*' -Newest {int(lines)} -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String"],
                 timeout=6.0,
             )
-            return res["stdout"] or f"[Windows] No Application EventLog entries for {svc}."
+            return res["stdout"] or f"[Windows] No logs yet for {svc}. Start the service to capture output in {cls.get_service_log_path(key)}."
         return "Logs unavailable on this platform."
