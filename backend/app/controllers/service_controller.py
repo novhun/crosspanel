@@ -652,6 +652,7 @@ async def download_service_endpoint(
     req: InstallRequest = InstallRequest(),
 ):
     from app.services.package_manager import PackageManagerService
+    from app.services.task_queue import TaskQueueManager
 
     canon = _canonical_service_name(service_name)
     mode = (req.mode or "native").lower()
@@ -663,9 +664,20 @@ async def download_service_endpoint(
             "mode": mode,
             "message": "Switch to Native mode to download portable binaries, or click Install in Docker mode to pull the image.",
         }
-    res = await PackageManagerService.download_package(canon, version=req.version)
+
+    task_id = TaskQueueManager.create_task(f"Download service {canon} ({mode})", category="download")
+    TaskQueueManager.append_log(task_id, f"Downloading {canon} package (version={req.version or 'latest'})...")
+    try:
+        res = await PackageManagerService.download_package(canon, version=req.version, task_id=task_id)
+        TaskQueueManager.complete_task(task_id, success=bool(res.get("success", False)), message=res.get("message") or "")
+    except Exception as exc:
+        TaskQueueManager.append_log(task_id, f"[ERROR] {exc}")
+        TaskQueueManager.complete_task(task_id, success=False, message=str(exc))
+        raise
+
     return {
         "success": bool(res.get("success", False)),
+        "task_id": task_id,
         "name": canon,
         "mode": mode,
         "version": res.get("version") or req.version or "latest",
@@ -694,16 +706,21 @@ async def install_service_endpoint(
     result = await db.execute(select(ManagedService).where(ManagedService.name == canon))
     svc = result.scalar_one_or_none()
 
-    if mode == "docker":
-        if not _SUPPORTS_DOCKER.get(canon, canon != "docker"):
-            TaskQueueManager.complete_task(task_id, success=False, message=f"{service_name} does not support Docker mode")
-            raise HTTPException(status_code=400, detail=f"{service_name} does not support Docker mode")
-        res = await DockerService.install_service_container(canon, req.version or "latest")
-    else:
-        res = await os_manager_factory.install_service(canon, version=req.version)
+    try:
+        if mode == "docker":
+            if not _SUPPORTS_DOCKER.get(canon, canon != "docker"):
+                TaskQueueManager.complete_task(task_id, success=False, message=f"{service_name} does not support Docker mode")
+                raise HTTPException(status_code=400, detail=f"{service_name} does not support Docker mode")
+            res = await DockerService.install_service_container(canon, req.version or "latest", task_id=task_id)
+        else:
+            res = await os_manager_factory.install_service(canon, version=req.version, task_id=task_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        TaskQueueManager.append_log(task_id, f"[ERROR] {exc}")
+        TaskQueueManager.complete_task(task_id, success=False, message=str(exc))
+        raise
 
-    if res.get("output"):
-        TaskQueueManager.append_log(task_id, res["output"])
     TaskQueueManager.complete_task(task_id, success=bool(res.get("success", False)), message=res.get("message") or "")
 
     if svc and res.get("success"):

@@ -137,21 +137,57 @@ export function TaskQueueModal({
                     <div className="mt-2 flex items-center justify-between gap-2">
                       <Pill tone={toneForStatus(task.status)}>{task.status}</Pill>
                       <span className="font-mono text-[10px] text-muted-foreground">
+                        {typeof task.progress === "number"
+                          ? `${task.progress}% · `
+                          : ""}
                         {task.queue || "default"} · {task.category}
                       </span>
                     </div>
+                    {typeof task.progress === "number" && (
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                        <div
+                          className={cn(
+                            "h-full transition-all duration-300",
+                            task.status === "failed" || task.status === "canceled"
+                              ? "bg-destructive"
+                              : task.status === "completed"
+                              ? "bg-success"
+                              : "bg-cyan"
+                          )}
+                          style={{ width: `${Math.max(0, Math.min(100, task.progress))}%` }}
+                        />
+                      </div>
+                    )}
                   </button>
                 );
               })}
             </div>
 
             <div className="flex min-h-[260px] flex-col overflow-hidden rounded-lg border border-border bg-secondary/70">
-              <div className="flex items-center justify-between border-b border-border px-3 py-2 text-xs">
+              <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2 text-xs">
                 <span className="truncate font-semibold">{selectedTask?.title}</span>
-                <span className="font-mono text-muted-foreground">
+                <span className="shrink-0 font-mono text-muted-foreground">
+                  {typeof selectedTask?.progress === "number"
+                    ? `${selectedTask.progress}% · `
+                    : ""}
                   {selectedTask?.logs.length ?? 0} lines
                 </span>
               </div>
+              {typeof selectedTask?.progress === "number" && (
+                <div className="h-1 w-full overflow-hidden bg-secondary">
+                  <div
+                    className={cn(
+                      "h-full transition-all duration-300",
+                      selectedTask.status === "failed" || selectedTask.status === "canceled"
+                        ? "bg-destructive"
+                        : selectedTask.status === "completed"
+                        ? "bg-success"
+                        : "bg-cyan"
+                    )}
+                    style={{ width: `${Math.max(0, Math.min(100, selectedTask.progress))}%` }}
+                  />
+                </div>
+              )}
               <pre className="flex-1 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-xs leading-6">
                 {selectedTask?.logs.join("\n") || "Waiting for log output..."}
                 <div ref={logEndRef} />

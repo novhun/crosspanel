@@ -76,9 +76,9 @@ class LinuxCommands:
         return await PackageManagerService.control_service(service_name, "restart")
 
     @classmethod
-    async def install_service(cls, service_name: str, version: Optional[str] = None) -> Dict[str, Any]:
+    async def install_service(cls, service_name: str, version: Optional[str] = None, task_id: Optional[str] = None) -> Dict[str, Any]:
         from app.services.package_manager import PackageManagerService
-        return await PackageManagerService.install_package(service_name, version=version)
+        return await PackageManagerService.install_package(service_name, version=version, task_id=task_id)
 
     @classmethod
     async def uninstall_service(cls, service_name: str) -> Dict[str, Any]:

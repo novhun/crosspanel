@@ -34,7 +34,7 @@ class BaseOSManager(ABC):
         pass
 
     @abstractmethod
-    async def install_service(self, service_name: str, version: Optional[str] = None) -> Dict[str, Any]:
+    async def install_service(self, service_name: str, version: Optional[str] = None, task_id: Optional[str] = None) -> Dict[str, Any]:
         """Install a native service/package using the host OS package manager."""
         pass
 

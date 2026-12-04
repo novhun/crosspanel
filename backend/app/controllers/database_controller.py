@@ -684,20 +684,34 @@ async def list_database_engines():
 
 @router.post("/engines/{engine_name}/install")
 async def install_database_engine(engine_name: str, req: EngineInstallRequest, _admin: User = Depends(require_admin)):
+    from app.services.task_queue import TaskQueueManager
+
     canon = _canonical_engine(engine_name)
     mode = req.mode.lower()
     if mode not in ("native", "docker"):
         raise HTTPException(status_code=400, detail="Mode must be 'native' or 'docker'")
 
-    if mode == "docker":
-        if canon == "sqlite":
-            return {"success": False, "engine": engine_name, "mode": mode, "requires_terminal": False, "message": "SQLite runs embedded natively and has no server container."}
-        res = await DockerService.install_service_container(canon, req.version or "latest")
-    else:
-        res = await os_manager_factory.install_service(canon, version=req.version)
+    if mode == "docker" and canon == "sqlite":
+        return {"success": False, "engine": engine_name, "mode": mode, "requires_terminal": False, "message": "SQLite runs embedded natively and has no server container."}
+
+    task_id = TaskQueueManager.create_task(f"Install database {canon} ({mode})", category="install")
+    TaskQueueManager.append_log(task_id, f"Installing {canon} in {mode} mode (version={req.version or 'latest'})...")
+
+    try:
+        if mode == "docker":
+            res = await DockerService.install_service_container(canon, req.version or "latest", task_id=task_id)
+        else:
+            res = await os_manager_factory.install_service(canon, version=req.version, task_id=task_id)
+    except Exception as exc:
+        TaskQueueManager.append_log(task_id, f"[ERROR] {exc}")
+        TaskQueueManager.complete_task(task_id, success=False, message=str(exc))
+        raise
+
+    TaskQueueManager.complete_task(task_id, success=bool(res.get("success", False)), message=res.get("message") or "")
 
     return {
         "success": bool(res.get("success", False)),
+        "task_id": task_id,
         "engine": engine_name,
         "canonical_name": canon,
         "mode": mode,

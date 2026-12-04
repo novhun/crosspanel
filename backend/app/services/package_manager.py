@@ -10,6 +10,7 @@ import shutil
 import ssl
 import subprocess
 import tempfile
+import time
 import urllib.request
 from urllib.parse import urljoin
 import zipfile
@@ -809,7 +810,61 @@ class PackageManagerService:
         return None
 
     @staticmethod
-    async def run_shell(cmd: str, timeout: float = 180.0, cwd: Optional[str] = None) -> Tuple[int, str, str]:
+    def _emit_log(task_id: Optional[str], message: str) -> None:
+        if not task_id or not message:
+            return
+        try:
+            from app.services.task_queue import TaskQueueManager
+            TaskQueueManager.append_log(task_id, message)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _emit_progress(task_id: Optional[str], progress: Optional[int]) -> None:
+        if not task_id or progress is None:
+            return
+        try:
+            from app.services.task_queue import TaskQueueManager
+            clamped = max(0, min(100, int(progress)))
+            TaskQueueManager.set_progress(task_id, clamped)
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _read_stream_lines(
+        stream: Optional[asyncio.StreamReader],
+        collector: List[str],
+        task_id: Optional[str] = None,
+    ) -> None:
+        if stream is None:
+            return
+        buf = b""
+        while True:
+            chunk = await stream.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            # Handle both \n and \r progress updates (e.g., winget/curl/docker)
+            parts = re.split(rb"[\r\n]+", buf)
+            buf = parts.pop()
+            for raw_line in parts:
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    collector.append(text)
+                    PackageManagerService._emit_log(task_id, text)
+        if buf:
+            text = buf.decode("utf-8", errors="replace").strip()
+            if text:
+                collector.append(text)
+                PackageManagerService._emit_log(task_id, text)
+
+    @staticmethod
+    async def run_shell(
+        cmd: str,
+        timeout: float = 180.0,
+        cwd: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> Tuple[int, str, str]:
         try:
             proc = await asyncio.create_subprocess_shell(
                 cmd,
@@ -817,6 +872,18 @@ class PackageManagerService:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            if task_id:
+                out_lines: List[str] = []
+                err_lines: List[str] = []
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        PackageManagerService._read_stream_lines(proc.stdout, out_lines, task_id),
+                        PackageManagerService._read_stream_lines(proc.stderr, err_lines, task_id),
+                        proc.wait(),
+                    ),
+                    timeout=timeout,
+                )
+                return proc.returncode or 0, "\n".join(out_lines).strip(), "\n".join(err_lines).strip()
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             return (
                 proc.returncode or 0,
@@ -828,12 +895,20 @@ class PackageManagerService:
                 proc.kill()
             except Exception:
                 pass
+            PackageManagerService._emit_log(task_id, f"[ERROR] Command timed out after {int(timeout)}s")
             return -1, "", f"Command timed out after {int(timeout)}s"
         except Exception as e:
+            PackageManagerService._emit_log(task_id, f"[ERROR] {e}")
             return -1, "", str(e)
 
     @staticmethod
-    async def run_exec(cmd_list: List[str], cwd: Optional[str] = None, timeout: float = 180.0, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    async def run_exec(
+        cmd_list: List[str],
+        cwd: Optional[str] = None,
+        timeout: float = 180.0,
+        env: Optional[Dict[str, str]] = None,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd_list,
@@ -842,6 +917,23 @@ class PackageManagerService:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            if task_id:
+                out_lines: List[str] = []
+                err_lines: List[str] = []
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        PackageManagerService._read_stream_lines(proc.stdout, out_lines, task_id),
+                        PackageManagerService._read_stream_lines(proc.stderr, err_lines, task_id),
+                        proc.wait(),
+                    ),
+                    timeout=timeout,
+                )
+                return {
+                    "success": proc.returncode == 0,
+                    "stdout": "\n".join(out_lines).strip(),
+                    "stderr": "\n".join(err_lines).strip(),
+                    "exit_code": proc.returncode or 0,
+                }
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             return {
                 "success": proc.returncode == 0,
@@ -854,10 +946,12 @@ class PackageManagerService:
                 proc.kill()
             except Exception:
                 pass
+            PackageManagerService._emit_log(task_id, f"[ERROR] Command timed out after {int(timeout)}s")
             return {"success": False, "stdout": "", "stderr": "Command timed out", "exit_code": -1}
         except FileNotFoundError:
             return {"success": False, "stdout": "", "stderr": f"Command not found: {cmd_list[0]}", "exit_code": -1}
         except Exception as e:
+            PackageManagerService._emit_log(task_id, f"[ERROR] {e}")
             return {"success": False, "stdout": "", "stderr": str(e), "exit_code": -1}
 
     @classmethod
@@ -929,10 +1023,17 @@ class PackageManagerService:
             }
 
     @classmethod
-    async def run_privileged(cls, inner_cmd: str, display_cmd: Optional[str] = None, timeout: float = 240.0) -> Dict[str, Any]:
+    async def run_privileged(
+        cls,
+        inner_cmd: str,
+        display_cmd: Optional[str] = None,
+        timeout: float = 240.0,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         os_name = get_os_type()
+        cls._emit_log(task_id, f"$ {display_cmd or inner_cmd}")
         if os_name == "darwin":
-            rc, out, err = await cls.run_shell(inner_cmd, timeout=timeout)
+            rc, out, err = await cls.run_shell(inner_cmd, timeout=timeout, task_id=task_id)
             needs_term = rc != 0 and any(k in (err or "").lower() for k in ("permission denied", "sudo", "operation not permitted"))
             return {
                 "success": rc == 0,
@@ -948,6 +1049,7 @@ class PackageManagerService:
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", prepared_cmd],
                 timeout=timeout,
                 env=cls._windows_ps_env(),
+                task_id=task_id,
             )
             combined = "\n".join(p for p in (ps_res["stdout"], ps_res["stderr"]) if p).strip()
             low_combined = combined.lower()
@@ -961,8 +1063,11 @@ class PackageManagerService:
             )
             needs_elevation = (not ps_res["success"]) and any(k in low_combined for k in elevation_markers)
             if needs_elevation and not cls._is_windows_admin() and os.environ.get("CROSSPANEL_NO_UAC") != "1":
+                cls._emit_log(task_id, "Requesting Windows Administrator (UAC) elevation...")
                 uac_res = await cls._run_windows_elevated(prepared_cmd, timeout=timeout)
                 uac_out = uac_res["stdout"] or uac_res["stderr"] or combined
+                if uac_out:
+                    cls._emit_log(task_id, uac_out)
                 return {
                     "success": uac_res["success"],
                     "requires_terminal": False,
@@ -981,7 +1086,7 @@ class PackageManagerService:
         # Linux elevation strategy: root -> sudo -n -> pkexec -> interactive XTermTerminal prompt
         is_root = hasattr(os, "geteuid") and os.geteuid() == 0
         if is_root:
-            rc, out, err = await cls.run_shell(inner_cmd, timeout=timeout)
+            rc, out, err = await cls.run_shell(inner_cmd, timeout=timeout, task_id=task_id)
             return {
                 "success": rc == 0,
                 "requires_terminal": False,
@@ -992,7 +1097,7 @@ class PackageManagerService:
 
         sudo_rc, _, _ = await cls.run_shell("sudo -n true 2>/dev/null", timeout=5.0)
         if sudo_rc == 0:
-            res = await cls.run_exec(["sudo", "-n", "bash", "-c", inner_cmd], timeout=timeout)
+            res = await cls.run_exec(["sudo", "-n", "bash", "-c", inner_cmd], timeout=timeout, task_id=task_id)
             return {
                 "success": res["success"],
                 "requires_terminal": False,
@@ -1002,7 +1107,7 @@ class PackageManagerService:
             }
 
         if shutil.which("pkexec") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            res = await cls.run_exec(["pkexec", "--disable-internal-agent", "bash", "-c", inner_cmd], timeout=timeout)
+            res = await cls.run_exec(["pkexec", "--disable-internal-agent", "bash", "-c", inner_cmd], timeout=timeout, task_id=task_id)
             if res["success"]:
                 return {
                     "success": True,
@@ -1145,7 +1250,15 @@ class PackageManagerService:
         return json.loads(raw.decode("utf-8", errors="replace"))
 
     @classmethod
-    def _download_url_to_file(cls, url: str, dest_path: str, timeout: float = 20.0) -> int:
+    def _download_url_to_file(
+        cls,
+        url: str,
+        dest_path: str,
+        timeout: float = 20.0,
+        task_id: Optional[str] = None,
+        progress_range: Tuple[int, int] = (0, 70),
+        min_speed_bps: Optional[int] = None,
+    ) -> int:
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
         part_path = f"{dest_path}.part"
         ctx = ssl.create_default_context()
@@ -1157,17 +1270,80 @@ class PackageManagerService:
             },
         )
         total = 0
+        filename = os.path.basename(dest_path)
+        p_start, p_end = progress_range
+        start_ts = time.monotonic()
+        last_log_ts = start_ts
+        last_log_pct = -1
         try:
+            cls._emit_log(task_id, f"Connecting to {url} ...")
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp, open(part_path, "wb") as out_f:
+                clen_raw = resp.headers.get("Content-Length")
+                expected_bytes = int(clen_raw) if clen_raw and clen_raw.isdigit() else 0
+                if expected_bytes > 0:
+                    cls._emit_log(
+                        task_id,
+                        f"Downloading {filename} ({expected_bytes / (1024 * 1024):.1f} MB)...",
+                    )
+                else:
+                    cls._emit_log(task_id, f"Downloading {filename} ...")
+
                 while True:
-                    chunk = resp.read(1024 * 1024)
+                    chunk = resp.read(256 * 1024)
                     if not chunk:
                         break
                     out_f.write(chunk)
                     total += len(chunk)
+
+                    now = time.monotonic()
+                    elapsed = max(now - start_ts, 0.001)
+                    speed_bps = total / elapsed
+
+                    # Bail out early on ultra-slow mirrors when faster fallback mirrors are queued
+                    if min_speed_bps and elapsed >= 12.0 and speed_bps < min_speed_bps:
+                        raise TimeoutError(
+                            f"Mirror too slow ({speed_bps / 1024:.0f} KB/s < {min_speed_bps / 1024:.0f} KB/s threshold)"
+                        )
+
+                    if expected_bytes > 0:
+                        pct = min(100, int((total * 100) / expected_bytes))
+                        mapped_pct = p_start + int(((p_end - p_start) * pct) / 100)
+                        cls._emit_progress(task_id, mapped_pct)
+                        if (now - last_log_ts) >= 1.5 or (pct - last_log_pct) >= 10 or pct == 100:
+                            rem_bytes = max(expected_bytes - total, 0)
+                            eta_s = int(rem_bytes / speed_bps) if speed_bps > 0 else 0
+                            eta_str = f"{eta_s // 60}m {eta_s % 60}s" if eta_s >= 60 else f"{eta_s}s"
+                            speed_str = (
+                                f"{speed_bps / (1024 * 1024):.2f} MB/s"
+                                if speed_bps >= 1024 * 1024
+                                else f"{speed_bps / 1024:.0f} KB/s"
+                            )
+                            cls._emit_log(
+                                task_id,
+                                f"Downloading {filename}: {total / (1024 * 1024):.1f} / {expected_bytes / (1024 * 1024):.1f} MB ({pct}%) · {speed_str} · ETA {eta_str}",
+                            )
+                            last_log_ts = now
+                            last_log_pct = pct
+                    elif (now - last_log_ts) >= 1.5:
+                        speed_str = (
+                            f"{speed_bps / (1024 * 1024):.2f} MB/s"
+                            if speed_bps >= 1024 * 1024
+                            else f"{speed_bps / 1024:.0f} KB/s"
+                        )
+                        cls._emit_log(
+                            task_id,
+                            f"Downloading {filename}: {total / (1024 * 1024):.1f} MB · {speed_str}",
+                        )
+                        last_log_ts = now
+
             if total <= 1024:
                 raise ValueError(f"Downloaded archive too small ({total} bytes)")
             os.replace(part_path, dest_path)
+            cls._emit_progress(task_id, p_end)
+            cls._emit_log(
+                task_id,
+                f"Download complete: {filename} ({total / (1024 * 1024):.1f} MB in {time.monotonic() - start_ts:.1f}s)",
+            )
             return total
         except Exception:
             try:
@@ -1177,18 +1353,30 @@ class PackageManagerService:
                 pass
             raise
 
-    @staticmethod
-    def _safe_extract_zip(zip_path: str, dest_dir: str) -> None:
+    @classmethod
+    def _safe_extract_zip(
+        cls,
+        zip_path: str,
+        dest_dir: str,
+        task_id: Optional[str] = None,
+        progress_range: Tuple[int, int] = (70, 90),
+    ) -> None:
         """Extract a ZIP safely into dest_dir, stripping a redundant single root folder if present."""
         os.makedirs(dest_dir, exist_ok=True)
+        p_start, p_end = progress_range
         with zipfile.ZipFile(zip_path, "r") as zf:
             names = [n for n in zf.namelist() if n and not n.endswith("/")]
             top_roots = {n.replace("\\", "/").split("/", 1)[0] for n in names}
             has_nested = all("/" in n.replace("\\", "/") for n in names) if names else False
             strip_prefix = f"{next(iter(top_roots))}/" if len(top_roots) == 1 and has_nested else ""
 
+            members = [m for m in zf.infolist() if m.filename and not m.filename.endswith("/")]
+            total_files = len(members)
+            cls._emit_log(task_id, f"Extracting {total_files} files to {dest_dir} ...")
+            last_log_ts = time.monotonic()
+
             real_dest = os.path.realpath(dest_dir)
-            for member in zf.infolist():
+            for idx, member in enumerate(members, start=1):
                 norm_name = member.filename.replace("\\", "/")
                 if strip_prefix and norm_name.startswith(strip_prefix):
                     rel = norm_name[len(strip_prefix):]
@@ -1202,6 +1390,14 @@ class PackageManagerService:
                 os.makedirs(os.path.dirname(target_path), exist_ok=True)
                 with zf.open(member, "r") as src, open(target_path, "wb") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
+
+                now = time.monotonic()
+                if total_files > 0 and ((now - last_log_ts) >= 1.5 or idx == total_files):
+                    pct = int((idx * 100) / total_files)
+                    mapped = p_start + int(((p_end - p_start) * pct) / 100)
+                    cls._emit_progress(task_id, mapped)
+                    cls._emit_log(task_id, f"Extracting archive: {idx}/{total_files} files ({pct}%)")
+                    last_log_ts = now
 
     @classmethod
     def _resolve_win_portable_sources(cls, key: str, version: Optional[str] = None) -> Tuple[List[str], str]:
@@ -1309,20 +1505,24 @@ class PackageManagerService:
                         for f in rel_obj.get("files") or []:
                             fname = str(f.get("file_name", ""))
                             if fname.endswith("winx64.zip"):
-                                # Prefer direct MariaDB archive CDN to avoid flaky GeoIP mirror timeouts
-                                archive_url = f"https://archive.mariadb.org/mariadb-{rel_ver}/winx64-packages/{fname}"
-                                if archive_url not in urls:
-                                    urls.append(archive_url)
+                                # Prefer official MariaDB GeoIP CDN mirror first (fast regional download),
+                                # falling back to archive.mariadb.org if CDN fails or stalls.
                                 dl_url = str(f.get("file_download_url") or "")
                                 if dl_url.startswith("http://"):
                                     dl_url = "https://" + dl_url[len("http://"):]
                                 if dl_url and dl_url not in urls:
                                     urls.append(dl_url)
+                                archive_url = f"https://archive.mariadb.org/mariadb-{rel_ver}/winx64-packages/{fname}"
+                                if archive_url not in urls:
+                                    urls.append(archive_url)
                         if urls:
                             break
             except Exception:
                 pass
             for ver_fb in ("11.4.14", "13.1.2"):
+                cdn_fb = f"https://downloads.mariadb.org/f/mariadb-{ver_fb}/winx64-packages/mariadb-{ver_fb}-winx64.zip"
+                if cdn_fb not in urls:
+                    urls.append(cdn_fb)
                 fb = f"https://archive.mariadb.org/mariadb-{ver_fb}/winx64-packages/mariadb-{ver_fb}-winx64.zip"
                 if fb not in urls:
                     urls.append(fb)
@@ -1373,8 +1573,15 @@ class PackageManagerService:
         return [], ""
 
     @classmethod
-    def _post_install_win_portable(cls, key: str, svc_dir: str, default_port: int) -> None:
+    def _post_install_win_portable(
+        cls,
+        key: str,
+        svc_dir: str,
+        default_port: int,
+        task_id: Optional[str] = None,
+    ) -> None:
         """Prepare directories and clean non-conflicting defaults for a newly unpacked Windows portable service."""
+        cls._emit_progress(task_id, 92)
         if key == "nginx":
             os.makedirs(os.path.join(svc_dir, "logs"), exist_ok=True)
             os.makedirs(os.path.join(svc_dir, "temp"), exist_ok=True)
@@ -1408,6 +1615,7 @@ class PackageManagerService:
             os.makedirs(data_dir, exist_ok=True)
             ini_path = os.path.join(svc_dir, "my.ini")
             if not os.path.isfile(ini_path):
+                cls._emit_log(task_id, f"Writing MariaDB config: {ini_path}")
                 with open(ini_path, "w", encoding="utf-8") as f:
                     f.write(
                         "[mysqld]\n"
@@ -1418,12 +1626,20 @@ class PackageManagerService:
             if not os.path.isdir(os.path.join(data_dir, "mysql")):
                 init_exe = cls._find_managed_binary(key, ["mariadb-install-db.exe", "mysql_install_db.exe"])
                 if init_exe:
-                    subprocess.run(
+                    cls._emit_log(task_id, f"Initializing MariaDB data directory ({os.path.basename(init_exe)})...")
+                    init_res = subprocess.run(
                         [init_exe, f"--datadir={data_dir}"],
                         cwd=os.path.dirname(init_exe),
                         capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=120,
                     )
+                    if init_res.stdout and init_res.stdout.strip():
+                        cls._emit_log(task_id, init_res.stdout.strip())
+                    if init_res.stderr and init_res.stderr.strip():
+                        cls._emit_log(task_id, init_res.stderr.strip())
 
         elif key == "postgresql":
             data_dir = os.path.join(svc_dir, "data")
@@ -1431,12 +1647,20 @@ class PackageManagerService:
             if not os.path.isfile(os.path.join(data_dir, "PG_VERSION")):
                 initdb = cls._find_managed_binary(key, ["initdb.exe"])
                 if initdb:
-                    subprocess.run(
+                    cls._emit_log(task_id, "Initializing PostgreSQL data cluster (initdb.exe)...")
+                    init_res = subprocess.run(
                         [initdb, "-D", data_dir, "-U", "postgres", "-A", "trust", "-E", "UTF8"],
                         cwd=os.path.dirname(initdb),
                         capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=120,
                     )
+                    if init_res.stdout and init_res.stdout.strip():
+                        cls._emit_log(task_id, init_res.stdout.strip())
+                    if init_res.stderr and init_res.stderr.strip():
+                        cls._emit_log(task_id, init_res.stderr.strip())
 
         elif key == "supervisor":
             conf_path = os.path.join(svc_dir, "supervisord.conf")
@@ -1452,20 +1676,29 @@ class PackageManagerService:
                         "[inet_http_server]\n"
                         f"port=127.0.0.1:{port_val}\n"
                     )
+        cls._emit_progress(task_id, 98)
 
     @classmethod
     def _download_portable_archive(
-        cls, key: str, spec: Dict[str, Any], version: Optional[str]
+        cls,
+        key: str,
+        spec: Dict[str, Any],
+        version: Optional[str],
+        task_id: Optional[str] = None,
+        progress_range: Tuple[int, int] = (0, 70),
     ) -> Dict[str, Any]:
         """Resolve and download a Windows portable ZIP into data/downloads/<key>, trying mirrors with fast timeout."""
+        cls._emit_log(task_id, f"Resolving download mirrors for {spec['display_name']} (version={version or 'latest'})...")
         urls, resolved_ver = cls._resolve_win_portable_sources(key, version)
         if not urls:
+            cls._emit_log(task_id, f"[ERROR] No Windows portable download URL found for {key}.")
             return {"success": False, "message": f"No Windows portable download URL found for {key}."}
 
+        cls._emit_log(task_id, f"Resolved {spec['display_name']} {resolved_ver} ({len(urls)} mirror(s) available).")
         dl_dir = os.path.join(settings.DATA_DIR, "downloads", key)
         os.makedirs(dl_dir, exist_ok=True)
         last_err = ""
-        for url in urls:
+        for idx, url in enumerate(urls, start=1):
             filename = os.path.basename(url.split("?")[0]) or f"{key}-{resolved_ver or 'latest'}.zip"
             dest = os.path.join(dl_dir, filename)
             # Reuse valid cached archive if size matches remote Content-Length (or zipfile integrity passes when HEAD unavailable)
@@ -1477,6 +1710,11 @@ class PackageManagerService:
                         with urllib.request.urlopen(head_req, timeout=6.0) as hresp:
                             clen = hresp.headers.get("Content-Length")
                             if not clen or int(clen) == local_size:
+                                cls._emit_log(
+                                    task_id,
+                                    f"Reusing cached archive {filename} ({local_size / (1024 * 1024):.1f} MB).",
+                                )
+                                cls._emit_progress(task_id, progress_range[1])
                                 return {
                                     "success": True,
                                     "path": dest,
@@ -1486,8 +1724,17 @@ class PackageManagerService:
                                 }
                     except Exception:
                         pass
+            has_more_mirrors = idx < len(urls)
+            cls._emit_log(task_id, f"[Mirror {idx}/{len(urls)}] Trying {url}")
             try:
-                size_bytes = cls._download_url_to_file(url, dest, timeout=20.0)
+                size_bytes = cls._download_url_to_file(
+                    url,
+                    dest,
+                    timeout=20.0,
+                    task_id=task_id,
+                    progress_range=progress_range,
+                    min_speed_bps=(180 * 1024) if has_more_mirrors else None,
+                )
                 return {
                     "success": True,
                     "path": dest,
@@ -1497,6 +1744,10 @@ class PackageManagerService:
                 }
             except Exception as exc:
                 last_err = f"{url}: {exc}"
+                cls._emit_log(
+                    task_id,
+                    f"[WARN] Mirror {idx}/{len(urls)} failed ({exc}).{' Trying next mirror...' if has_more_mirrors else ''}",
+                )
 
         return {
             "success": False,
@@ -1505,8 +1756,14 @@ class PackageManagerService:
         }
 
     @classmethod
-    def _install_win_portable_sync(cls, key: str, spec: Dict[str, Any], version: Optional[str]) -> Dict[str, Any]:
-        dl_res = cls._download_portable_archive(key, spec, version)
+    def _install_win_portable_sync(
+        cls,
+        key: str,
+        spec: Dict[str, Any],
+        version: Optional[str],
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        dl_res = cls._download_portable_archive(key, spec, version, task_id=task_id, progress_range=(0, 70))
         if not dl_res.get("success"):
             return {
                 "success": False,
@@ -1526,6 +1783,7 @@ class PackageManagerService:
             preserved_data = None
             data_sub = os.path.join(svc_dir, "data")
             if key in ("mariadb", "postgresql") and os.path.isdir(data_sub):
+                cls._emit_log(task_id, f"Preserving existing {spec['display_name']} data directory...")
                 preserved_data = os.path.join(settings.DATA_DIR, "services", f".{key}_data_bak")
                 if os.path.isdir(preserved_data):
                     shutil.rmtree(preserved_data, ignore_errors=True)
@@ -1534,14 +1792,14 @@ class PackageManagerService:
             if os.path.isdir(svc_dir):
                 shutil.rmtree(svc_dir, ignore_errors=True)
 
-            cls._safe_extract_zip(downloaded_zip, svc_dir)
+            cls._safe_extract_zip(downloaded_zip, svc_dir, task_id=task_id, progress_range=(70, 90))
 
             if preserved_data and os.path.isdir(preserved_data):
                 if os.path.isdir(data_sub):
                     shutil.rmtree(data_sub, ignore_errors=True)
                 shutil.move(preserved_data, data_sub)
 
-            cls._post_install_win_portable(key, svc_dir, int(spec.get("default_port") or 0))
+            cls._post_install_win_portable(key, svc_dir, int(spec.get("default_port") or 0), task_id=task_id)
 
             meta_path = os.path.join(svc_dir, ".crosspanel_meta.json")
             with open(meta_path, "w", encoding="utf-8") as mf:
@@ -1558,6 +1816,8 @@ class PackageManagerService:
                 )
 
             bin_path = cls._find_managed_binary(key, spec.get("binaries", []))
+            cls._emit_progress(task_id, 100)
+            cls._emit_log(task_id, f"Installed {spec['display_name']} {resolved_ver} -> {bin_path or svc_dir}")
             return {
                 "success": True,
                 "requires_terminal": False,
@@ -1567,6 +1827,7 @@ class PackageManagerService:
                 "message": f"{spec['display_name']} {resolved_ver} installed natively in Windows portable mode ({svc_dir}).",
             }
         except Exception as exc:
+            cls._emit_log(task_id, f"[ERROR] Extraction/setup failed: {exc}")
             return {
                 "success": False,
                 "requires_terminal": False,
@@ -1576,7 +1837,12 @@ class PackageManagerService:
             }
 
     @classmethod
-    async def download_package(cls, name: str, version: Optional[str] = None) -> Dict[str, Any]:
+    async def download_package(
+        cls,
+        name: str,
+        version: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Download installer/portable archive to local downloads cache without extracting/modifying host."""
         key = name.lower()
         spec = PACKAGE_CATALOG.get(key)
@@ -1585,7 +1851,7 @@ class PackageManagerService:
         os_name = get_os_type()
         if os_name == "windows" and spec.get("portable_win"):
             def _dl() -> Dict[str, Any]:
-                dl_res = cls._download_portable_archive(key, spec, version)
+                dl_res = cls._download_portable_archive(key, spec, version, task_id=task_id, progress_range=(0, 100))
                 if not dl_res.get("success"):
                     return {"success": False, "message": dl_res.get("message") or "Download failed"}
                 size_mb = round(dl_res["size_bytes"] / (1024 * 1024), 2)
@@ -1882,7 +2148,12 @@ class PackageManagerService:
         }
 
     @classmethod
-    async def install_package(cls, name: str, version: Optional[str] = None) -> Dict[str, Any]:
+    async def install_package(
+        cls,
+        name: str,
+        version: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         key = name.lower()
         spec = PACKAGE_CATALOG.get(key)
         if not spec:
@@ -1899,7 +2170,7 @@ class PackageManagerService:
             npm_bin = cls.find_binary(["npm", "npm.cmd"])
             if not npm_bin:
                 return {"success": False, "requires_terminal": False, "message": "Node.js / npm is required to install this package globally."}
-            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd)
+            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, task_id=task_id)
             after = await cls.detect_package(key)
             res["installed"] = after["installed"] or res.get("success", False)
             res["version"] = after["version"]
@@ -1909,13 +2180,15 @@ class PackageManagerService:
         if os_name == "windows":
             # Prefer self-contained native Windows portable ZIP install when supported (works cleanly without UAC/Admin)
             if spec.get("portable_win"):
-                p_res = await asyncio.to_thread(cls._install_win_portable_sync, key, spec, version)
+                cls._emit_log(task_id, f"Using Windows portable native installer for {spec['display_name']}...")
+                p_res = await asyncio.to_thread(cls._install_win_portable_sync, key, spec, version, task_id)
                 if p_res.get("success") or not install_cmd:
                     after = await cls.detect_package(key)
                     p_res["installed"] = after["installed"] or bool(p_res.get("success"))
                     p_res["version"] = p_res.get("version") or after["version"]
                     p_res["manager"] = "portable"
                     return p_res
+                cls._emit_log(task_id, f"[WARN] Portable ZIP install failed; falling back to system package manager ({manager})...")
 
             # Adjust versioned winget ID for PHP / PostgreSQL if user selected a specific version
             win_cmd = install_cmd
@@ -1933,7 +2206,7 @@ class PackageManagerService:
                 if target_wid != wid:
                     win_cmd = win_cmd.replace(wid, target_wid)
 
-            res = await cls.run_privileged(win_cmd, display_cmd=win_cmd, timeout=360.0)
+            res = await cls.run_privileged(win_cmd, display_cmd=win_cmd, timeout=360.0, task_id=task_id)
             after = await cls.detect_package(key)
             res["installed"] = after["installed"] or bool(res.get("success"))
             res["version"] = after["version"]
@@ -1959,7 +2232,7 @@ class PackageManagerService:
                 svc = spec["service_names"][0]
                 inner_cmd += f" && (systemctl enable --now {svc} 2>/dev/null || true)"
 
-            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd)
+            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd, task_id=task_id)
         elif os_name == "darwin":
             brew_bin = shutil.which("brew") or (
                 "/opt/homebrew/bin/brew" if os.path.isfile("/opt/homebrew/bin/brew")
@@ -1976,9 +2249,9 @@ class PackageManagerService:
             inner_cmd = install_cmd.replace("brew ", f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" ')
             if not spec.get("serverless") and not spec.get("brew_cask") and brew_pkg:
                 inner_cmd += f' && ("{brew_bin}" services start {brew_pkg} 2>/dev/null || true)'
-            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd)
+            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd, task_id=task_id)
         else:
-            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd)
+            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, task_id=task_id)
 
         after = await cls.detect_package(key)
         res["installed"] = after["installed"]

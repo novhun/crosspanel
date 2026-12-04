@@ -1259,7 +1259,14 @@ services:
         }
 
     @classmethod
-    async def install_service_container(cls, service_name: str, version: str = "latest") -> Dict[str, Any]:
+    async def install_service_container(
+        cls,
+        service_name: str,
+        version: str = "latest",
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from app.services.package_manager import PackageManagerService
+
         target = cls.STANDARD_SERVICE_CONTAINERS.get(service_name.lower())
         cname = target["container_name"] if target else f"crosspanel_{service_name.lower().replace('-', '_')}"
         base_image = target["image"] if target else f"{service_name}:latest"
@@ -1280,7 +1287,12 @@ services:
                 "message": "Docker daemon is not running or not installed. Start Docker or choose Native OS mode."
             }
 
-        pull_res = await cls.run_cmd(["docker", "pull", image], timeout=240.0)
+        PackageManagerService._emit_log(task_id, f"$ docker pull {image}")
+        PackageManagerService._emit_progress(task_id, 10)
+        if task_id:
+            pull_res = await PackageManagerService.run_exec(["docker", "pull", image], timeout=240.0, task_id=task_id)
+        else:
+            pull_res = await cls.run_cmd(["docker", "pull", image], timeout=240.0)
         if not pull_res["success"]:
             return {
                 "success": False,
@@ -1293,10 +1305,16 @@ services:
             }
 
         # Remove existing container with same name if present so re-install uses new image/tag cleanly
+        PackageManagerService._emit_progress(task_id, 80)
+        PackageManagerService._emit_log(task_id, f"Starting container {cname} from {image}...")
         await cls.run_cmd(["docker", "rm", "-f", cname], timeout=15.0)
         base_args = target["args"][:-1] if target else ["-p", "80:80"]
         run_cmd = ["docker", "run", "-d", "--name", cname, "--restart", "always"] + base_args + [image]
-        run_res = await cls.run_cmd(run_cmd, timeout=60.0)
+        if task_id:
+            run_res = await PackageManagerService.run_exec(run_cmd, timeout=60.0, task_id=task_id)
+        else:
+            run_res = await cls.run_cmd(run_cmd, timeout=60.0)
+        PackageManagerService._emit_progress(task_id, 100 if run_res["success"] else None)
         return {
             "success": run_res["success"],
             "docker_available": True,
