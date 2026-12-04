@@ -345,6 +345,28 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "default_port": 8000,
         "serverless": True,
     },
+    "flutter": {
+        "display_name": "Flutter SDK",
+        "kind": "runtime",
+        "linux_install_cmd": "git clone https://github.com/flutter/flutter.git -b stable --depth 1 ~/development/flutter && mkdir -p ~/.local/bin && ln -sf ~/development/flutter/bin/flutter ~/.local/bin/flutter && ln -sf ~/development/flutter/bin/dart ~/.local/bin/dart",
+        "linux_uninstall_cmd": "rm -rf ~/development/flutter ~/.local/bin/flutter ~/.local/bin/dart",
+        "brew_pkg": "flutter",
+        "brew_cask": True,
+        "winget_id": "Google.Flutter",
+        "choco_pkg": "flutter",
+        "service_names": [],
+        "binaries": ["flutter", "flutter.bat", "flutter.exe"],
+        "binary_globs_win": [
+            r"C:\src\flutter\bin\flutter.bat",
+            r"C:\flutter\bin\flutter.bat",
+            r"C:\tools\flutter\bin\flutter.bat",
+            r"C:\Users\*\development\flutter\bin\flutter.bat",
+            r"C:\Users\*\flutter\bin\flutter.bat",
+            r"C:\Users\*\fvm\default\bin\flutter.bat",
+        ],
+        "default_port": 8080,
+        "serverless": True,
+    },
     "caddy": {
         "display_name": "Caddy",
         "kind": "service",
@@ -602,15 +624,47 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
 class PackageManagerService:
     @staticmethod
     def find_binary(names: List[str], win_globs: Optional[List[str]] = None) -> Optional[str]:
-        extra = (
-            ":/usr/sbin:/sbin:/usr/local/sbin:/opt/homebrew/bin:/opt/homebrew/sbin"
-            ":/opt/homebrew/opt/openjdk@21/bin:/opt/homebrew/opt/ruby/bin"
-            ":/usr/local/share/dotnet:/usr/share/dotnet"
-            f":{os.path.expanduser('~/.dotnet')}:{os.path.expanduser('~/.bun/bin')}:{os.path.expanduser('~/.deno/bin')}:{os.path.expanduser('~/.cargo/bin')}"
-        )
+        extra_dirs: List[str] = []
+        if os.name != "nt":
+            extra_dirs = [
+                "/usr/sbin",
+                "/sbin",
+                "/usr/local/sbin",
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/opt/homebrew/opt/openjdk@21/bin",
+                "/opt/homebrew/opt/ruby/bin",
+                "/opt/homebrew/share/flutter/bin",
+                "/usr/local/share/dotnet",
+                "/usr/share/dotnet",
+                "/opt/flutter/bin",
+                "/usr/local/flutter/bin",
+                os.path.expanduser("~/.dotnet"),
+                os.path.expanduser("~/.bun/bin"),
+                os.path.expanduser("~/.deno/bin"),
+                os.path.expanduser("~/.cargo/bin"),
+                os.path.expanduser("~/development/flutter/bin"),
+                os.path.expanduser("~/flutter/bin"),
+                os.path.expanduser("~/fvm/default/bin"),
+                os.path.expanduser("~/snap/flutter/common/flutter/bin"),
+            ]
+        else:
+            extra_dirs = [
+                os.path.expanduser(r"~\development\flutter\bin"),
+                os.path.expanduser(r"~\flutter\bin"),
+                os.path.expanduser(r"~\fvm\default\bin"),
+                r"C:\src\flutter\bin",
+                r"C:\flutter\bin",
+            ]
+        for env_key in ("FLUTTER_HOME", "FLUTTER_ROOT"):
+            val = (os.environ.get(env_key) or "").strip()
+            if val:
+                extra_dirs.append(os.path.join(val, "bin"))
+
         managed_bin = os.path.join(settings.DATA_DIR, "bin")
         local_bin = os.path.expanduser("~/.local/bin")
-        search_path = f"{managed_bin}{os.pathsep}{local_bin}{os.pathsep}" + os.environ.get("PATH", "") + extra
+        parts = [managed_bin, local_bin, os.environ.get("PATH", ""), *extra_dirs]
+        search_path = os.pathsep.join(p for p in parts if p)
         for name in names:
             hit = shutil.which(name, path=search_path)
             if hit:

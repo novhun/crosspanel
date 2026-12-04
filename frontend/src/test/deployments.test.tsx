@@ -122,6 +122,21 @@ describe("GitProvidersPanel GitHub & GitLab Login", () => {
     expect(screen.getByDisplayValue("dotnet publish -c Release -o ./out")).toBeInTheDocument();
   });
 
+  it("supports Flutter Web defaults in ProjectSettingsWorkspace", () => {
+    const flutterProject = {
+      ...demoProjects[0]!,
+      id: 100,
+      name: "flutter-shop",
+      runtime: "Flutter Web",
+      version: "stable",
+    };
+    render(<ProjectSettingsWorkspace project={flutterProject} liveMode />);
+    fireEvent.click(screen.getByRole("button", { name: /Build & Deploy/i }));
+    expect(screen.getByDisplayValue("flutter pub get")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("flutter build web --release")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("build/web")).toBeInTheDocument();
+  });
+
   it("toggles and edits per-project .env in WebsiteEnvironment", () => {
     const onChange = vi.fn();
     render(

@@ -180,3 +180,27 @@ export interface GitDeployPayload {
   auto_deploy?: boolean;
   git_connection_id?: number;
 }
+
+export interface InstalledRuntimeItem {
+  name: string;
+  installed: boolean;
+  running: boolean;
+  detected_version: string;
+  versions: string[];
+  binary: string;
+  note: string;
+  default_port: number;
+  install_command: string;
+  build_command: string;
+  start_command: string;
+  output_directory: string;
+}
+
+export interface DeployRuntimesResponse {
+  os: string;
+  docker_installed: boolean;
+  docker_running: boolean;
+  installed_count: number;
+  hidden_count: number;
+  runtimes: InstalledRuntimeItem[];
+}

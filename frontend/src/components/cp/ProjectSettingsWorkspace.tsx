@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   ArrowLeft,
@@ -25,6 +25,7 @@ import { Btn, Pill, inputCls } from "./ui";
 import { runtimes, versionsFor, statusTone, type DeployProject } from "./deploy-data";
 import { defaultProjectSettings, projectSettingsStore, validateProjectSettings, type ProjectSettings } from "./project-settings-data";
 import { deployApi } from "@/api/deploy.api";
+import type { InstalledRuntimeItem } from "@/types/deploy.types";
 import { broadcastSync } from "@/lib/sync";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -86,6 +87,44 @@ export function ProjectSettingsWorkspace({
   const [saving, setSaving] = useState(false);
   const [redeploying, setRedeploying] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState(project.webhookUrl || "");
+  const [installedRuntimes, setInstalledRuntimes] = useState<InstalledRuntimeItem[] | null>(null);
+
+  useEffect(() => {
+    if (!liveMode || import.meta.env.MODE === "test") return;
+    let cancelled = false;
+    deployApi
+      .getRuntimes(true)
+      .then((res) => {
+        if (!cancelled && res && Array.isArray(res.runtimes)) {
+          setInstalledRuntimes(res.runtimes.filter((r) => r.installed));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [liveMode]);
+
+  const selectableRuntimes = (() => {
+    if (!liveMode || import.meta.env.MODE === "test" || installedRuntimes === null) {
+      return runtimes;
+    }
+    const list = installedRuntimes.map((r) => ({ name: r.name, versions: r.versions, note: r.note }));
+    if (draft.runtime && !list.some((r) => r.name === draft.runtime)) {
+      list.unshift({
+        name: draft.runtime,
+        versions: versionsFor(draft.runtime).length > 0 ? versionsFor(draft.runtime) : [draft.version || "latest"],
+        note: "Currently configured",
+      });
+    }
+    return list;
+  })();
+
+  const versionsForSelect = (rtName: string): string[] => {
+    const found = selectableRuntimes.find((r) => r.name === rtName);
+    if (found && found.versions.length > 0) return found.versions;
+    return versionsFor(rtName);
+  };
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(baseline);
 
@@ -298,11 +337,11 @@ export function ProjectSettingsWorkspace({
                       setDraft((current) => ({
                         ...current,
                         runtime: e.target.value,
-                        version: versionsFor(e.target.value)[0] ?? "",
+                        version: versionsForSelect(e.target.value)[0] ?? "",
                       }))
                     }
                   >
-                    {runtimes.map((runtime) => (
+                    {selectableRuntimes.map((runtime) => (
                       <option key={runtime.name}>{runtime.name}</option>
                     ))}
                   </select>
@@ -313,7 +352,7 @@ export function ProjectSettingsWorkspace({
                     value={draft.version}
                     onChange={(e) => update("version", e.target.value)}
                   >
-                    {versionsFor(draft.runtime).map((version) => (
+                    {versionsForSelect(draft.runtime).map((version) => (
                       <option key={version}>{version}</option>
                     ))}
                   </select>

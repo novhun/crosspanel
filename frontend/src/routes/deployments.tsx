@@ -56,11 +56,13 @@ import { deployApi } from "@/api/deploy.api";
 import type {
   DeployedApp,
   DeploymentHistoryRecord,
+  DeployRuntimesResponse,
   DeployVariableItem,
   GitBranchItem,
   GitConnectionItem,
   GitProvidersResponse,
   GitRepoItem,
+  InstalledRuntimeItem,
 } from "@/types/deploy.types";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -69,7 +71,7 @@ export const Route = createFileRoute("/deployments")({
   head: () =>
     meta(
       "Deployments",
-      "Deploy projects from GitHub, GitLab, ZIP upload, or webhook with Node.js, Python, PHP, Go, C# .NET Core, Java, Ruby, static sites, and Docker."
+      "Deploy projects from GitHub, GitLab, ZIP upload, or webhook with Node.js, Python, PHP, Go, C# .NET Core, Java, Ruby, Flutter Web, static sites, and Docker."
     ),
   component: Page,
 });
@@ -115,6 +117,7 @@ function runtimeSkillKey(runtime: string): string {
   if (r.includes("python")) return "python";
   if (r.includes("php")) return "php";
   if (r.includes("c#") || r.includes(".net") || r.includes("dotnet")) return "dotnet";
+  if (r.includes("flutter") || r.includes("dart")) return "flutter";
   if (r.includes("go")) return "go";
   if (r.includes("docker")) return "docker";
   if (r.includes("static")) return "html";
@@ -209,6 +212,7 @@ function Page() {
   const [liveApps, setLiveApps] = useState<DeployedApp[]>([]);
   const [historyRecords, setHistoryRecords] = useState<DeploymentHistoryRecord[]>([]);
   const [gitData, setGitData] = useState<GitProvidersResponse>(emptyGitProviders);
+  const [hostRuntimes, setHostRuntimes] = useState<DeployRuntimesResponse | null>(null);
   const [preferredConnId, setPreferredConnId] = useState<number | null>(null);
   const [envTabAppId, setEnvTabAppId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
@@ -217,10 +221,11 @@ function Page() {
     if (isTestMode) return;
     setLoading(true);
     try {
-      const [appsRes, histRes, gitRes] = await Promise.allSettled([
+      const [appsRes, histRes, gitRes, runtimesRes] = await Promise.allSettled([
         deployApi.getApps(),
         deployApi.getHistory(),
         deployApi.getGitProviders(),
+        deployApi.getRuntimes(true),
       ]);
       if (appsRes.status === "fulfilled" && Array.isArray(appsRes.value)) {
         setLiveApps(appsRes.value);
@@ -233,6 +238,9 @@ function Page() {
         if (!preferredConnId && gitRes.value.connections[0]) {
           setPreferredConnId(gitRes.value.connections[0].id);
         }
+      }
+      if (runtimesRes.status === "fulfilled" && runtimesRes.value && Array.isArray(runtimesRes.value.runtimes)) {
+        setHostRuntimes(runtimesRes.value);
       }
     } finally {
       setLoading(false);
@@ -322,6 +330,7 @@ function Page() {
         <ProjectsTab
           projectsList={projectsList}
           liveApps={liveApps}
+          dockerAvailable={isTestMode || Boolean(hostRuntimes?.docker_installed)}
           onRefresh={loadAll}
           onOpenEnv={(appId) => {
             setEnvTabAppId(appId);
@@ -332,6 +341,7 @@ function Page() {
       {tab === "New Deployment" && (
         <NewDeploymentTab
           gitData={gitData}
+          hostRuntimes={hostRuntimes}
           preferredConnId={preferredConnId}
           onOpenGitAccounts={() => setTab("Git Accounts")}
           onRefreshGit={loadAll}
@@ -367,11 +377,13 @@ function Page() {
 function ProjectsTab({
   projectsList,
   liveApps,
+  dockerAvailable,
   onRefresh,
   onOpenEnv,
 }: {
   projectsList: DeployProject[];
   liveApps: DeployedApp[];
+  dockerAvailable: boolean;
   onRefresh: () => void;
   onOpenEnv: (appId: number) => void;
 }) {
@@ -472,21 +484,23 @@ function ProjectsTab({
             </button>
           ))}
         </div>
-        <div className="flex rounded-lg border border-border p-0.5 text-xs">
-          {(["All", "Native", "Docker"] as const).map((e) => (
-            <button
-              key={e}
-              type="button"
-              onClick={() => setEngineFilter(e)}
-              className={cn(
-                "rounded-md px-3 py-1.5",
-                engineFilter === e ? "bg-cyan font-semibold text-primary-foreground" : "text-muted-foreground"
-              )}
-            >
-              {e === "All" ? "All Engines" : e}
-            </button>
-          ))}
-        </div>
+        {(dockerAvailable || projectsList.some((p) => p.mode === "docker" || p.runtime === "Docker")) && (
+          <div className="flex rounded-lg border border-border p-0.5 text-xs">
+            {(["All", "Native", "Docker"] as const).map((e) => (
+              <button
+                key={e}
+                type="button"
+                onClick={() => setEngineFilter(e)}
+                className={cn(
+                  "rounded-md px-3 py-1.5",
+                  engineFilter === e ? "bg-cyan font-semibold text-primary-foreground" : "text-muted-foreground"
+                )}
+              >
+                {e === "All" ? "All Engines" : e}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="grid gap-4 md:grid-cols-2">
@@ -680,20 +694,52 @@ function ProjectsTab({
 
 function NewDeploymentTab({
   gitData,
+  hostRuntimes,
   preferredConnId,
   onOpenGitAccounts,
   onRefreshGit,
   onCreated,
 }: {
   gitData: GitProvidersResponse;
+  hostRuntimes: DeployRuntimesResponse | null;
   preferredConnId: number | null;
   onOpenGitAccounts: () => void;
   onRefreshGit: () => void;
   onCreated: () => void;
 }) {
   const [engineMode, setEngineMode] = useState<"native" | "docker">("native");
-  const [runtime, setRuntime] = useState(runtimes[0]?.name ?? "Node.js");
-  const [version, setVersion] = useState(runtimes[0]?.versions[0] ?? "20");
+
+  const installedList: InstalledRuntimeItem[] = isTestMode
+    ? runtimes.map((r) => ({
+        name: r.name,
+        installed: true,
+        running: true,
+        detected_version: r.versions[0] ?? "latest",
+        versions: r.versions,
+        binary: "",
+        note: r.note,
+        default_port: /c#|\.net|dotnet/i.test(r.name) ? 5000 : /flutter|static|go|java/i.test(r.name) ? 8080 : 3000,
+        install_command: "",
+        build_command: "",
+        start_command: "",
+        output_directory: /flutter/i.test(r.name) ? "build/web" : "./",
+      }))
+    : (hostRuntimes?.runtimes ?? []).filter((r) => r.installed);
+
+  const dockerInstalled = isTestMode ? true : Boolean(hostRuntimes?.docker_installed);
+  const selectableRuntimes = installedList.filter((r) =>
+    engineMode === "docker" ? r.name === "Docker" : r.name !== "Docker"
+  );
+  const availableRuntimes = selectableRuntimes.length > 0 ? selectableRuntimes : installedList;
+
+  const versionsForAvailable = (rtName: string): string[] => {
+    const liveHit = installedList.find((r) => r.name === rtName);
+    if (liveHit && liveHit.versions.length > 0) return liveHit.versions;
+    return versionsFor(rtName);
+  };
+
+  const [runtime, setRuntime] = useState(availableRuntimes[0]?.name ?? "Static site");
+  const [version, setVersion] = useState(availableRuntimes[0]?.versions[0] ?? "latest");
   const [method, setMethod] = useState<DeployMethod>("Git push");
   const [provider, setProvider] = useState<"GitHub" | "GitLab">("GitHub");
   const [name, setName] = useState("");
@@ -706,9 +752,26 @@ function NewDeploymentTab({
   const [installCommand, setInstallCommand] = useState("");
   const [buildCommand, setBuildCommand] = useState("");
   const [startCommand, setStartCommand] = useState("");
+  const [outputDirectory, setOutputDirectory] = useState("./");
   const [envText, setEnvText] = useState("");
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!dockerInstalled && engineMode === "docker") {
+      setEngineMode("native");
+    }
+  }, [dockerInstalled, engineMode]);
+
+  useEffect(() => {
+    if (availableRuntimes.length === 0) return;
+    if (!availableRuntimes.some((r) => r.name === runtime)) {
+      const first = availableRuntimes[0]!;
+      setRuntime(first.name);
+      setVersion(first.versions[0] ?? "latest");
+      setOutputDirectory(first.output_directory || "./");
+    }
+  }, [availableRuntimes, runtime]);
 
   const [selectedConnId, setSelectedConnId] = useState<number | null>(
     preferredConnId ?? gitData.connections[0]?.id ?? null
@@ -770,8 +833,18 @@ function NewDeploymentTab({
       }
     }
     if (item.suggested_runtime && engineMode === "native") {
-      setRuntime(item.suggested_runtime);
-      setVersion(versionsFor(item.suggested_runtime)[0] ?? "latest");
+      const matched = availableRuntimes.find((r) => r.name === item.suggested_runtime);
+      if (matched) {
+        setRuntime(matched.name);
+        setVersion(matched.versions[0] ?? "latest");
+        if (matched.output_directory) setOutputDirectory(matched.output_directory);
+        if (/flutter/i.test(matched.name) && port === "3000") setPort("8080");
+        else if (/c#|\.net|dotnet/i.test(matched.name) && port === "3000") setPort("5000");
+      } else if (!isTestMode && hostRuntimes) {
+        toast.info(
+          `${item.suggested_runtime} is not installed on this host. Install it in Applications or deploy as Static site.`
+        );
+      }
     }
 
     if (!isTestMode) {
@@ -812,6 +885,7 @@ function NewDeploymentTab({
         fd.append("install_command", installCommand.trim());
         fd.append("build_command", buildCommand.trim());
         fd.append("start_command", startCommand.trim());
+        fd.append("output_directory", outputDirectory.trim());
         if (envText.trim()) fd.append("env_vars", envText.trim());
         const res = await deployApi.deployZip(fd);
         if (res.success) toast.success(res.message);
@@ -844,6 +918,7 @@ function NewDeploymentTab({
         ...(installCommand.trim() ? { install_command: installCommand.trim() } : {}),
         ...(buildCommand.trim() ? { build_command: buildCommand.trim() } : {}),
         ...(startCommand.trim() ? { start_command: startCommand.trim() } : {}),
+        ...(outputDirectory.trim() ? { output_directory: outputDirectory.trim() } : {}),
         ...(envText.trim() ? { env_text: envText.trim() } : {}),
       });
       if (res.success) {
@@ -874,14 +949,15 @@ function NewDeploymentTab({
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               Deployment Target
             </span>
-            <div className="grid grid-cols-2 gap-2">
+            <div className={cn("grid gap-2", dockerInstalled ? "grid-cols-2" : "grid-cols-1")}>
               <button
                 type="button"
                 onClick={() => {
                   setEngineMode("native");
                   if (runtime === "Docker") {
-                    setRuntime("Node.js");
-                    setVersion(versionsFor("Node.js")[0] ?? "20");
+                    const fallback = installedList.find((r) => r.name !== "Docker");
+                    setRuntime(fallback?.name ?? "Static site");
+                    setVersion(fallback?.versions[0] ?? "latest");
                   }
                 }}
                 className={cn(
@@ -893,22 +969,24 @@ function NewDeploymentTab({
               >
                 <span>Native Process</span>
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setEngineMode("docker");
-                  setRuntime("Docker");
-                  setVersion("latest");
-                }}
-                className={cn(
-                  "flex items-center gap-2 rounded-xl border p-3 text-left text-sm font-medium transition",
-                  engineMode === "docker"
-                    ? "border-cyan/60 bg-cyan/10 text-cyan"
-                    : "border-border bg-secondary/40 text-muted-foreground hover:bg-accent"
-                )}
-              >
-                <span>Docker Container</span>
-              </button>
+              {dockerInstalled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEngineMode("docker");
+                    setRuntime("Docker");
+                    setVersion("latest");
+                  }}
+                  className={cn(
+                    "flex items-center gap-2 rounded-xl border p-3 text-left text-sm font-medium transition",
+                    engineMode === "docker"
+                      ? "border-cyan/60 bg-cyan/10 text-cyan"
+                      : "border-border bg-secondary/40 text-muted-foreground hover:bg-accent"
+                  )}
+                >
+                  <span>Docker Container</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1205,7 +1283,7 @@ function NewDeploymentTab({
           )}
 
           <label className="block space-y-1.5 text-sm">
-            <span className="text-muted-foreground">Runtime</span>
+            <span className="text-muted-foreground">Runtime (installed on host)</span>
             <select
               aria-label="Runtime"
               className={inputCls}
@@ -1213,14 +1291,25 @@ function NewDeploymentTab({
               onChange={(e) => {
                 const nextRuntime = e.target.value;
                 setRuntime(nextRuntime);
-                setVersion(versionsFor(nextRuntime)[0] ?? "");
-                if (/c#|\.net|dotnet/i.test(nextRuntime) && port === "3000") {
+                setVersion(versionsForAvailable(nextRuntime)[0] ?? "");
+                const metaRt = installedList.find((r) => r.name === nextRuntime);
+                if (metaRt?.output_directory) {
+                  setOutputDirectory(metaRt.output_directory);
+                }
+                if (/c#|\.net|dotnet/i.test(nextRuntime) && (port === "3000" || port === "8080")) {
                   setPort("5000");
+                } else if (/flutter|static/i.test(nextRuntime) && port === "3000") {
+                  setPort("8080");
                 }
               }}
             >
-              {runtimes.map((r) => (
-                <option key={r.name}>{r.name}</option>
+              {availableRuntimes.map((r) => (
+                <option key={r.name} value={r.name}>
+                  {r.name}
+                  {!isTestMode && r.detected_version && r.detected_version !== "built-in"
+                    ? ` (${r.detected_version})`
+                    : ""}
+                </option>
               ))}
             </select>
           </label>
@@ -1232,7 +1321,7 @@ function NewDeploymentTab({
               value={version}
               onChange={(e) => setVersion(e.target.value)}
             >
-              {versionsFor(runtime).map((v) => (
+              {versionsForAvailable(runtime).map((v) => (
                 <option key={v}>{v}</option>
               ))}
             </select>
@@ -1243,7 +1332,9 @@ function NewDeploymentTab({
             <input
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
-                /c#|\.net|dotnet/i.test(runtime)
+                /flutter|dart/i.test(runtime)
+                  ? "flutter pub get"
+                  : /c#|\.net|dotnet/i.test(runtime)
                   ? "dotnet restore"
                   : "npm install or pip install -r requirements.txt"
               }
@@ -1256,23 +1347,38 @@ function NewDeploymentTab({
             <input
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
-                /c#|\.net|dotnet/i.test(runtime) ? "dotnet publish -c Release -o ./out" : "npm run build"
+                /flutter|dart/i.test(runtime)
+                  ? "flutter build web --release"
+                  : /c#|\.net|dotnet/i.test(runtime)
+                  ? "dotnet publish -c Release -o ./out"
+                  : "npm run build"
               }
               value={buildCommand}
               onChange={(e) => setBuildCommand(e.target.value)}
             />
           </label>
-          <label className="block space-y-1.5 text-sm sm:col-span-2">
+          <label className="block space-y-1.5 text-sm">
             <span className="text-muted-foreground">Start command (auto-detected if blank)</span>
             <input
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
-                /c#|\.net|dotnet/i.test(runtime)
-                  ? `dotnet ./out/App.dll --urls http://0.0.0.0:${port || "5000"} (auto-detected from .csproj/.runtimeconfig.json)`
+                /flutter|dart/i.test(runtime)
+                  ? "Auto-served as SPA from build/web (index.html fallback)"
+                  : /c#|\.net|dotnet/i.test(runtime)
+                  ? `dotnet ./out/App.dll --urls http://0.0.0.0:${port || "5000"}`
                   : "npm start or python3 -m uvicorn main:app --host 0.0.0.0 --port 3000"
               }
               value={startCommand}
               onChange={(e) => setStartCommand(e.target.value)}
+            />
+          </label>
+          <label className="block space-y-1.5 text-sm">
+            <span className="text-muted-foreground">Output directory</span>
+            <input
+              className={cn(inputCls, "font-mono text-xs")}
+              placeholder={/flutter|dart/i.test(runtime) ? "build/web" : "./"}
+              value={outputDirectory}
+              onChange={(e) => setOutputDirectory(e.target.value)}
             />
           </label>
 
@@ -1300,29 +1406,60 @@ function NewDeploymentTab({
         </form>
       </Panel>
 
-      <Panel title="Supported Runtimes" icon={Boxes}>
-        <div className="space-y-3">
-          {runtimes.map((r) => (
-            <div key={r.name} className="flex items-start gap-3 rounded-xl border border-border bg-secondary/40 p-3">
-              <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-card p-1">
-                <SkillIcon name={runtimeSkillKey(r.name)} size={24} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold">{r.name}</span>
-                  <span className="ml-auto flex flex-wrap gap-1">
-                    {r.versions.map((v) => (
-                      <Pill key={v} tone="muted">
-                        {v}
-                      </Pill>
-                    ))}
-                  </span>
+      <Panel
+        title={isTestMode ? "Supported Runtimes" : "Installed Runtimes"}
+        icon={Boxes}
+        action={
+          !isTestMode && hostRuntimes ? (
+            <Pill tone="success">{hostRuntimes.installed_count} detected</Pill>
+          ) : undefined
+        }
+      >
+        {!isTestMode && !hostRuntimes ? (
+          <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin text-cyan" />
+            Detecting installed runtimes on this host...
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {installedList.map((r) => (
+              <div
+                key={r.name}
+                title={r.binary || undefined}
+                className="flex items-start gap-3 rounded-xl border border-border bg-secondary/40 p-3"
+              >
+                <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-card p-1">
+                  <SkillIcon name={runtimeSkillKey(r.name)} size={24} />
                 </div>
-                <p className="mt-1 text-xs text-muted-foreground">{r.note}</p>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold">{r.name}</span>
+                    <span className="ml-auto flex flex-wrap gap-1">
+                      {!isTestMode && r.detected_version ? (
+                        <Pill tone="success">{r.detected_version}</Pill>
+                      ) : (
+                        r.versions.map((v) => (
+                          <Pill key={v} tone="muted">
+                            {v}
+                          </Pill>
+                        ))
+                      )}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">{r.note}</p>
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+            {!isTestMode && (
+              <p className="pt-1 text-xs text-muted-foreground">
+                Uninstalled programs are hidden automatically.{" "}
+                <Link to="/applications" className="font-medium text-cyan hover:underline">
+                  Install more in Applications →
+                </Link>
+              </p>
+            )}
+          </div>
+        )}
       </Panel>
     </div>
   );

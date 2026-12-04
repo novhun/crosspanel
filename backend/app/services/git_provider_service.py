@@ -179,6 +179,8 @@ def map_language_to_runtime(language: Optional[str]) -> str:
         return "Ruby"
     if lang in ("java", "kotlin"):
         return "Java"
+    if lang == "dart":
+        return "Flutter Web"
     if lang == "dockerfile":
         return "Docker"
     if lang in ("html", "css"):

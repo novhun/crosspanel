@@ -37,7 +37,8 @@ export const runtimes: { name: string; versions: string[]; note: string }[] = [
   { name: "C# (.NET)", versions: ["8.0", "9.0", "10.0"], note: "dotnet restore/publish, ASP.NET Core & Kestrel web apps" },
   { name: "Java", versions: ["17", "21"], note: "Maven / Gradle, Spring Boot jars" },
   { name: "Ruby", versions: ["3.2", "3.3"], note: "Bundler, Rails & Sinatra" },
-  { name: "Static site", versions: ["—"], note: "HTML/CSS/JS, Hugo, Astro, Vite build output" },
+  { name: "Flutter Web", versions: ["stable", "3.24", "3.27", "3.29"], note: "flutter pub get & flutter build web --release (SPA hosting)" },
+  { name: "Static site", versions: ["—"], note: "HTML/CSS/JS, Hugo, Astro, Vite, or pre-built Flutter Web output" },
   { name: "Docker", versions: ["latest"], note: "Dockerfile or docker-compose.yml" },
 ];
 

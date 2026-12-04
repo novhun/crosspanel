@@ -14,7 +14,7 @@ import zipfile
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -214,6 +214,7 @@ APP_CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
     "NestJS": {"slug": "nestjs", "native_kind": "node_project", "npm_packages": ["express"], "docker_template": "nestjs", "default_port": 3000},
     "SvelteKit": {"slug": "svelte", "native_kind": "node_project", "npm_packages": ["vite"], "docker_template": "svelte", "default_port": 5173},
     "Spring Boot": {"slug": "spring", "native_kind": "docker_only", "docker_template": "spring", "default_port": 8080, "native_supported": False},
+    "Flutter": {"slug": "flutter", "native_kind": "os_package", "pkg_key": "flutter", "docker_template": None, "default_port": 8080},
 }
 
 
@@ -247,6 +248,142 @@ def _resolve_spec(app_name: str) -> Dict[str, Any]:
 def _is_dotnet_runtime(runtime: Optional[str]) -> bool:
     rt = (runtime or "").lower()
     return any(k in rt for k in ("c#", ".net", "dotnet", "csharp", "aspnet"))
+
+
+def _is_flutter_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("flutter", "dart"))
+
+
+def _find_flutter_binary() -> Optional[str]:
+    return PackageManagerService.find_binary(
+        ["flutter", "flutter.bat", "flutter.exe"],
+        [
+            r"C:\src\flutter\bin\flutter.bat",
+            r"C:\flutter\bin\flutter.bat",
+            r"C:\tools\flutter\bin\flutter.bat",
+            r"C:\Users\*\development\flutter\bin\flutter.bat",
+            r"C:\Users\*\flutter\bin\flutter.bat",
+            r"C:\Users\*\fvm\default\bin\flutter.bat",
+        ],
+    )
+
+
+def _is_flutter_project(work_dir: str) -> bool:
+    pubspec = os.path.join(work_dir, "pubspec.yaml")
+    if not os.path.isfile(pubspec):
+        return False
+    try:
+        txt = open(pubspec, "r", encoding="utf-8", errors="ignore").read(8192)
+        return ("sdk: flutter" in txt) or ("\nflutter:" in txt) or txt.lstrip().startswith("flutter:")
+    except Exception:
+        return False
+
+
+def _is_prebuilt_flutter_web(work_dir: str, output_dir: str = "./") -> Optional[str]:
+    out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir not in ("./", ".") else work_dir
+    candidates = [
+        out_target,
+        os.path.join(work_dir, "build", "web"),
+        work_dir,
+    ]
+    seen = set()
+    for cand in candidates:
+        real = os.path.realpath(cand)
+        if real in seen or not os.path.isdir(real):
+            continue
+        seen.add(real)
+        if os.path.isfile(os.path.join(real, "index.html")):
+            markers = ("flutter_bootstrap.js", "flutter.js", "main.dart.js", "flutter_service_worker.js")
+            if any(os.path.isfile(os.path.join(real, m)) for m in markers):
+                return real
+    return None
+
+
+def _find_flutter_web_dir(work_dir: str, output_dir: str = "./") -> Optional[str]:
+    prebuilt = _is_prebuilt_flutter_web(work_dir, output_dir)
+    if prebuilt:
+        return prebuilt
+    out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir not in ("./", ".") else ""
+    for cand in [out_target, os.path.join(work_dir, "build", "web"), os.path.join(work_dir, "web"), work_dir]:
+        if cand and os.path.isfile(os.path.join(cand, "index.html")):
+            return os.path.realpath(cand)
+    return None
+
+
+_SPA_SERVER_SCRIPT = """import argparse
+import http.server
+import mimetypes
+import os
+import socketserver
+from urllib.parse import unquote, urlsplit
+
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/json", ".json")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("font/woff2", ".woff2")
+mimetypes.add_type("font/ttf", ".ttf")
+mimetypes.add_type("font/otf", ".otf")
+
+
+class ThreadingSPAHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_handler(directory):
+    root = os.path.realpath(directory)
+
+    class SPAHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=root, **kwargs)
+
+        def do_GET(self):
+            req_path = unquote(urlsplit(self.path).path).lstrip("/")
+            full_path = os.path.realpath(os.path.join(root, req_path))
+            if full_path != root and not full_path.startswith(root + os.sep):
+                self.send_error(403, "Forbidden")
+                return
+            if os.path.isdir(full_path):
+                if os.path.isfile(os.path.join(full_path, "index.html")):
+                    return super().do_GET()
+            if not os.path.isfile(full_path):
+                if os.path.isfile(os.path.join(root, "index.html")):
+                    self.path = "/index.html"
+            return super().do_GET()
+
+        def do_HEAD(self):
+            req_path = unquote(urlsplit(self.path).path).lstrip("/")
+            full_path = os.path.realpath(os.path.join(root, req_path))
+            if full_path != root and not full_path.startswith(root + os.sep):
+                self.send_error(403, "Forbidden")
+                return
+            if not os.path.isfile(full_path) and os.path.isfile(os.path.join(root, "index.html")):
+                self.path = "/index.html"
+            return super().do_HEAD()
+
+    return SPAHandler
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dir", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--host", default="0.0.0.0")
+    args = parser.parse_args()
+    srv = ThreadingSPAHTTPServer((args.host, args.port), make_handler(args.dir))
+    srv.serve_forever()
+"""
+
+
+def _ensure_spa_server_script(app_dir: str) -> str:
+    os.makedirs(app_dir, exist_ok=True)
+    script_path = os.path.join(app_dir, ".crosspanel_spa_server.py")
+    with open(script_path, "w", encoding="utf-8") as fp:
+        fp.write(_SPA_SERVER_SCRIPT)
+    return script_path
 
 
 def _find_dotnet_csproj(work_dir: str) -> Optional[str]:
@@ -312,11 +449,31 @@ def _build_runtime_env(env_map: Dict[str, str]) -> Dict[str, str]:
             "/usr/share/dotnet",
             os.path.expanduser("~/.dotnet"),
             "/opt/homebrew/bin",
+            "/opt/homebrew/share/flutter/bin",
+            "/opt/flutter/bin",
+            "/usr/local/flutter/bin",
+            os.path.expanduser("~/development/flutter/bin"),
+            os.path.expanduser("~/flutter/bin"),
+            os.path.expanduser("~/fvm/default/bin"),
+            os.path.expanduser("~/snap/flutter/common/flutter/bin"),
+            os.path.expanduser("~/.local/bin"),
         ]
         curr = merged.get("PATH", "")
         additions = [p for p in extra_paths if p not in curr.split(":")]
         if additions:
             merged["PATH"] = ":".join([curr, *additions]) if curr else ":".join(additions)
+    else:
+        extra_paths = [
+            os.path.expanduser(r"~\development\flutter\bin"),
+            os.path.expanduser(r"~\flutter\bin"),
+            os.path.expanduser(r"~\fvm\default\bin"),
+            r"C:\src\flutter\bin",
+            r"C:\flutter\bin",
+        ]
+        curr = merged.get("PATH", "")
+        additions = [p for p in extra_paths if p.lower() not in [c.lower() for c in curr.split(";")]]
+        if additions:
+            merged["PATH"] = ";".join([curr, *additions]) if curr else ";".join(additions)
     return merged
 
 
@@ -334,6 +491,8 @@ def _infer_runtime(template_name: str, mode: str, explicit_runtime: Optional[str
         return "Go"
     if low in ("dotnet", ".net", ".net core", "c#", "csharp", "c# (.net)", "aspnet", "asp.net"):
         return "C# (.NET)"
+    if low in ("flutter", "flutter web", "flutter-web", "dart"):
+        return "Flutter Web"
     if low in ("nginx", "static", "static site"):
         return "Static site"
     return "Node.js"
@@ -351,6 +510,12 @@ def _default_commands_for_runtime(runtime: str, port: int, output_dir: str = "./
         return {"install": "go mod download", "build": "go build -o app .", "start": "./app"}
     if _is_dotnet_runtime(rt):
         return {"install": "dotnet restore", "build": "dotnet publish -c Release -o ./out", "start": ""}
+    if _is_flutter_runtime(rt):
+        return {"install": "flutter pub get", "build": "flutter build web --release", "start": ""}
+    if rt == "java":
+        return {"install": "", "build": "mvn -B package -DskipTests", "start": "java -jar target/app.jar"}
+    if rt == "ruby":
+        return {"install": "bundle install", "build": "", "start": f"bundle exec rackup -o 0.0.0.0 -p {port}"}
     if rt == "static site":
         serve_dir = output_dir.strip() or "."
         return {"install": "", "build": "", "start": f"python3 -m http.server {port} --directory {serve_dir}"}
@@ -425,9 +590,21 @@ def _kill_pid(app_dir: str) -> None:
         pass
 
 
-def _infer_start_command(work_dir: str, runtime: str, port: int, explicit_start: str, output_dir: str = "./") -> str:
+def _infer_start_command(
+    work_dir: str,
+    runtime: str,
+    port: int,
+    explicit_start: str,
+    output_dir: str = "./",
+    app_dir: Optional[str] = None,
+) -> str:
     if explicit_start and explicit_start.strip():
         return explicit_start.strip()
+    if _is_flutter_runtime(runtime) or _is_prebuilt_flutter_web(work_dir, output_dir):
+        flutter_web_dir = _find_flutter_web_dir(work_dir, output_dir)
+        if flutter_web_dir:
+            spa_script = _ensure_spa_server_script(app_dir or work_dir)
+            return f'"{sys.executable}" "{spa_script}" --dir "{flutter_web_dir}" --port {port}'
     if os.path.isfile(os.path.join(work_dir, "package.json")):
         try:
             pkg = json.loads(open(os.path.join(work_dir, "package.json"), "r", encoding="utf-8").read())
@@ -454,9 +631,10 @@ def _infer_start_command(work_dir: str, runtime: str, port: int, explicit_start:
         dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"]) or "dotnet"
         return f'"{dotnet_bin}" run --project "{csproj_entry}" --no-launch-profile --urls http://0.0.0.0:{port}'
     out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir != "./" else work_dir
-    for cand in (out_target, os.path.join(work_dir, "dist"), os.path.join(work_dir, "build"), work_dir):
+    for cand in (out_target, os.path.join(work_dir, "build", "web"), os.path.join(work_dir, "dist"), os.path.join(work_dir, "build"), work_dir):
         if os.path.isfile(os.path.join(cand, "index.html")):
-            return f'"{sys.executable}" -m http.server {port} --directory "{cand}"'
+            spa_script = _ensure_spa_server_script(app_dir or work_dir)
+            return f'"{sys.executable}" "{spa_script}" --dir "{cand}" --port {port}'
     if runtime.lower() == "static site":
         return f'"{sys.executable}" -m http.server {port} --directory "{work_dir}"'
     return ""
@@ -514,18 +692,20 @@ def _serialize_project_settings(row: DeployedApp) -> Dict[str, Any]:
         ]
 
     domain = (row.domain or "").strip() or f"{row.name}.localhost"
+    default_version = "latest" if runtime == "Docker" else ("stable" if _is_flutter_runtime(runtime) else "20")
+    default_output = "build/web" if _is_flutter_runtime(runtime) else "./"
     return {
         "name": row.name,
         "domain": domain,
         "repo": row.source_url or "",
         "branch": row.git_branch or "main",
         "runtime": runtime,
-        "version": row.runtime_version or ("latest" if runtime == "Docker" else "20"),
+        "version": row.runtime_version or default_version,
         "rootDirectory": row.root_directory or "./",
         "installCommand": row.install_command if row.install_command is not None else defaults["install"],
         "buildCommand": row.build_command if row.build_command is not None else defaults["build"],
         "startCommand": row.start_command if row.start_command is not None else defaults["start"],
-        "outputDirectory": row.output_directory or "./",
+        "outputDirectory": row.output_directory or default_output,
         "autoDeploy": bool(row.auto_deploy if row.auto_deploy is not None else True),
         "https": bool(s.get("https", False)),
         "redirectHttps": bool(s.get("redirectHttps", False)),
@@ -623,6 +803,10 @@ async def _sync_website_entry(db: AsyncSession, app_row: DeployedApp, app_dir: s
     proj_settings = _serialize_project_settings(app_row)
     work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
     doc_root = work_dir if os.path.isdir(work_dir) else app_dir
+    if _is_flutter_runtime(app_row.runtime):
+        f_web = _find_flutter_web_dir(work_dir, app_row.output_directory or "./")
+        if f_web and os.path.isdir(f_web):
+            doc_root = f_web
     prod_env, _ = extract_app_env_dict(app_row)
     env_text = format_env_text(prod_env)
     if not env_text:
@@ -696,6 +880,13 @@ async def _execute_deployment_build(
     csproj_path = _find_dotnet_csproj(work_dir)
     entry_dll = _find_dotnet_entry_dll(work_dir, app_row.output_directory or "./")
     is_dotnet = _is_dotnet_runtime(app_row.runtime or "") or bool(csproj_path) or bool(entry_dll)
+    has_pubspec = _is_flutter_project(work_dir)
+    prebuilt_flutter_dir = _is_prebuilt_flutter_web(work_dir, app_row.output_directory or "./")
+    is_flutter = _is_flutter_runtime(app_row.runtime or "") or has_pubspec or bool(prebuilt_flutter_dir)
+    if is_flutter and (not app_row.runtime or app_row.runtime == "Static site"):
+        app_row.runtime = "Flutter Web"
+    if is_flutter and (not app_row.output_directory or app_row.output_directory in ("./", ".")) and has_pubspec:
+        app_row.output_directory = "build/web"
 
     env_map = _parse_env_dict(app_row)
     env_map["PORT"] = str(port)
@@ -750,6 +941,46 @@ async def _execute_deployment_build(
                         f'ENTRYPOINT ["dotnet", "{asm_name}.dll"]\n'
                     )
                 log_lines.append(f"[docker] Generated .NET {dotnet_ver} multi-stage Dockerfile for {asm_name}.dll")
+            elif not os.path.isfile(compose_path) and not os.path.isfile(dockerfile_path) and is_flutter:
+                nginx_spa_conf = (
+                    f"server {{\n"
+                    f"    listen {port};\n"
+                    f"    server_name _;\n"
+                    f"    root /usr/share/nginx/html;\n"
+                    f"    index index.html;\n"
+                    f"    location / {{\n"
+                    f"        try_files $uri $uri/ /index.html;\n"
+                    f"    }}\n"
+                    f"}}\n"
+                )
+                with open(os.path.join(work_dir, ".crosspanel_nginx.conf"), "w", encoding="utf-8") as nf:
+                    nf.write(nginx_spa_conf)
+                if prebuilt_flutter_dir and not has_pubspec:
+                    rel_web = os.path.relpath(prebuilt_flutter_dir, work_dir).replace("\\", "/")
+                    with open(dockerfile_path, "w", encoding="utf-8") as df:
+                        df.write(
+                            "FROM nginx:alpine\n"
+                            "COPY .crosspanel_nginx.conf /etc/nginx/conf.d/default.conf\n"
+                            f"COPY {rel_web} /usr/share/nginx/html\n"
+                            f"EXPOSE {port}\n"
+                        )
+                    log_lines.append("[docker] Generated Nginx SPA Dockerfile for pre-built Flutter Web bundle")
+                else:
+                    ver_tag = (app_row.runtime_version or "stable").strip() or "stable"
+                    if ver_tag not in ("stable", "beta", "master") and not re.match(r"^\d+\.\d+", ver_tag):
+                        ver_tag = "stable"
+                    with open(dockerfile_path, "w", encoding="utf-8") as df:
+                        df.write(
+                            f"FROM ghcr.io/cirruslabs/flutter:{ver_tag} AS build\n"
+                            "WORKDIR /app\n"
+                            "COPY . .\n"
+                            "RUN flutter pub get && flutter build web --release\n"
+                            "FROM nginx:alpine\n"
+                            "COPY .crosspanel_nginx.conf /etc/nginx/conf.d/default.conf\n"
+                            "COPY --from=build /app/build/web /usr/share/nginx/html\n"
+                            f"EXPOSE {port}\n"
+                        )
+                    log_lines.append(f"[docker] Generated Flutter Web ({ver_tag}) multi-stage Dockerfile with Nginx SPA fallback")
 
             if os.path.isfile(compose_path):
                 dc_res = await DockerService.run_cmd(["docker", "compose", "up", "-d", "--build"], cwd=work_dir, timeout=240.0)
@@ -795,6 +1026,25 @@ async def _execute_deployment_build(
                     if not await _run_shell_step(f'"{dotnet_bin}" publish "{csproj_path}" -c Release -o "{pub_dir}"', work_dir, env_map, log_lines, "dotnet publish", timeout=240.0):
                         build_ok = False
 
+            if build_ok and is_flutter:
+                if prebuilt_flutter_dir and not has_pubspec:
+                    log_lines.append(f"[flutter] Detected pre-built Flutter Web bundle in {prebuilt_flutter_dir} — serving directly.")
+                elif has_pubspec and not app_row.build_command:
+                    flutter_bin = _find_flutter_binary()
+                    if not flutter_bin:
+                        if prebuilt_flutter_dir:
+                            log_lines.append(f"[flutter] Flutter SDK not installed; serving existing pre-built bundle at {prebuilt_flutter_dir}.")
+                        else:
+                            log_lines.append("[flutter] FAILED: Flutter SDK (flutter) is not installed on this host. Install Flutter SDK, upload a pre-built build/web ZIP, or switch Deployment Target to Docker Container.")
+                            build_ok = False
+                    else:
+                        if not app_row.install_command:
+                            if not await _run_shell_step(f'"{flutter_bin}" pub get', work_dir, env_map, log_lines, "flutter pub get", timeout=240.0):
+                                build_ok = False
+                        if build_ok:
+                            if not await _run_shell_step(f'"{flutter_bin}" build web --release', work_dir, env_map, log_lines, "flutter build web", timeout=420.0):
+                                build_ok = False
+
             if build_ok:
                 start_cmd_str = _infer_start_command(
                     work_dir,
@@ -802,6 +1052,7 @@ async def _execute_deployment_build(
                     port,
                     app_row.start_command or "",
                     app_row.output_directory or "./",
+                    app_dir=app_dir,
                 )
                 _kill_pid(app_dir)
                 runtime_log_path = os.path.join(app_dir, "runtime.log")
@@ -1076,6 +1327,262 @@ async def get_templates():
         }
         for key, val in DockerService.TEMPLATES.items()
     ]
+
+
+_DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
+    {
+        "name": "Node.js",
+        "binaries": ["node", "node.exe"],
+        "win_globs": [r"C:\Program Files\nodejs\node.exe"],
+        "version_args": ["-v"],
+        "versions": ["18", "20", "22"],
+        "note": "npm / pnpm / yarn builds",
+        "default_port": 3000,
+        "install_command": "npm install",
+        "build_command": "npm run build",
+        "start_command": "npm start",
+        "output_directory": "dist",
+    },
+    {
+        "name": "Python",
+        "binaries": ["python3", "python", "python.exe"],
+        "win_globs": [r"C:\Program Files\Python*\python.exe", r"C:\Users\*\AppData\Local\Programs\Python\Python*\python.exe"],
+        "version_args": ["--version"],
+        "versions": ["3.10", "3.11", "3.12"],
+        "note": "FastAPI, Django, Flask & Gunicorn",
+        "default_port": 8000,
+        "install_command": "pip install -r requirements.txt",
+        "build_command": "",
+        "start_command": "uvicorn main:app --host 0.0.0.0 --port 8000",
+        "output_directory": "./",
+    },
+    {
+        "name": "PHP",
+        "binaries": ["php", "php.exe"],
+        "win_globs": [r"C:\laragon\bin\php\*\php.exe", r"C:\php\php.exe", r"C:\tools\php*\php.exe"],
+        "version_args": ["-v"],
+        "versions": ["8.1", "8.2", "8.3"],
+        "note": "Laravel, WordPress & Composer",
+        "default_port": 8000,
+        "install_command": "composer install",
+        "build_command": "",
+        "start_command": "php -S 0.0.0.0:8000",
+        "output_directory": "./",
+    },
+    {
+        "name": "Go",
+        "binaries": ["go", "go.exe"],
+        "win_globs": [r"C:\Program Files\Go\bin\go.exe"],
+        "version_args": ["version"],
+        "versions": ["1.21", "1.22", "1.23"],
+        "note": "Compiled single binary",
+        "default_port": 8080,
+        "install_command": "go mod download",
+        "build_command": "go build -o app .",
+        "start_command": "./app",
+        "output_directory": "./",
+    },
+    {
+        "name": "C# (.NET)",
+        "binaries": ["dotnet", "dotnet.exe"],
+        "win_globs": [r"C:\Program Files\dotnet\dotnet.exe"],
+        "version_args": ["--version"],
+        "versions": ["8.0", "9.0", "10.0"],
+        "note": "ASP.NET Core, Blazor & Minimal APIs",
+        "default_port": 5000,
+        "install_command": "dotnet restore",
+        "build_command": "dotnet publish -c Release -o ./out",
+        "start_command": "",
+        "output_directory": "./out",
+    },
+    {
+        "name": "Java",
+        "binaries": ["java", "java.exe"],
+        "win_globs": [r"C:\Program Files\Eclipse Adoptium\jdk-*\bin\java.exe", r"C:\Program Files\Java\jdk-*\bin\java.exe"],
+        "version_args": ["-version"],
+        "versions": ["17", "21"],
+        "note": "Spring Boot & Maven/Gradle",
+        "default_port": 8080,
+        "install_command": "",
+        "build_command": "mvn -B package -DskipTests",
+        "start_command": "java -jar target/app.jar",
+        "output_directory": "./",
+    },
+    {
+        "name": "Ruby",
+        "binaries": ["ruby", "ruby.exe"],
+        "win_globs": [r"C:\Ruby*\bin\ruby.exe"],
+        "version_args": ["-v"],
+        "versions": ["3.2", "3.3"],
+        "note": "Rails & Puma apps",
+        "default_port": 3000,
+        "install_command": "bundle install",
+        "build_command": "",
+        "start_command": "bundle exec rackup -o 0.0.0.0 -p 3000",
+        "output_directory": "./",
+    },
+    {
+        "name": "Flutter Web",
+        "binaries": ["flutter", "flutter.bat", "flutter.exe"],
+        "win_globs": [
+            r"C:\src\flutter\bin\flutter.bat",
+            r"C:\flutter\bin\flutter.bat",
+            r"C:\tools\flutter\bin\flutter.bat",
+            r"C:\Users\*\development\flutter\bin\flutter.bat",
+            r"C:\Users\*\flutter\bin\flutter.bat",
+            r"C:\Users\*\fvm\default\bin\flutter.bat",
+        ],
+        "version_args": ["--version"],
+        "versions": ["stable", "3.24", "3.27", "3.29"],
+        "note": "flutter pub get & flutter build web --release (SPA hosting)",
+        "default_port": 8080,
+        "install_command": "flutter pub get",
+        "build_command": "flutter build web --release",
+        "start_command": "",
+        "output_directory": "build/web",
+    },
+    {
+        "name": "Static site",
+        "always_installed": True,
+        "binaries": [],
+        "win_globs": [],
+        "version_args": [],
+        "versions": ["HTML/JS/CSS"],
+        "note": "SPA / static hosting (HTML, React dist, pre-built Flutter Web)",
+        "default_port": 8080,
+        "install_command": "",
+        "build_command": "",
+        "start_command": "",
+        "output_directory": "./",
+    },
+    {
+        "name": "Docker",
+        "binaries": ["docker", "docker.exe"],
+        "win_globs": [r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"],
+        "version_args": ["--version"],
+        "versions": ["latest"],
+        "note": "Build from Dockerfile or Compose",
+        "default_port": 3000,
+        "install_command": "",
+        "build_command": "docker build -t app .",
+        "start_command": "",
+        "output_directory": "./",
+    },
+]
+
+
+def _extract_version_number(raw: str) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    m = re.search(r"(?<![0-9.])(?:v|go)?(\d+\.\d+(?:\.\d+)?)", txt, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    first_line = txt.splitlines()[0].strip()
+    return first_line[:32]
+
+
+def _read_flutter_sdk_version_file(flutter_bin: str) -> str:
+    try:
+        real_bin = os.path.realpath(flutter_bin)
+        sdk_root = os.path.dirname(os.path.dirname(real_bin))
+        for fname in ("version", os.path.join("bin", "cache", "flutter.version.json")):
+            cand = os.path.join(sdk_root, fname)
+            if os.path.isfile(cand):
+                raw = open(cand, "r", encoding="utf-8", errors="ignore").read(1024).strip()
+                if fname.endswith(".json"):
+                    data = json.loads(raw)
+                    ver = str(data.get("frameworkVersion") or data.get("flutterVersion") or "").strip()
+                    if ver:
+                        return ver
+                elif raw:
+                    return raw.splitlines()[0].strip()
+    except Exception:
+        pass
+    return ""
+
+
+async def _probe_single_runtime(spec: Dict[str, Any], docker_running: bool) -> Dict[str, Any]:
+    name = spec["name"]
+    base_versions = list(spec.get("versions") or [])
+    result = {
+        "name": name,
+        "installed": False,
+        "running": False,
+        "detected_version": "",
+        "versions": base_versions,
+        "binary": "",
+        "note": spec.get("note", ""),
+        "default_port": int(spec.get("default_port", 3000)),
+        "install_command": spec.get("install_command", ""),
+        "build_command": spec.get("build_command", ""),
+        "start_command": spec.get("start_command", ""),
+        "output_directory": spec.get("output_directory", "./"),
+    }
+
+    if spec.get("always_installed"):
+        result["installed"] = True
+        result["running"] = True
+        result["detected_version"] = "built-in"
+        return result
+
+    binary = PackageManagerService.find_binary(spec.get("binaries") or [], spec.get("win_globs") or None)
+    if not binary:
+        return result
+
+    # Reject Windows Store app execution alias stubs if they don't actually run
+    detected_ver = ""
+    is_valid = False
+
+    if name == "Flutter Web":
+        file_ver = _read_flutter_sdk_version_file(binary)
+        if file_ver:
+            detected_ver = file_ver
+            is_valid = True
+        else:
+            res = await PackageManagerService.run_exec([binary, "--version"], timeout=8.0)
+            out = (res.get("stdout") or res.get("stderr") or "").strip()
+            if res.get("success") and out:
+                detected_ver = _extract_version_number(out) or "stable"
+                is_valid = True
+    else:
+        vargs = spec.get("version_args") or ["--version"]
+        res = await PackageManagerService.run_exec([binary, *vargs], timeout=4.0)
+        out = (res.get("stdout") or res.get("stderr") or "").strip()
+        low_out = out.lower()
+        # macOS ships a /usr/bin/java stub that prints "Unable to locate a Java Runtime" and exits non-zero
+        if res.get("success") and out and "unable to locate a java runtime" not in low_out and "microsoft store" not in low_out:
+            detected_ver = _extract_version_number(out)
+            is_valid = True
+
+    if not is_valid:
+        return result
+
+    result["installed"] = True
+    result["binary"] = binary
+    result["detected_version"] = detected_ver or (base_versions[0] if base_versions else "latest")
+    result["running"] = docker_running if name == "Docker" else True
+
+    if detected_ver:
+        merged_versions = [detected_ver] + [v for v in base_versions if v != detected_ver]
+        result["versions"] = merged_versions
+    return result
+
+
+@router.get("/runtimes")
+async def list_deploy_runtimes(installed_only: bool = Query(True)):
+    docker_running = await DockerService.is_docker_running()
+    probed = list(await asyncio.gather(*[_probe_single_runtime(s, docker_running) for s in _DEPLOY_RUNTIME_SPECS]))
+    docker_entry = next((r for r in probed if r["name"] == "Docker"), None)
+    installed_list = [r for r in probed if r["installed"]]
+    return {
+        "os": get_os_type(),
+        "docker_installed": bool(docker_entry and docker_entry["installed"]),
+        "docker_running": bool(docker_running),
+        "installed_count": len(installed_list),
+        "hidden_count": len(probed) - len(installed_list),
+        "runtimes": installed_list if installed_only else probed,
+    }
 
 
 @router.get("/catalog")
@@ -1383,6 +1890,13 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
     else:
         os.makedirs(app_dir, exist_ok=True)
 
+    work_dir_check = _safe_work_dir(app_dir, req.root_directory or "./")
+    if not req.runtime and (_is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check)):
+        runtime = "Flutter Web"
+    out_dir_resolved = (req.output_directory or "").strip()
+    if not out_dir_resolved or out_dir_resolved in ("./", "."):
+        out_dir_resolved = "build/web" if _is_flutter_runtime(runtime) else "./"
+
     initial_env: Dict[str, str] = {}
     if req.env_vars:
         initial_env.update({str(k).strip(): str(v) for k, v in req.env_vars.items() if str(k).strip()})
@@ -1401,12 +1915,12 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
             git_branch=req.branch.strip() or "main",
             domain=(req.domain or "").strip() or f"{clean_name}.localhost",
             runtime=runtime,
-            runtime_version=(req.runtime_version or ("latest" if mode == "docker" else "20")).strip(),
+            runtime_version=(req.runtime_version or ("latest" if mode == "docker" else ("stable" if _is_flutter_runtime(runtime) else "20"))).strip(),
             deploy_method=method,
             install_command=(req.install_command or "").strip(),
             build_command=(req.build_command or "").strip(),
             start_command=(req.start_command or "").strip(),
-            output_directory=(req.output_directory or "./").strip(),
+            output_directory=out_dir_resolved,
             root_directory=(req.root_directory or "./").strip(),
             webhook_token=f"cpdep_{secrets.token_hex(12)}",
             auto_deploy=bool(req.auto_deploy if req.auto_deploy is not None else True),
@@ -1467,6 +1981,7 @@ async def deploy_from_zip(
     install_command: str = Form(""),
     build_command: str = Form(""),
     start_command: str = Form(""),
+    output_directory: str = Form(""),
     env_vars: str = Form("{}"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1515,6 +2030,12 @@ async def deploy_from_zip(
         parsed_env = parse_env_text(raw_env_input)
 
     clean_mode = mode.lower() if mode else "native"
+    resolved_runtime = runtime or "Static site"
+    if resolved_runtime == "Static site" and (_is_flutter_project(app_dir) or _is_prebuilt_flutter_web(app_dir)):
+        resolved_runtime = "Flutter Web"
+    resolved_output = (output_directory or "").strip()
+    if not resolved_output:
+        resolved_output = "build/web" if (_is_flutter_runtime(resolved_runtime) and _is_flutter_project(app_dir)) else "./"
     task_id = TaskQueueManager.create_task(f"Deploy ZIP {clean_name}", category="deploy")
 
     app_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == clean_name))).scalar_one_or_none()
@@ -1528,12 +2049,13 @@ async def deploy_from_zip(
             source_url=f"zip:{file.filename or 'bundle.zip'}",
             git_branch="upload",
             domain=domain.strip() or f"{clean_name}.localhost",
-            runtime=runtime or "Static site",
-            runtime_version=runtime_version or "latest",
+            runtime=resolved_runtime,
+            runtime_version=runtime_version or ("stable" if _is_flutter_runtime(resolved_runtime) else "latest"),
             deploy_method="Upload ZIP",
             install_command=install_command.strip(),
             build_command=build_command.strip(),
             start_command=start_command.strip(),
+            output_directory=resolved_output,
             webhook_token=f"cpdep_{secrets.token_hex(12)}",
             builds_count=0,
             env_vars=json.dumps(parsed_env),
@@ -1805,6 +2327,7 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                         int(app_row.port or 3000),
                         app_row.start_command or "",
                         app_row.output_directory or "./",
+                        app_dir=app_dir,
                     )
                     if inferred:
                         cmd = ["cmd", "/c", inferred] if os.name == "nt" else ["/bin/sh", "-c", inferred]

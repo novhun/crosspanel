@@ -40,6 +40,8 @@ WEBSITE_APP_SLUGS = {
     "django": {"runtime": "Python 3.12", "index": "manage.py"},
     "flask": {"runtime": "Python 3.12", "index": "app.py"},
     "nginx": {"runtime": "Static", "index": "index.html"},
+    "flutter": {"runtime": "Flutter Web", "index": "index.html"},
+    "flutter-web": {"runtime": "Flutter Web", "index": "index.html"},
     "ghost": {"runtime": "Node.js 22", "index": "index.js"},
     "custom": {"runtime": "Static", "index": "index.html"},
 }

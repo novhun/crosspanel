@@ -4,6 +4,7 @@ import type {
   DeployedApp,
   DeploymentHistoryRecord,
   DeployProjectSettingsPayload,
+  DeployRuntimesResponse,
   DeployTemplate,
   DeployVariableItem,
   GitBranchItem,
@@ -44,6 +45,11 @@ export const deployApi = {
   getCatalog: () => apiClient.get<CatalogAppStatus[]>("/deploy/catalog"),
 
   getApps: () => apiClient.get<DeployedApp[]>("/deploy/apps"),
+
+  getRuntimes: (installedOnly = true) =>
+    apiClient.get<DeployRuntimesResponse>(
+      `/deploy/runtimes?installed_only=${installedOnly ? "true" : "false"}`
+    ),
 
   getApp: (appId: number) =>
     apiClient.get<{
