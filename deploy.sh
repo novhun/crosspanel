@@ -42,6 +42,10 @@ ENABLE_SSL=false
 CONFIGURE_FIREWALL=true
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+PYTHON_BIN=""
+PYTHON_VERSION_FALLBACK="3.12.10"
+NODE_BIN=""
+NODE_VERSION_FALLBACK="22.16.0"
 
 show_banner() {
     echo -e "${CYAN}${BOLD}"
@@ -63,6 +67,8 @@ Commands:
   status          Check deployment status (local or remote with --host)
   logs            Stream deployment logs (local or remote with --host)
   update          Check, download, and apply updates from GitHub (novhun/crosspanel.git)
+  install-python  Ensure Python 3.10+ (with venv & pip) is installed on this host
+  install-node    Ensure Node.js 18+ (with npm) is installed on this host
   help            Show this help message
 
 Options:
@@ -109,7 +115,7 @@ parse_args() {
             show_help
             exit 0
             ;;
-        vps|remote|docker|native|systemd|status|logs|update)
+        vps|remote|docker|native|systemd|status|logs|update|install-python|install-node)
             ACTION="$1"
             shift
             ;;
@@ -276,6 +282,291 @@ run_privileged() {
     fi
 }
 
+try_privileged() {
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        doas "$@"
+    else
+        return 1
+    fi
+}
+
+python_is_supported() {
+    local cmd="$1"
+    command -v "$cmd" >/dev/null 2>&1 || [ -x "$cmd" ] || return 1
+    "$cmd" -c "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1
+}
+
+find_python() {
+    local cmd resolved
+    for cmd in python3.13 python3.12 python3.11 python3.10 python3 python \
+               /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3 \
+               /usr/local/bin/python3.12 /usr/local/bin/python3 \
+               /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 \
+               "$HOME/.local/bin/python3.12" "$HOME/.local/bin/python3"; do
+        if python_is_supported "$cmd"; then
+            resolved="$(command -v "$cmd" 2>/dev/null || echo "$cmd")"
+            echo "$resolved"
+            return 0
+        fi
+    done
+    if command -v uv >/dev/null 2>&1; then
+        resolved="$(uv python find ">=3.10" 2>/dev/null || true)"
+        if [ -n "$resolved" ] && python_is_supported "$resolved"; then
+            echo "$resolved"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+install_python_uv() {
+    log_info "Installing standalone Python 3.12 via uv (no root required)..."
+    export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+    if ! command -v uv >/dev/null 2>&1; then
+        if command -v curl >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh || return 1
+        elif command -v wget >/dev/null 2>&1; then
+            wget -qO- https://astral.sh/uv/install.sh | sh || return 1
+        else
+            return 1
+        fi
+        export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+    fi
+    if command -v uv >/dev/null 2>&1; then
+        uv python install 3.12 || return 1
+        local uv_py
+        uv_py="$(uv python find 3.12 2>/dev/null || true)"
+        if [ -n "$uv_py" ] && python_is_supported "$uv_py"; then
+            mkdir -p "$HOME/.local/bin"
+            ln -sf "$uv_py" "$HOME/.local/bin/python3.12" 2>/dev/null || true
+            export PATH="$(dirname "$uv_py"):$HOME/.local/bin:$PATH"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+install_python() {
+    local os_name
+    os_name="$(uname -s)"
+    log_warn "Python 3.10+ (with venv & ensurepip) was not found. Attempting automatic installation..."
+
+    if [ "$os_name" = "Darwin" ]; then
+        local brew_bin=""
+        if command -v brew >/dev/null 2>&1; then
+            brew_bin="brew"
+        elif [ -x /opt/homebrew/bin/brew ]; then
+            brew_bin="/opt/homebrew/bin/brew"
+        elif [ -x /usr/local/bin/brew ]; then
+            brew_bin="/usr/local/bin/brew"
+        fi
+
+        if [ -n "$brew_bin" ]; then
+            log_info "Installing Python 3.12 via Homebrew..."
+            "$brew_bin" install python@3.12 || true
+            export PATH="/opt/homebrew/opt/python@3.12/bin:/usr/local/opt/python@3.12/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        elif command -v curl >/dev/null 2>&1; then
+            log_info "Downloading official Python ${PYTHON_VERSION_FALLBACK} macOS installer..."
+            local tmp_pkg="/tmp/crosspanel-python-${PYTHON_VERSION_FALLBACK}.pkg"
+            if curl -fsSL "https://www.python.org/ftp/python/${PYTHON_VERSION_FALLBACK}/python-${PYTHON_VERSION_FALLBACK}-macos11.pkg" -o "$tmp_pkg"; then
+                try_privileged installer -pkg "$tmp_pkg" -target / || true
+                rm -f "$tmp_pkg"
+                export PATH="/Library/Frameworks/Python.framework/Versions/3.12/bin:$PATH"
+            fi
+        fi
+    elif [ "$os_name" = "Linux" ]; then
+        if command -v apt-get >/dev/null 2>&1; then
+            log_info "Installing Python 3, venv, and pip via apt-get..."
+            try_privileged apt-get update -y || true
+            try_privileged apt-get install -y python3 python3-venv python3-pip || true
+        elif command -v dnf >/dev/null 2>&1; then
+            log_info "Installing Python 3 and pip via dnf..."
+            try_privileged dnf install -y python3.12 python3.12-pip || try_privileged dnf install -y python3 python3-pip || true
+        elif command -v yum >/dev/null 2>&1; then
+            log_info "Installing Python 3 and pip via yum..."
+            try_privileged yum install -y python3.12 python3.12-pip || try_privileged yum install -y python3 python3-pip || true
+        elif command -v pacman >/dev/null 2>&1; then
+            log_info "Installing Python and pip via pacman..."
+            try_privileged pacman -Sy --noconfirm python python-pip || true
+        elif command -v zypper >/dev/null 2>&1; then
+            log_info "Installing Python 3 and pip via zypper..."
+            try_privileged zypper --non-interactive install python312 python312-pip || try_privileged zypper --non-interactive install python3 python3-pip || true
+        elif command -v apk >/dev/null 2>&1; then
+            log_info "Installing Python 3 and pip via apk..."
+            try_privileged apk add --no-cache python3 py3-pip || true
+        fi
+    fi
+
+    if ! find_python >/dev/null 2>&1; then
+        install_python_uv || true
+    fi
+}
+
+ensure_python() {
+    PYTHON_BIN="$(find_python 2>/dev/null || true)"
+    if [ -z "$PYTHON_BIN" ]; then
+        install_python
+        PYTHON_BIN="$(find_python 2>/dev/null || true)"
+    fi
+
+    if [ -z "$PYTHON_BIN" ]; then
+        log_error "Unable to find or install Python 3.10+ (with venv & ensurepip)."
+        log_error "Install Python 3.10+ manually (e.g. apt install python3 python3-venv python3-pip) and retry."
+        exit 1
+    fi
+
+    export PATH="$(dirname "$PYTHON_BIN"):$HOME/.local/bin:$PATH"
+    log_info "Using Python: ${PYTHON_BIN} ($("$PYTHON_BIN" --version 2>&1))"
+}
+
+node_is_supported() {
+    local cmd="$1"
+    command -v "$cmd" >/dev/null 2>&1 || [ -x "$cmd" ] || return 1
+    local resolved node_dir
+    resolved="$(command -v "$cmd" 2>/dev/null || echo "$cmd")"
+    node_dir="$(dirname "$resolved")"
+    "$resolved" -e "process.exit(parseInt(process.versions.node.split('.')[0], 10) >= 18 ? 0 : 1)" >/dev/null 2>&1 || return 1
+    [ -x "${node_dir}/npm" ] || command -v npm >/dev/null 2>&1 || return 1
+    return 0
+}
+
+find_node() {
+    local cmd resolved
+    for cmd in node \
+               /opt/homebrew/opt/node@22/bin/node /opt/homebrew/bin/node \
+               /usr/local/opt/node@22/bin/node /usr/local/bin/node \
+               "$HOME/.local/node/bin/node" "$HOME/.local/bin/node"; do
+        if node_is_supported "$cmd"; then
+            resolved="$(command -v "$cmd" 2>/dev/null || echo "$cmd")"
+            echo "$resolved"
+            return 0
+        fi
+    done
+    local candidate
+    for candidate in "$HOME"/.nvm/versions/node/*/bin/node "$HOME"/.fnm/node-versions/*/installation/bin/node; do
+        if [ -x "$candidate" ] && node_is_supported "$candidate"; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_node_tarball() {
+    local os_name arch_name node_os node_arch url tmp_tar install_dir
+    os_name="$(uname -s)"
+    arch_name="$(uname -m)"
+
+    case "$os_name" in
+        Linux)  node_os="linux" ;;
+        Darwin) node_os="darwin" ;;
+        *)      return 1 ;;
+    esac
+
+    case "$arch_name" in
+        x86_64|amd64)  node_arch="x64" ;;
+        aarch64|arm64) node_arch="arm64" ;;
+        armv7l)        node_arch="armv7l" ;;
+        *)             return 1 ;;
+    esac
+
+    url="https://nodejs.org/dist/v${NODE_VERSION_FALLBACK}/node-v${NODE_VERSION_FALLBACK}-${node_os}-${node_arch}.tar.gz"
+    tmp_tar="/tmp/crosspanel-node-v${NODE_VERSION_FALLBACK}.tar.gz"
+    install_dir="$HOME/.local/node"
+
+    log_info "Downloading official Node.js v${NODE_VERSION_FALLBACK} (${node_os}-${node_arch})..."
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$tmp_tar" || return 1
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$tmp_tar" "$url" || return 1
+    else
+        return 1
+    fi
+
+    rm -rf "$install_dir"
+    mkdir -p "$install_dir" "$HOME/.local/bin"
+    tar -xzf "$tmp_tar" -C "$install_dir" --strip-components=1 || { rm -f "$tmp_tar"; return 1; }
+    rm -f "$tmp_tar"
+
+    ln -sf "$install_dir/bin/node" "$HOME/.local/bin/node" 2>/dev/null || true
+    ln -sf "$install_dir/bin/npm" "$HOME/.local/bin/npm" 2>/dev/null || true
+    ln -sf "$install_dir/bin/npx" "$HOME/.local/bin/npx" 2>/dev/null || true
+    export PATH="$install_dir/bin:$HOME/.local/bin:$PATH"
+    return 0
+}
+
+install_node() {
+    local os_name
+    os_name="$(uname -s)"
+    log_warn "Node.js 18+ (with npm) was not found. Attempting automatic installation..."
+
+    if [ "$os_name" = "Darwin" ]; then
+        local brew_bin=""
+        if command -v brew >/dev/null 2>&1; then
+            brew_bin="brew"
+        elif [ -x /opt/homebrew/bin/brew ]; then
+            brew_bin="/opt/homebrew/bin/brew"
+        elif [ -x /usr/local/bin/brew ]; then
+            brew_bin="/usr/local/bin/brew"
+        fi
+
+        if [ -n "$brew_bin" ]; then
+            log_info "Installing Node.js 22 via Homebrew..."
+            "$brew_bin" install node@22 || "$brew_bin" install node || true
+            export PATH="/opt/homebrew/opt/node@22/bin:/usr/local/opt/node@22/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+        fi
+    elif [ "$os_name" = "Linux" ]; then
+        if command -v apt-get >/dev/null 2>&1; then
+            log_info "Installing Node.js 22 via apt-get..."
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL https://deb.nodesource.com/setup_22.x | try_privileged bash - || true
+            fi
+            try_privileged apt-get update -y || true
+            try_privileged apt-get install -y nodejs || try_privileged apt-get install -y nodejs npm || true
+        elif command -v dnf >/dev/null 2>&1; then
+            log_info "Installing Node.js and npm via dnf..."
+            try_privileged dnf install -y nodejs npm || true
+        elif command -v yum >/dev/null 2>&1; then
+            log_info "Installing Node.js and npm via yum..."
+            try_privileged yum install -y nodejs npm || true
+        elif command -v pacman >/dev/null 2>&1; then
+            log_info "Installing Node.js and npm via pacman..."
+            try_privileged pacman -Sy --noconfirm nodejs npm || true
+        elif command -v zypper >/dev/null 2>&1; then
+            log_info "Installing Node.js and npm via zypper..."
+            try_privileged zypper --non-interactive install nodejs22 npm22 || try_privileged zypper --non-interactive install nodejs npm || true
+        elif command -v apk >/dev/null 2>&1; then
+            log_info "Installing Node.js and npm via apk..."
+            try_privileged apk add --no-cache nodejs npm || true
+        fi
+    fi
+
+    if ! find_node >/dev/null 2>&1; then
+        install_node_tarball || true
+    fi
+}
+
+ensure_node() {
+    NODE_BIN="$(find_node 2>/dev/null || true)"
+    if [ -z "$NODE_BIN" ]; then
+        install_node
+        NODE_BIN="$(find_node 2>/dev/null || true)"
+    fi
+
+    if [ -z "$NODE_BIN" ]; then
+        log_error "Unable to find or install Node.js 18+ (with npm)."
+        log_error "Install Node.js 18+ manually from https://nodejs.org/ and retry."
+        exit 1
+    fi
+
+    export PATH="$(dirname "$NODE_BIN"):$HOME/.local/bin:$PATH"
+    log_info "Using Node.js: ${NODE_BIN} ($("$NODE_BIN" --version 2>&1))"
+}
+
 configure_ufw() {
     if [ "$CONFIGURE_FIREWALL" != true ]; then
         return 0
@@ -379,15 +670,19 @@ deploy_native_local() {
 
     # 1. Backend setup
     log_info "Setting up Python backend..."
+    ensure_python
     cd "$ROOT_DIR/backend"
-    if [ ! -f "venv/bin/python" ]; then
-        python3 -m venv venv
+    if [ ! -x "venv/bin/python" ] || ! ./venv/bin/python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1 || ! ./venv/bin/python -m pip --version >/dev/null 2>&1; then
+        rm -rf venv
+        log_info "Creating virtual environment using ${PYTHON_BIN}..."
+        "$PYTHON_BIN" -m venv venv
     fi
     ./venv/bin/python -m pip install --upgrade pip
     ./venv/bin/python -m pip install -r requirements.txt
 
     # 2. Frontend production build
     log_info "Building production frontend..."
+    ensure_node
     cd "$ROOT_DIR/frontend"
     if [ ! -d "node_modules" ]; then
         npm install --legacy-peer-deps
@@ -401,7 +696,7 @@ deploy_native_local() {
         local run_user
         run_user="$(whoami)"
         local node_bin
-        node_bin="$(command -v node)"
+        node_bin="${NODE_BIN:-$(command -v node)}"
 
         log_info "Creating systemd service units..."
         local tmp_be tmp_fe
@@ -634,10 +929,10 @@ update_deployment() {
         [ "$branch" = "HEAD" ] && branch="master"
         git fetch "$repo_url" "$branch"
         git pull --ff-only "$repo_url" "$branch"
-    elif command -v python3 >/dev/null 2>&1; then
-        PYTHONPATH="$ROOT_DIR/backend" python3 -c "from app.services.update_service import UpdateService; print(UpdateService.apply_update())"
+    elif ensure_python; then
+        PYTHONPATH="$ROOT_DIR/backend" "$PYTHON_BIN" -c "from app.services.update_service import UpdateService; print(UpdateService.apply_update())"
     else
-        log_error "Neither git nor python3 available to download update."
+        log_error "Neither git nor Python 3.10+ is available to download update."
         exit 1
     fi
 
@@ -672,5 +967,15 @@ case "$ACTION" in
         ;;
     update)
         update_deployment
+        ;;
+    install-python)
+        show_banner
+        ensure_python
+        log_success "Python 3.10+ environment is ready: ${PYTHON_BIN}"
+        ;;
+    install-node)
+        show_banner
+        ensure_node
+        log_success "Node.js 18+ environment is ready: ${NODE_BIN}"
         ;;
 esac
