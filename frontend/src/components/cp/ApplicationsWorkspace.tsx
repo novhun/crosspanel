@@ -405,11 +405,10 @@ const apps = [
     skill: "phpmyadmin",
     category: "Database",
     description: "Web-based administration tool for managing MySQL and MariaDB tables, queries, and exports.",
-    versions: ["5.2.1", "5.2"],
-    runtime: "PHP · Docker",
-    port: "8081",
+    versions: ["5.2.3", "5.2"],
+    runtime: "PHP · MariaDB",
+    port: "8888",
     featured: false,
-    dockerOnly: true,
   },
   {
     name: "Git",
@@ -752,7 +751,7 @@ export function ApplicationsWorkspace() {
     osType === "darwin"
       ? "macOS (Homebrew)"
       : osType === "windows"
-      ? "Windows (winget / choco)"
+      ? "Windows (Portable / winget / choco)"
       : osType === "linux"
       ? "Linux (apt / dnf / pacman)"
       : "Linux · macOS · Windows";
@@ -761,7 +760,7 @@ export function ApplicationsWorkspace() {
     <>
       <PageHeader
         title="Application Library"
-        desc="1-Click deploy via Docker containers or real multi-OS native installers (Linux apt/dnf/pacman · macOS Homebrew · Windows winget/choco)"
+        desc="1-Click deploy via Docker containers or real multi-OS native installers (Linux apt/dnf/pacman · macOS Homebrew · Windows Portable ZIP/EXE + winget/choco)"
         action={
           <div className="flex flex-wrap items-center gap-3">
             <Pill tone="muted">All OS: Linux · macOS · Windows</Pill>

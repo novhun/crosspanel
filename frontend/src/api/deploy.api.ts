@@ -75,10 +75,10 @@ export const deployApi = {
     version?: string;
     port?: number;
     instance_name?: string;
-  }) => apiClient.post<DeployInstallResponse>("/deploy/install", payload, { timeoutMs: 300000 }),
+  }) => apiClient.post<DeployInstallResponse>("/deploy/install", payload, { timeoutMs: 1800000 }),
 
   uninstallApp: (payload: { app_name: string; mode: "native" | "docker" }) =>
-    apiClient.post<DeployInstallResponse>("/deploy/uninstall", payload, { timeoutMs: 300000 }),
+    apiClient.post<DeployInstallResponse>("/deploy/uninstall", payload, { timeoutMs: 600000 }),
 
   deployOneClick: (payload: {
     name: string;

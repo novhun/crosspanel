@@ -111,6 +111,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "mysql",
         "winget_id": "Oracle.MySQL",
         "choco_pkg": "mysql",
+        "portable_win": True,
         "service_names": ["mysql", "mysqld", "MySQL80", "mariadb"],
         "binaries": ["mysqld", "mariadbd", "mysql", "mysqld.exe"],
         "binary_globs_win": [r"C:\Program Files\MySQL\MySQL Server *\bin\mysqld.exe", r"C:\laragon\bin\mysql\*\bin\mysqld.exe"],
@@ -171,6 +172,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "sqlite",
         "winget_id": "SQLite.SQLite",
         "choco_pkg": "sqlite",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["sqlite3", "sqlite3.exe"],
         "binary_globs_win": [r"C:\sqlite\sqlite3.exe"],
@@ -230,9 +232,13 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "node",
         "winget_id": "OpenJS.NodeJS.LTS",
         "choco_pkg": "nodejs-lts",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["node", "node.exe"],
-        "binary_globs_win": [r"C:\Program Files\nodejs\node.exe"],
+        "binary_globs_win": [
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Users\*\AppData\Local\Programs\nodejs\node.exe",
+        ],
         "default_port": 3000,
         "serverless": True,
     },
@@ -245,6 +251,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "go",
         "winget_id": "GoLang.Go",
         "choco_pkg": "golang",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["go", "go.exe"],
         "binary_globs_win": [r"C:\Program Files\Go\bin\go.exe"],
@@ -340,6 +347,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "bun",
         "winget_id": "Oven-sh.Bun",
         "choco_pkg": "bun",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["bun", "bun.exe"],
         "binary_globs_win": [r"C:\Users\*\.bun\bin\bun.exe"],
@@ -355,6 +363,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "deno",
         "winget_id": "DenoLand.Deno",
         "choco_pkg": "deno",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["deno", "deno.exe"],
         "binary_globs_win": [r"C:\Users\*\.deno\bin\deno.exe"],
@@ -392,6 +401,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "caddy",
         "winget_id": "CaddyServer.Caddy",
         "choco_pkg": "caddy",
+        "portable_win": True,
         "service_names": ["caddy"],
         "binaries": ["caddy", "caddy.exe"],
         "default_port": 80,
@@ -405,6 +415,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "traefik",
         "winget_id": "TraefikLabs.Traefik",
         "choco_pkg": "traefik",
+        "portable_win": True,
         "service_names": ["traefik"],
         "binaries": ["traefik", "traefik.exe"],
         "default_port": 8080,
@@ -434,6 +445,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "cloudflared",
         "winget_id": "Cloudflare.cloudflared",
         "choco_pkg": "cloudflared",
+        "portable_win": True,
         "service_names": ["cloudflared"],
         "binaries": ["cloudflared", "cloudflared.exe"],
         "default_port": 0,
@@ -464,6 +476,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "kubernetes-cli",
         "winget_id": "Kubernetes.kubectl",
         "choco_pkg": "kubernetes-cli",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["kubectl", "kubectl.exe"],
         "default_port": 0,
@@ -480,6 +493,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "helm",
         "winget_id": "Helm.Helm",
         "choco_pkg": "kubernetes-helm",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["helm", "helm.exe"],
         "default_port": 0,
@@ -508,6 +522,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_cask": True,
         "winget_id": "Ngrok.Ngrok",
         "choco_pkg": "ngrok",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["ngrok", "ngrok.exe"],
         "default_port": 0,
@@ -520,6 +535,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "linux_uninstall_cmd": "rm -f /usr/local/bin/frps",
         "brew_pkg": "frps",
         "choco_pkg": "frp",
+        "portable_win": True,
         "service_names": ["frps"],
         "binaries": ["frps", "frps.exe"],
         "default_port": 7000,
@@ -532,6 +548,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "linux_uninstall_cmd": "rm -f /usr/local/bin/frpc",
         "brew_pkg": "frpc",
         "choco_pkg": "frp",
+        "portable_win": True,
         "service_names": ["frpc"],
         "binaries": ["frpc", "frpc.exe"],
         "default_port": 7400,
@@ -546,6 +563,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "ffmpeg",
         "winget_id": "Gyan.FFmpeg",
         "choco_pkg": "ffmpeg",
+        "portable_win": True,
         "service_names": [],
         "binaries": ["ffmpeg", "ffprobe", "ffmpeg.exe"],
         "default_port": 0,
@@ -573,6 +591,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "grafana",
         "winget_id": "GrafanaLabs.Grafana.OSS",
         "choco_pkg": "grafana",
+        "portable_win": True,
         "service_names": ["grafana-server", "grafana", "Grafana"],
         "binaries": ["grafana-server", "grafana", "grafana-server.exe"],
         "default_port": 3000,
@@ -586,6 +605,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "prometheus",
         "winget_id": "Prometheus.Prometheus",
         "choco_pkg": "prometheus",
+        "portable_win": True,
         "service_names": ["prometheus"],
         "binaries": ["prometheus", "prometheus.exe"],
         "default_port": 9090,
@@ -599,6 +619,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_tap": "minio/stable",
         "brew_pkg": "minio",
         "choco_pkg": "minio",
+        "portable_win": True,
         "service_names": ["minio"],
         "binaries": ["minio", "minio.exe"],
         "default_port": 9000,
@@ -612,6 +633,7 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "brew_pkg": "gitea",
         "winget_id": "Gitea.Gitea",
         "choco_pkg": "gitea",
+        "portable_win": True,
         "service_names": ["gitea"],
         "binaries": ["gitea", "gitea.exe"],
         "default_port": 3000,
@@ -621,7 +643,8 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "kind": "tool",
         "npm_global_pkg": "pm2",
         "service_names": [],
-        "binaries": ["pm2", "pm2.cmd"],
+        "binaries": ["pm2.cmd", "pm2"],
+        "binary_globs_win": [r"C:\Users\*\AppData\Roaming\npm\pm2.cmd"],
         "default_port": 9615,
         "serverless": True,
     },
@@ -630,7 +653,8 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "kind": "app",
         "npm_global_pkg": "n8n",
         "service_names": [],
-        "binaries": ["n8n", "n8n.cmd"],
+        "binaries": ["n8n.cmd", "n8n"],
+        "binary_globs_win": [r"C:\Users\*\AppData\Roaming\npm\n8n.cmd"],
         "default_port": 5678,
         "serverless": True,
     },
@@ -1688,6 +1712,194 @@ class PackageManagerService:
                 pass
             return [fallback], "0.7.3"
 
+        if key == "nodejs":
+            if req_ver.startswith("20"):
+                ver = "20.19.2"
+            elif req_ver.startswith("18"):
+                ver = "18.20.8"
+            else:
+                ver = "22.16.0"
+            return [
+                f"https://nodejs.org/dist/v{ver}/node-v{ver}-win-x64.zip",
+                "https://nodejs.org/dist/v22.16.0/node-v22.16.0-win-x64.zip",
+            ], ver
+
+        if key == "golang":
+            fallback = "https://go.dev/dl/go1.24.2.windows-amd64.zip"
+            try:
+                rels = cls._http_get_json("https://go.dev/dl/?mode=json", timeout=10.0)
+                for rel in rels or []:
+                    if not rel.get("stable"):
+                        continue
+                    vstr = str(rel.get("version", "")).lstrip("go")
+                    if req_ver and not vstr.startswith(req_ver):
+                        continue
+                    for f in rel.get("files") or []:
+                        if f.get("os") == "windows" and f.get("arch") == "amd64" and f.get("kind") == "archive" and str(f.get("filename", "")).endswith(".zip"):
+                            return [f"https://go.dev/dl/{f['filename']}", fallback], vstr
+            except Exception:
+                pass
+            return [fallback], "1.24.2"
+
+        if key == "bun":
+            fallback = "https://github.com/oven-sh/bun/releases/latest/download/bun-windows-x64.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/oven-sh/bun/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "")).replace("bun-v", "").lstrip("v") or "latest"
+                for asset in rel.get("assets") or []:
+                    if str(asset.get("name", "")) == "bun-windows-x64.zip" and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "latest"
+
+        if key == "deno":
+            fallback = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/denoland/deno/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "")).lstrip("v") or "latest"
+                for asset in rel.get("assets") or []:
+                    if str(asset.get("name", "")) == "deno-x86_64-pc-windows-msvc.zip" and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "latest"
+
+        if key == "mysql":
+            if req_ver.startswith("8.0"):
+                ver = "8.0.41"
+                return [
+                    f"https://cdn.mysql.com/Downloads/MySQL-8.0/mysql-{ver}-winx64.zip",
+                    f"https://dev.mysql.com/get/Downloads/MySQL-8.0/mysql-{ver}-winx64.zip",
+                ], ver
+            ver = "8.4.4"
+            return [
+                f"https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-{ver}-winx64.zip",
+                f"https://dev.mysql.com/get/Downloads/MySQL-8.4/mysql-{ver}-winx64.zip",
+            ], ver
+
+        if key == "sqlite":
+            fallback = "https://www.sqlite.org/2025/sqlite-tools-win-x64-3490100.zip"
+            try:
+                html = cls._http_get_bytes("https://www.sqlite.org/download.html", timeout=10.0).decode("utf-8", errors="replace")
+                m = re.search(r"(\d{4}/sqlite-tools-win-x64-(\d+)\.zip)", html)
+                if m:
+                    return [f"https://www.sqlite.org/{m.group(1)}", fallback], m.group(2)
+            except Exception:
+                pass
+            return [fallback], "3.49.1"
+
+        if key == "caddy":
+            fallback = "https://github.com/caddyserver/caddy/releases/download/v2.9.1/caddy_2.9.1_windows_amd64.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/caddyserver/caddy/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "v2.9.1")).lstrip("v")
+                for asset in rel.get("assets") or []:
+                    name = str(asset.get("name", ""))
+                    if name.endswith("_windows_amd64.zip") and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "2.9.1"
+
+        if key == "traefik":
+            fallback = "https://github.com/traefik/traefik/releases/download/v3.3.4/traefik_v3.3.4_windows_amd64.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/traefik/traefik/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "v3.3.4")).lstrip("v")
+                for asset in rel.get("assets") or []:
+                    name = str(asset.get("name", ""))
+                    if name.endswith("_windows_amd64.zip") and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "3.3.4"
+
+        if key == "cloudflared":
+            fallback = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/cloudflare/cloudflared/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "latest")).lstrip("v")
+                for asset in rel.get("assets") or []:
+                    if str(asset.get("name", "")) == "cloudflared-windows-amd64.exe" and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "latest"
+
+        if key == "kubectl":
+            ver = "v1.32.3"
+            try:
+                ver = cls._http_get_bytes("https://dl.k8s.io/release/stable.txt", timeout=8.0).decode("utf-8", errors="replace").strip() or ver
+            except Exception:
+                pass
+            return [f"https://dl.k8s.io/release/{ver}/bin/windows/amd64/kubectl.exe"], ver.lstrip("v")
+
+        if key == "helm":
+            fallback = "https://get.helm.sh/helm-v3.17.2-windows-amd64.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/helm/helm/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "v3.17.2"))
+                return [f"https://get.helm.sh/helm-{tag}-windows-amd64.zip", fallback], tag.lstrip("v")
+            except Exception:
+                pass
+            return [fallback], "3.17.2"
+
+        if key == "ngrok":
+            return ["https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip"], "3.x"
+
+        if key in ("frps", "frpc"):
+            fallback = "https://github.com/fatedier/frp/releases/download/v0.61.1/frp_0.61.1_windows_amd64.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/fatedier/frp/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "v0.61.1")).lstrip("v")
+                for asset in rel.get("assets") or []:
+                    name = str(asset.get("name", ""))
+                    if name.endswith("_windows_amd64.zip") and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "0.61.1"
+
+        if key == "ffmpeg":
+            return [
+                "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            ], "7.1"
+
+        if key == "grafana":
+            ver = "11.5.2"
+            return [f"https://dl.grafana.com/oss/release/grafana-{ver}.windows-amd64.zip"], ver
+
+        if key == "prometheus":
+            fallback = "https://github.com/prometheus/prometheus/releases/download/v3.2.1/prometheus-3.2.1.windows-amd64.zip"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/prometheus/prometheus/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "v3.2.1")).lstrip("v")
+                for asset in rel.get("assets") or []:
+                    name = str(asset.get("name", ""))
+                    if name.endswith(".windows-amd64.zip") and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "3.2.1"
+
+        if key == "minio":
+            return ["https://dl.min.io/server/minio/release/windows-amd64/minio.exe"], "latest"
+
+        if key == "gitea":
+            fallback = "https://github.com/go-gitea/gitea/releases/download/v1.23.5/gitea-1.23.5-windows-4.0-amd64.exe"
+            try:
+                rel = cls._http_get_json("https://api.github.com/repos/go-gitea/gitea/releases/latest", timeout=10.0)
+                tag = str(rel.get("tag_name", "v1.23.5")).lstrip("v")
+                for asset in rel.get("assets") or []:
+                    name = str(asset.get("name", ""))
+                    if name.endswith("-windows-4.0-amd64.exe") and asset.get("browser_download_url"):
+                        return [asset["browser_download_url"], fallback], tag
+            except Exception:
+                pass
+            return [fallback], "1.23.5"
+
         return [], ""
 
     @classmethod
@@ -1986,7 +2198,16 @@ class PackageManagerService:
             if os.path.isdir(svc_dir):
                 shutil.rmtree(svc_dir, ignore_errors=True)
 
-            cls._safe_extract_zip(downloaded_zip, svc_dir, task_id=task_id, progress_range=(70, 90))
+            if downloaded_zip.lower().endswith(".exe"):
+                os.makedirs(svc_dir, exist_ok=True)
+                exe_candidates = [b for b in spec.get("binaries", []) if b.lower().endswith(".exe")]
+                target_exe_name = exe_candidates[0] if exe_candidates else f"{key}.exe"
+                target_exe = os.path.join(svc_dir, target_exe_name)
+                cls._emit_log(task_id, f"Installing portable binary {target_exe_name} -> {svc_dir}")
+                shutil.copy2(downloaded_zip, target_exe)
+                cls._emit_progress(task_id, 90)
+            else:
+                cls._safe_extract_zip(downloaded_zip, svc_dir, task_id=task_id, progress_range=(70, 90))
 
             if preserved_data and os.path.isdir(preserved_data):
                 if os.path.isdir(data_sub):
@@ -1994,6 +2215,14 @@ class PackageManagerService:
                 shutil.move(preserved_data, data_sub)
 
             cls._post_install_win_portable(key, svc_dir, int(spec.get("default_port") or 0), task_id=task_id)
+
+            # Prepend newly installed portable runtime/tool dir to current process PATH so child tasks can immediately use it
+            extra_dirs = [svc_dir, os.path.join(svc_dir, "bin")]
+            cur_path = os.environ.get("PATH", "")
+            for ed in extra_dirs:
+                if os.path.isdir(ed) and ed not in cur_path:
+                    cur_path = f"{ed}{os.pathsep}{cur_path}"
+            os.environ["PATH"] = cur_path
 
             meta_path = os.path.join(svc_dir, ".crosspanel_meta.json")
             with open(meta_path, "w", encoding="utf-8") as mf:
@@ -2361,10 +2590,27 @@ class PackageManagerService:
             return {"success": False, "requires_terminal": False, "message": f"Native installer not available for {name} on {os_name}."}
 
         if spec.get("npm_global_pkg"):
-            npm_bin = cls.find_binary(["npm", "npm.cmd"])
+            npm_names = ["npm.cmd", "npm"] if os_name == "windows" else ["npm", "npm.cmd"]
+            npm_bin = cls.find_binary(npm_names, service_key="nodejs") or cls.find_binary(npm_names)
             if not npm_bin:
-                return {"success": False, "requires_terminal": False, "message": "Node.js / npm is required to install this package globally."}
-            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, task_id=task_id)
+                return {"success": False, "requires_terminal": False, "message": "Node.js / npm is required to install this package globally. Install Node.js from Application Library first."}
+            npm_pkg = spec["npm_global_pkg"]
+            if os_name == "windows":
+                npm_env = cls._windows_ps_env()
+                npm_dir = os.path.dirname(npm_bin)
+                if npm_dir and npm_dir not in npm_env.get("PATH", ""):
+                    npm_env["PATH"] = f"{npm_dir}{os.pathsep}{npm_env.get('PATH', '')}"
+                cls._emit_log(task_id, f"$ {npm_bin} install -g {npm_pkg}")
+                exec_res = await cls.run_exec([npm_bin, "install", "-g", npm_pkg], timeout=300.0, env=npm_env, task_id=task_id)
+                res = {
+                    "success": exec_res["success"],
+                    "requires_terminal": False,
+                    "command": install_cmd,
+                    "output": exec_res["stdout"] or exec_res["stderr"],
+                    "message": f"{spec['display_name']} installed globally via npm." if exec_res["success"] else (exec_res["stderr"] or exec_res["stdout"] or "npm global install failed."),
+                }
+            else:
+                res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, task_id=task_id)
             after = await cls.detect_package(key)
             res["installed"] = after["installed"] or res.get("success", False)
             res["version"] = after["version"]

@@ -271,7 +271,7 @@ export const aiApi = {
       output?: string;
       runtimes: AiRuntimesInfo;
       providers: AiProviderItem[];
-    }>(`/ai/runtimes/${runtime}/install`, undefined, { timeoutMs: 320000 }),
+    }>(`/ai/runtimes/${runtime}/install`, undefined, { timeoutMs: 1800000 }),
 
   uninstallRuntime: (runtime: "ollama" | "agy") =>
     apiClient.post<{

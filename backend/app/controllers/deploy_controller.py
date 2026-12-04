@@ -213,7 +213,7 @@ APP_CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
     "SQLite": {"slug": "sqlite", "native_kind": "os_package", "pkg_key": "sqlite", "docker_template": "sqlite", "default_port": 0},
     "Memcached": {"slug": "memcached", "native_kind": "os_package", "pkg_key": "memcached", "docker_template": "memcached", "default_port": 11211},
     "RabbitMQ": {"slug": "rabbitmq", "native_kind": "os_package", "pkg_key": "rabbitmq", "docker_template": "rabbitmq", "default_port": 15672},
-    "phpMyAdmin": {"slug": "phpmyadmin", "native_kind": "docker_only", "docker_template": "phpmyadmin", "default_port": 8081, "native_supported": False},
+    "phpMyAdmin": {"slug": "phpmyadmin", "native_kind": "db_tool", "tool_id": "phpmyadmin", "docker_template": "phpmyadmin", "default_port": 8888, "native_supported": True},
     "Git": {"slug": "git", "native_kind": "os_package", "pkg_key": "git", "docker_template": None, "default_port": 0},
     "Cloudflared": {"slug": "cloudflared", "native_kind": "os_package", "pkg_key": "cloudflared", "docker_template": "cloudflared", "default_port": 0},
     "PM2": {"slug": "pm2", "native_kind": "os_package", "pkg_key": "pm2", "docker_template": "pm2", "default_port": 9615},
@@ -620,6 +620,15 @@ def _apply_production_env(row: DeployedApp, prod_map: Dict[str, str]) -> None:
 
 def _sync_env_file(app_dir: str, work_dir: str, env_map: Dict[str, str]) -> None:
     write_project_env_files(app_dir, work_dir, format_env_text(env_map))
+
+
+def _detached_popen_kwargs() -> Dict[str, Any]:
+    if os.name == "nt":
+        flags = 0
+        for flag_name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+            flags |= getattr(subprocess, flag_name, 0)
+        return {"creationflags": flags, "stdin": subprocess.DEVNULL, "close_fds": True}
+    return {"start_new_session": True, "stdin": subprocess.DEVNULL}
 
 
 def _read_pid(app_dir: str) -> Optional[int]:
@@ -1903,6 +1912,17 @@ async def _detect_app_status(
         install_cmd = info.get("install_command") or ""
         uninstall_cmd = info.get("uninstall_command") or ""
         pkg_manager = info.get("manager") or native_kind
+    elif native_kind == "db_tool":
+        try:
+            from app.controllers.database_controller import _detect_tool
+
+            t_info = await _detect_tool(spec.get("tool_id") or slug)
+            native_installed = bool(t_info.get("native_installed"))
+            native_running = bool(t_info.get("native_running"))
+            native_version = "5.2" if native_installed else ""
+            pkg_manager = "native"
+        except Exception:
+            pass
     elif native_supported:
         app_dir = os.path.join(settings.PROJECTS_DIR, f"{slug}-native")
         marker = os.path.join(app_dir, ".crosspanel_manifest.json")
@@ -1957,7 +1977,13 @@ async def _detect_app_status(
     }
 
 
-async def _install_native_app(spec: Dict[str, Any], instance_name: str, port: int, version: str) -> Dict[str, Any]:
+async def _install_native_app(
+    spec: Dict[str, Any],
+    instance_name: str,
+    port: int,
+    version: str,
+    task_id: Optional[str] = None,
+) -> Dict[str, Any]:
     kind = spec["native_kind"]
     slug = spec["slug"]
 
@@ -1969,24 +1995,35 @@ async def _install_native_app(spec: Dict[str, Any], instance_name: str, port: in
         }
 
     if kind == "os_package":
-        return await PackageManagerService.install_package(spec["pkg_key"], version=version)
+        return await PackageManagerService.install_package(spec["pkg_key"], version=version, task_id=task_id)
+
+    if kind == "db_tool":
+        from types import SimpleNamespace
+        from app.controllers.database_controller import DbToolActionRequest, install_database_tool
+
+        tool_id = spec.get("tool_id") or slug
+        cli_admin = SimpleNamespace(id=0, username="cli", email="cli@localhost", role="superadmin", is_active=True)
+        TaskQueueManager.append_log(task_id, f"Installing {spec['name']} natively via database tool installer (port {port})...")
+        return await install_database_tool(tool_id, DbToolActionRequest(mode="native", port=port), _admin=cli_admin)
 
     app_dir = os.path.join(settings.PROJECTS_DIR, instance_name)
     os.makedirs(app_dir, exist_ok=True)
     log_file = os.path.join(app_dir, "runtime.log")
+    proc_env = dict(os.environ)
 
     if kind == "python_venv":
         venv_dir = os.path.join(app_dir, ".venv")
         py_bin = sys.executable
         if not os.path.isdir(venv_dir):
-            res = await PackageManagerService.run_exec([py_bin, "-m", "venv", venv_dir], timeout=120.0)
+            TaskQueueManager.append_log(task_id, f"Creating Python virtual environment in {venv_dir}...")
+            res = await PackageManagerService.run_exec([py_bin, "-m", "venv", venv_dir], timeout=120.0, task_id=task_id)
             if not res["success"]:
                 return {"success": False, "requires_terminal": False, "message": res["stderr"] or "Failed to create Python venv"}
-        pip_bin = os.path.join(venv_dir, "Scripts" if os.name == "nt" else "bin", "pip")
-        vpy_bin = os.path.join(venv_dir, "Scripts" if os.name == "nt" else "bin", "python")
+        vpy_bin = os.path.join(venv_dir, "Scripts" if os.name == "nt" else "bin", "python.exe" if os.name == "nt" else "python")
         pkgs = spec.get("packages", [])
         if pkgs:
-            pip_res = await PackageManagerService.run_exec([pip_bin, "install", "--quiet"] + pkgs, timeout=240.0)
+            TaskQueueManager.append_log(task_id, f"Installing Python packages: {', '.join(pkgs)}...")
+            pip_res = await PackageManagerService.run_exec([vpy_bin, "-m", "pip", "install"] + pkgs, timeout=240.0, task_id=task_id)
             if not pip_res["success"]:
                 return {"success": False, "requires_terminal": False, "message": pip_res["stderr"] or "pip install failed", "output": pip_res["stderr"]}
 
@@ -2000,28 +2037,40 @@ async def _install_native_app(spec: Dict[str, Any], instance_name: str, port: in
             start_cmd = [vpy_bin, "app.py"]
         else:
             if not os.path.isfile(os.path.join(app_dir, "manage.py")):
-                await PackageManagerService.run_exec([vpy_bin, "-m", "django", "startproject", "sitecore", "."], cwd=app_dir, timeout=60.0)
+                await PackageManagerService.run_exec([vpy_bin, "-m", "django", "startproject", "sitecore", "."], cwd=app_dir, timeout=60.0, task_id=task_id)
             start_cmd = [vpy_bin, "manage.py", "runserver", f"0.0.0.0:{port}"]
 
     elif kind == "node_project":
-        npm_bin = PackageManagerService.find_binary(["npm", "npm.cmd"])
+        npm_names = ["npm.cmd", "npm"] if os.name == "nt" else ["npm", "npm.cmd"]
+        node_names = ["node.exe", "node"] if os.name == "nt" else ["node", "node.exe"]
+        npm_bin = PackageManagerService.find_binary(npm_names, service_key="nodejs") or PackageManagerService.find_binary(npm_names)
         if not npm_bin:
             return {
                 "success": False,
                 "requires_terminal": False,
-                "message": "Node.js / npm is not installed on this host. Install Node.js first or use Docker mode.",
+                "message": "Node.js / npm is not installed on this host. Install Node.js from Application Library first or use Docker mode.",
             }
+        npm_dir = os.path.dirname(npm_bin)
+        if npm_dir and npm_dir not in proc_env.get("PATH", ""):
+            proc_env["PATH"] = f"{npm_dir}{os.pathsep}{proc_env.get('PATH', '')}"
         pkg_json = os.path.join(app_dir, "package.json")
         if not os.path.isfile(pkg_json):
             with open(pkg_json, "w", encoding="utf-8") as f:
                 json.dump({"name": instance_name, "version": "1.0.0", "private": True}, f, indent=2)
         npm_pkgs = spec.get("npm_packages", [])
         if npm_pkgs:
-            npm_res = await PackageManagerService.run_exec([npm_bin, "install", "--no-audit", "--no-fund"] + npm_pkgs, cwd=app_dir, timeout=240.0)
+            TaskQueueManager.append_log(task_id, f"Installing npm packages: {', '.join(npm_pkgs)}...")
+            npm_res = await PackageManagerService.run_exec(
+                [npm_bin, "install", "--no-audit", "--no-fund"] + npm_pkgs,
+                cwd=app_dir,
+                timeout=240.0,
+                env=proc_env,
+                task_id=task_id,
+            )
             if not npm_res["success"]:
                 return {"success": False, "requires_terminal": False, "message": npm_res["stderr"] or "npm install failed"}
 
-        node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        node_bin = PackageManagerService.find_binary(node_names, service_key="nodejs") or PackageManagerService.find_binary(node_names) or "node"
         with open(os.path.join(app_dir, "server.js"), "w", encoding="utf-8") as f:
             f.write(
                 f"const http = require('http');\n"
@@ -2034,34 +2083,67 @@ async def _install_native_app(spec: Dict[str, Any], instance_name: str, port: in
         zip_path = os.path.join(app_dir, "wordpress.zip")
         if not os.path.isfile(os.path.join(app_dir, "wp-config-sample.php")):
             try:
-                urllib.request.urlretrieve("https://wordpress.org/latest.zip", zip_path)
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    zf.extractall(app_dir)
-                wp_sub = os.path.join(app_dir, "wordpress")
-                if os.path.isdir(wp_sub):
-                    for item in os.listdir(wp_sub):
-                        shutil.move(os.path.join(wp_sub, item), os.path.join(app_dir, item))
-                    os.rmdir(wp_sub)
-                os.remove(zip_path)
+                await asyncio.to_thread(
+                    PackageManagerService._download_url_to_file,
+                    "https://wordpress.org/latest.zip",
+                    zip_path,
+                    30.0,
+                    task_id,
+                    (0, 70),
+                )
+                await asyncio.to_thread(
+                    PackageManagerService._safe_extract_zip,
+                    zip_path,
+                    app_dir,
+                    task_id,
+                    (70, 95),
+                )
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
             except Exception as e:
                 return {"success": False, "requires_terminal": False, "message": f"Failed to download WordPress: {e}"}
-        php_bin = PackageManagerService.find_binary(["php", "php.exe"])
-        start_cmd = [php_bin, "-S", f"0.0.0.0:{port}", "-t", app_dir] if php_bin else []
+        php_names = ["php.exe", "php"] if os.name == "nt" else ["php", "php.exe"]
+        php_bin = PackageManagerService.find_binary(php_names, service_key="php-fpm") or PackageManagerService.find_binary(php_names)
+        if php_bin:
+            php_dir = os.path.dirname(php_bin)
+            if php_dir and php_dir not in proc_env.get("PATH", ""):
+                proc_env["PATH"] = f"{php_dir}{os.pathsep}{proc_env.get('PATH', '')}"
+            php_ini = PackageManagerService.ensure_php_win_extensions(php_bin) if os.name == "nt" else None
+            start_cmd = [php_bin]
+            if php_ini and os.path.isfile(php_ini):
+                start_cmd.extend(["-c", php_ini])
+            start_cmd.extend(["-S", f"0.0.0.0:{port}", "-t", app_dir])
+        else:
+            start_cmd = []
 
     else:
         os.makedirs(app_dir, exist_ok=True)
         with open(os.path.join(app_dir, "index.php"), "w", encoding="utf-8") as f:
             f.write(f"<?php echo 'CrossPanel {spec['name']} Native Ready'; ?>\n")
-        php_bin = PackageManagerService.find_binary(["php", "php.exe"])
-        start_cmd = [php_bin, "-S", f"0.0.0.0:{port}", "-t", app_dir] if php_bin else []
+        php_names = ["php.exe", "php"] if os.name == "nt" else ["php", "php.exe"]
+        php_bin = PackageManagerService.find_binary(php_names, service_key="php-fpm") or PackageManagerService.find_binary(php_names)
+        if php_bin:
+            php_dir = os.path.dirname(php_bin)
+            if php_dir and php_dir not in proc_env.get("PATH", ""):
+                proc_env["PATH"] = f"{php_dir}{os.pathsep}{proc_env.get('PATH', '')}"
+            php_ini = PackageManagerService.ensure_php_win_extensions(php_bin) if os.name == "nt" else None
+            start_cmd = [php_bin]
+            if php_ini and os.path.isfile(php_ini):
+                start_cmd.extend(["-c", php_ini])
+            start_cmd.extend(["-S", f"0.0.0.0:{port}", "-t", app_dir])
+        else:
+            start_cmd = []
 
     with open(os.path.join(app_dir, ".crosspanel_manifest.json"), "w", encoding="utf-8") as f:
         json.dump({"name": spec["name"], "slug": slug, "version": version, "port": port, "start_cmd": start_cmd}, f, indent=2)
 
     if start_cmd:
         _kill_pid(app_dir)
-        out_fp = open(log_file, "ab")
-        proc = subprocess.Popen(start_cmd, cwd=app_dir, stdout=out_fp, stderr=out_fp, start_new_session=True)
+        TaskQueueManager.append_log(task_id, f"Starting {spec['name']} on port {port}...")
+        with open(log_file, "ab") as out_fp:
+            proc = subprocess.Popen(start_cmd, cwd=app_dir, env=proc_env, stdout=out_fp, stderr=out_fp, **_detached_popen_kwargs())
         with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
             f.write(str(proc.pid))
 
@@ -2438,9 +2520,13 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
     TaskQueueManager.append_log(task_id, f"Installing {spec['name']} on port {port} ({mode} mode)...")
 
     if mode == "native":
-        res = await _install_native_app(spec, instance_name, port, req.version or "latest")
+        try:
+            res = await _install_native_app(spec, instance_name, port, req.version or "latest", task_id=task_id)
+        except Exception as exc:
+            TaskQueueManager.append_log(task_id, f"[ERROR] {exc}")
+            TaskQueueManager.complete_task(task_id, success=False, message=str(exc))
+            raise
         if not res.get("success"):
-            TaskQueueManager.append_log(task_id, res.get("output") or res.get("message") or "")
             TaskQueueManager.complete_task(task_id, success=False, message=res.get("message") or "Native installation failed.")
             return {
                 "success": False,
@@ -2457,16 +2543,20 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
     else:
         tmpl = spec.get("docker_template")
         if not tmpl:
-            return {"success": False, "app_name": spec["name"], "mode": mode, "requires_terminal": False, "message": f"{spec['name']} cannot be installed as a Docker container here — install it in Native OS mode."}
+            msg = f"{spec['name']} cannot be installed as a Docker container here — install it in Native OS mode."
+            TaskQueueManager.complete_task(task_id, success=False, message=msg)
+            return {"success": False, "task_id": task_id, "app_name": spec["name"], "mode": mode, "requires_terminal": False, "message": msg}
         if tmpl in DockerService.TEMPLATES:
             res = await DockerService.deploy_template(instance_name, tmpl, port)
             compose_yaml = res.get("compose_yaml", "")
         else:
-            res = await DockerService.install_service_container(tmpl, req.version or "latest")
+            res = await DockerService.install_service_container(tmpl, req.version or "latest", task_id=task_id)
             compose_yaml = ""
         if not res.get("success"):
+            TaskQueueManager.complete_task(task_id, success=False, message=res.get("message") or "Docker installation failed.")
             return {
                 "success": False,
+                "task_id": task_id,
                 "app_name": spec["name"],
                 "mode": mode,
                 "requires_terminal": False,
@@ -3340,8 +3430,8 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                             )
                 if cmd:
                     runtime_log = os.path.join(app_dir, "runtime.log")
-                    out_fp = open(runtime_log, "wb")
-                    proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map, work_dir=work_dir), stdout=out_fp, stderr=out_fp, start_new_session=True)
+                    with open(runtime_log, "wb") as out_fp:
+                        proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map, work_dir=work_dir), stdout=out_fp, stderr=out_fp, **_detached_popen_kwargs())
                     with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
                         f.write(str(proc.pid))
                     await asyncio.sleep(0.7)

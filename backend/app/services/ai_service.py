@@ -654,43 +654,64 @@ async def set_setting_json(db: AsyncSession, key: str, value: Any, description: 
 def _find_ai_binary(names: List[str]) -> Optional[str]:
     home = os.path.expanduser("~")
     extra_dirs = [
+        os.path.join(settings.DATA_DIR, "services", "ollama"),
+        os.path.join(settings.DATA_DIR, "bin"),
         os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".antigravity", "bin"),
+        os.path.join(home, "AppData", "Local", "Programs", "Ollama"),
+        os.path.join(home, "AppData", "Local", "Programs", "antigravity-cli"),
+        os.path.join(home, "AppData", "Local", "antigravity-cli"),
         "/opt/homebrew/bin",
         "/usr/local/bin",
         "/usr/bin",
         "/Applications/Ollama.app/Contents/Resources",
-        os.path.join(home, "AppData", "Local", "Programs", "Ollama"),
-        os.path.join(home, "AppData", "Local", "antigravity-cli"),
-        os.path.join(settings.DATA_DIR, "bin"),
     ]
-    search_path = os.pathsep.join(extra_dirs + [os.environ.get("PATH", "")])
-    for name in names:
+    ordered_names = list(names)
+    if os.name == "nt":
+        ordered_names.sort(key=lambda n: 0 if n.lower().endswith((".exe", ".cmd", ".bat")) else 1)
+    search_path = os.pathsep.join([d for d in extra_dirs if d] + [os.environ.get("PATH", "")])
+    for name in ordered_names:
+        for d in extra_dirs:
+            cand = os.path.join(d, name)
+            if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return cand
         hit = shutil.which(name, path=search_path)
         if hit:
             return hit
-        for d in extra_dirs:
-            cand = os.path.join(d, name)
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
     return None
 
 
 def _run_cmd_sync(cmd: List[str], timeout: int = 20, cwd: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     merged_env = dict(os.environ)
     home = os.path.expanduser("~")
-    local_bin = os.path.join(home, ".local", "bin")
-    merged_env["PATH"] = f"{local_bin}:/opt/homebrew/bin:/usr/local/bin:{merged_env.get('PATH', '')}"
+    extra_paths = [
+        os.path.join(settings.DATA_DIR, "services", "ollama"),
+        os.path.join(home, ".local", "bin"),
+    ]
+    if os.name != "nt":
+        extra_paths.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    else:
+        extra_paths.extend([
+            os.path.join(home, "AppData", "Local", "Programs", "Ollama"),
+            os.path.join(home, "AppData", "Local", "antigravity-cli"),
+        ])
+    merged_env["PATH"] = os.pathsep.join(extra_paths + [merged_env.get("PATH", "")])
     merged_env["NO_COLOR"] = "1"
     if env:
         merged_env.update(env)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env=merged_env,
+            creationflags=creationflags,
         )
         return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
     except subprocess.TimeoutExpired:
@@ -700,17 +721,44 @@ def _run_cmd_sync(cmd: List[str], timeout: int = 20, cwd: Optional[str] = None, 
 
 
 async def _run_shell_streamed(cmd: str, task_id: Optional[str] = None, timeout: float = 300.0) -> Tuple[int, str]:
+    from app.services.package_manager import PackageManagerService
+
     home = os.path.expanduser("~")
     env = dict(os.environ)
-    env["PATH"] = f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    extra_paths = [
+        os.path.join(settings.DATA_DIR, "services", "ollama"),
+        os.path.join(home, ".local", "bin"),
+    ]
+    if os.name != "nt":
+        extra_paths.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    else:
+        extra_paths.extend([
+            os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps"),
+            os.path.join(home, "AppData", "Local", "Programs", "Ollama"),
+            os.path.join(home, "AppData", "Local", "antigravity-cli"),
+        ])
+    env["PATH"] = os.pathsep.join(extra_paths + [env.get("PATH", "")])
     env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
     env["HOMEBREW_NO_ENV_HINTS"] = "1"
-    proc = await asyncio.create_subprocess_shell(
-        cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        env=env,
-    )
+    try:
+        proc = await asyncio.create_subprocess_shell(
+            cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=env,
+        )
+    except NotImplementedError:
+        rc, out, err = await asyncio.to_thread(
+            PackageManagerService._run_subprocess_sync_stream,
+            cmd,
+            shell=True,
+            env=env,
+            timeout=timeout,
+            task_id=task_id,
+        )
+        combined = "\n".join(p for p in (out, err) if p).strip()
+        return rc, "\n".join(combined.splitlines()[-80:])
+
     lines: List[str] = []
 
     async def _reader() -> None:
@@ -962,16 +1010,64 @@ class AiRuntimeManager:
         append_panel_log("Panel", "ai/runtime", f"Starting installation of {key} on {os_name}", "Info")
 
         if key == "ollama":
-            if os_name == "darwin":
+            if os_name == "windows":
+                from app.services.package_manager import PackageManagerService
+
+                cmd = "portable install ollama (Windows ZIP)"
+                output = ""
+                rc = 1
+                ollama_dir = os.path.join(settings.DATA_DIR, "services", "ollama")
+                dl_zip = os.path.join(settings.DATA_DIR, "downloads", "ollama", "ollama-windows-amd64.zip")
+                zip_url = "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+
+                def _install_ollama_portable() -> Tuple[int, str]:
+                    TaskQueueManager.append_log(task_id, "Downloading portable Ollama for Windows (no admin/winget required)...")
+                    PackageManagerService._download_url_to_file(
+                        zip_url,
+                        dl_zip,
+                        timeout=30.0,
+                        task_id=task_id,
+                        progress_range=(0, 75),
+                    )
+                    if os.path.isdir(ollama_dir):
+                        shutil.rmtree(ollama_dir, ignore_errors=True)
+                    PackageManagerService._safe_extract_zip(
+                        dl_zip,
+                        ollama_dir,
+                        task_id=task_id,
+                        progress_range=(75, 95),
+                    )
+                    if os.path.isfile(os.path.join(ollama_dir, "ollama.exe")):
+                        return 0, f"Installed portable Ollama -> {os.path.join(ollama_dir, 'ollama.exe')}"
+                    return 1, "ollama.exe not found after extraction"
+
+                try:
+                    rc, output = await asyncio.to_thread(_install_ollama_portable)
+                except Exception as exc:
+                    TaskQueueManager.append_log(task_id, f"[WARN] Portable ZIP install failed ({exc}); falling back to winget...")
+                    winget = PackageManagerService._find_winget()
+                    if winget:
+                        cmd = f'"{winget}" install --id Ollama.Ollama -e --accept-source-agreements --accept-package-agreements --silent'
+                        TaskQueueManager.append_log(task_id, f"$ {cmd}")
+                        rc, output = await _run_shell_streamed(cmd, task_id=task_id, timeout=360.0)
+                    else:
+                        output = str(exc)
+
+                if rc == 0 or _find_ai_binary(["ollama.exe", "ollama"]):
+                    TaskQueueManager.append_log(task_id, "Starting Ollama daemon on port 11434...")
+                    await cls.control_ollama("start")
+            elif os_name == "darwin":
                 brew = _find_ai_binary(["brew"])
                 if brew:
                     cmd = f'"{brew}" install ollama && ("{brew}" services start ollama 2>/dev/null || true)'
                 else:
                     cmd = "curl -fsSL https://ollama.com/install.sh | sh"
-            elif os_name == "linux":
-                cmd = "curl -fsSL https://ollama.com/install.sh | sh"
+                TaskQueueManager.append_log(task_id, f"$ {cmd}")
+                rc, output = await _run_shell_streamed(cmd, task_id=task_id, timeout=300.0)
             else:
-                cmd = "winget install --id Ollama.Ollama -e --accept-source-agreements --accept-package-agreements"
+                cmd = "curl -fsSL https://ollama.com/install.sh | sh"
+                TaskQueueManager.append_log(task_id, f"$ {cmd}")
+                rc, output = await _run_shell_streamed(cmd, task_id=task_id, timeout=300.0)
         else:
             # agy
             if os_name == "windows":
@@ -984,9 +1080,9 @@ class AiRuntimeManager:
                 )
             else:
                 cmd = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+            TaskQueueManager.append_log(task_id, f"$ {cmd}")
+            rc, output = await _run_shell_streamed(cmd, task_id=task_id, timeout=300.0)
 
-        TaskQueueManager.append_log(task_id, f"$ {cmd}")
-        rc, output = await _run_shell_streamed(cmd, task_id=task_id, timeout=300.0)
         runtimes = await cls.detect_all()
         installed = bool(runtimes[key]["installed"])
         success = rc == 0 or installed
@@ -1034,11 +1130,19 @@ class AiRuntimeManager:
                     "rm -f /etc/systemd/system/ollama.service /usr/local/bin/ollama ~/.local/bin/ollama 2>/dev/null || true"
                 )
             else:
-                cmd = "winget uninstall --id Ollama.Ollama -e --silent"
+                await cls.control_ollama("stop")
+                ollama_dir = os.path.join(settings.DATA_DIR, "services", "ollama")
+                if os.path.isdir(ollama_dir):
+                    shutil.rmtree(ollama_dir, ignore_errors=True)
+                    TaskQueueManager.append_log(task_id, f"Removed portable Ollama directory: {ollama_dir}")
+                from app.services.package_manager import PackageManagerService
+
+                winget = PackageManagerService._find_winget()
+                cmd = f'"{winget}" uninstall --id Ollama.Ollama -e --silent' if winget else "portable uninstall ollama"
         else:
             # agy
             if os_name == "windows":
-                cmd = 'powershell -NoProfile -Command "Remove-Item -Force -Recurse -ErrorAction SilentlyContinue $env:USERPROFILE\\.local\\bin\\agy.exe, $env:LOCALAPPDATA\\antigravity-cli"'
+                cmd = 'powershell -NoProfile -Command "Remove-Item -Force -Recurse -ErrorAction SilentlyContinue $env:USERPROFILE\\.local\\bin\\agy.exe, $env:USERPROFILE\\.antigravity\\bin\\agy.exe, $env:LOCALAPPDATA\\antigravity-cli, $env:LOCALAPPDATA\\Programs\\antigravity-cli"'
             else:
                 brew = _find_ai_binary(["brew"])
                 parts = []
@@ -1048,8 +1152,11 @@ class AiRuntimeManager:
                 parts.append("rm -rf ~/.local/share/antigravity-cli 2>/dev/null || true")
                 cmd = " ; ".join(parts)
 
-        TaskQueueManager.append_log(task_id, f"$ {cmd}")
-        rc, output = await _run_shell_streamed(cmd, task_id=task_id, timeout=180.0)
+        if cmd == "portable uninstall ollama":
+            rc, output = 0, "Portable Ollama removed."
+        else:
+            TaskQueueManager.append_log(task_id, f"$ {cmd}")
+            rc, output = await _run_shell_streamed(cmd, task_id=task_id, timeout=180.0)
         runtimes = await cls.detect_all()
         still_installed = bool(runtimes[key]["installed"])
         success = not still_installed
@@ -1106,10 +1213,21 @@ class AiRuntimeManager:
                         start_new_session=True,
                     )
             else:
-                subprocess.Popen([binary, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                flags = 0
+                for flag_name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+                    flags |= getattr(subprocess, flag_name, 0)
+                subprocess.Popen(
+                    [binary, "serve"],
+                    cwd=os.path.dirname(binary),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    close_fds=True,
+                )
 
             # Wait briefly for API to listen
-            for _ in range(8):
+            for _ in range(10):
                 await asyncio.sleep(0.5)
                 info = await cls.detect_ollama(base_url)
                 if info["running"]:
@@ -1130,7 +1248,22 @@ class AiRuntimeManager:
             elif os_name == "linux":
                 await _run_shell_streamed("systemctl stop ollama 2>/dev/null || pkill -f 'ollama serve' 2>/dev/null || true", timeout=10.0)
             else:
-                await _run_shell_streamed("taskkill /F /IM ollama.exe 2>nul || true", timeout=10.0)
+                try:
+                    import psutil
+
+                    for proc in psutil.process_iter(["name"]):
+                        pname = (proc.info.get("name") or "").lower()
+                        if pname in ("ollama.exe", "ollama app.exe"):
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=2.0)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                except Exception:
+                                    pass
+                except Exception:
+                    await asyncio.to_thread(_run_cmd_sync, ["taskkill", "/F", "/IM", "ollama.exe", "/T"], 10)
             await asyncio.sleep(0.6)
             info = await cls.detect_ollama(base_url)
             return {
@@ -1158,6 +1291,7 @@ class AiRuntimeManager:
                             msg = body.decode("utf-8", errors="replace")[:300]
                             return {"success": False, "message": f"Ollama pull failed ({resp.status_code}): {msg}"}
                         last_status = ""
+                        last_pct_log_ts = 0.0
                         async for line in resp.aiter_lines():
                             if not line.strip():
                                 continue
@@ -1170,10 +1304,18 @@ class AiRuntimeManager:
                             status = str(evt.get("status") or "")
                             total = evt.get("total") or 0
                             completed = evt.get("completed") or 0
+                            now_ts = time.monotonic()
                             if total > 0:
                                 pct = min(99, int((completed / total) * 100))
                                 TaskQueueManager.set_progress(task_id, pct)
-                            if status and status != last_status:
+                                if (now_ts - last_pct_log_ts) >= 1.5 or status != last_status:
+                                    TaskQueueManager.append_log(
+                                        task_id,
+                                        f"{status}: {completed / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({pct}%)",
+                                    )
+                                    last_pct_log_ts = now_ts
+                                    last_status = status
+                            elif status and status != last_status:
                                 TaskQueueManager.append_log(task_id, status)
                                 last_status = status
                 TaskQueueManager.set_progress(task_id, 100)
