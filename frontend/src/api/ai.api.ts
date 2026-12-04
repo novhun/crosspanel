@@ -132,6 +132,7 @@ export interface AiSkillItem {
   category: string;
   description: string;
   instructions: string;
+  starter_prompt?: string;
   enabled: boolean;
   builtin: boolean;
 }
@@ -150,6 +151,8 @@ export interface AiChatOpsChannel {
   id: string;
   type: string;
   name: string;
+  description?: string;
+  configured?: boolean;
   enabled: boolean;
   display_name: string;
   has_bot_token: boolean;
@@ -163,6 +166,17 @@ export interface AiChatOpsChannel {
   last_status: string;
   last_message: string;
   last_tested_at: string | null;
+}
+
+export interface AiChatOpsHistoryEntry {
+  id: string;
+  timestamp: string;
+  channel_id: string;
+  channel_name: string;
+  status: "sent" | "failed";
+  message_preview: string;
+  detail: string;
+  latency_ms: number;
 }
 
 export interface AiUsageSummary {
@@ -223,6 +237,7 @@ export interface AiOverviewResponse {
   skills: AiSkillItem[];
   tools: AiServerToolSpec[];
   chatops: AiChatOpsChannel[];
+  chatops_history?: AiChatOpsHistoryEntry[];
   usage: AiUsageSummary;
   settings: AiWorkspaceSettings;
 }
@@ -390,16 +405,31 @@ export const aiApi = {
     }>("/ai/tools/execute", { tool, args, confirm }, { timeoutMs: 90000 }),
 
   // Skills
-  createSkill: (payload: { name: string; category: string; description: string; instructions: string; enabled?: boolean }) =>
-    apiClient.post<{ success: boolean; skill: AiSkillItem; skills: AiSkillItem[] }>("/ai/skills", payload),
+  createSkill: (payload: {
+    name: string;
+    category: string;
+    description: string;
+    instructions: string;
+    starter_prompt?: string;
+    enabled?: boolean;
+  }) => apiClient.post<{ success: boolean; skill: AiSkillItem; skills: AiSkillItem[] }>("/ai/skills", payload),
 
   updateSkill: (
     skillId: string,
-    payload: Partial<{ name: string; category: string; description: string; instructions: string; enabled: boolean }>,
+    payload: Partial<{
+      name: string;
+      category: string;
+      description: string;
+      instructions: string;
+      starter_prompt: string;
+      enabled: boolean;
+    }>,
   ) => apiClient.put<{ success: boolean; skill: AiSkillItem; skills: AiSkillItem[] }>(`/ai/skills/${skillId}`, payload),
 
   deleteSkill: (skillId: string) =>
     apiClient.delete<{ success: boolean; skills: AiSkillItem[] }>(`/ai/skills/${skillId}`),
+
+  resetSkills: () => apiClient.post<{ success: boolean; skills: AiSkillItem[] }>("/ai/skills/reset"),
 
   // ChatOps
   saveChatOpsChannel: (
@@ -412,19 +442,59 @@ export const aiApi = {
       webhook_url?: string;
       secret?: string;
       read_only?: boolean;
+      clear_credentials?: boolean;
+      test_on_save?: boolean;
     },
-  ) => apiClient.put<{ success: boolean; channel: AiChatOpsChannel; channels: AiChatOpsChannel[] }>(`/ai/chatops/${channelId}`, payload),
+  ) =>
+    apiClient.put<{
+      success: boolean;
+      channel: AiChatOpsChannel;
+      test?: { success: boolean; message: string; latency_ms?: number } | null;
+      channels: AiChatOpsChannel[];
+      history?: AiChatOpsHistoryEntry[];
+    }>(`/ai/chatops/${channelId}`, payload),
+
+  verifyTelegramBot: (bot_token?: string) =>
+    apiClient.post<{
+      success: boolean;
+      bot_username?: string;
+      bot_name?: string;
+      chats: Array<{ chat_id: string; label: string; type: string }>;
+      message: string;
+    }>("/ai/chatops/telegram/verify", { bot_token: bot_token ?? "" }),
 
   testChatOpsChannel: (channelId: string, message?: string) =>
-    apiClient.post<{ success: boolean; channel: string; message: string; channels: AiChatOpsChannel[] }>(
-      `/ai/chatops/${channelId}/test`,
-      { message },
-    ),
+    apiClient.post<{
+      success: boolean;
+      channel: string;
+      latency_ms?: number;
+      message: string;
+      channels: AiChatOpsChannel[];
+      history?: AiChatOpsHistoryEntry[];
+    }>(`/ai/chatops/${channelId}/test`, { message }),
 
   sendChatOpsSummary: (channelId: string) =>
-    apiClient.post<{ success: boolean; channel: string; message: string; summary?: string; channels: AiChatOpsChannel[] }>(
-      `/ai/chatops/${channelId}/summary`,
-    ),
+    apiClient.post<{
+      success: boolean;
+      channel: string;
+      latency_ms?: number;
+      message: string;
+      summary?: string;
+      channels: AiChatOpsChannel[];
+      history?: AiChatOpsHistoryEntry[];
+    }>(`/ai/chatops/${channelId}/summary`),
+
+  broadcastChatOps: (message: string, channel_ids?: string[]) =>
+    apiClient.post<{
+      success: boolean;
+      sent: number;
+      total: number;
+      message: string;
+      channels: AiChatOpsChannel[];
+      history?: AiChatOpsHistoryEntry[];
+    }>("/ai/chatops/broadcast", { message, ...(channel_ids ? { channel_ids } : {}) }),
+
+  clearChatOpsHistory: () => apiClient.delete<{ success: boolean; history: AiChatOpsHistoryEntry[] }>("/ai/chatops/history"),
 
   // Usage & Settings
   resetUsage: () => apiClient.delete<{ success: boolean; usage: AiUsageSummary }>("/ai/usage"),

@@ -43,7 +43,7 @@ from app.services.task_queue import TaskQueueManager
 AI_PROVIDER_PRESETS: List[Dict[str, Any]] = [
     {
         "id": "ollama",
-        "name": "Ollama (Local)",
+        "name": "Ollama",
         "category": "local",
         "protocol": "ollama",
         "description": "Run open-source LLMs locally (Llama 3.2, Qwen 2.5 Coder, DeepSeek R1, Gemma 3, Mistral) with zero API cost.",
@@ -63,7 +63,7 @@ AI_PROVIDER_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "agy",
-        "name": "Antigravity CLI (agy)",
+        "name": "Antigravity",
         "category": "local",
         "protocol": "agy",
         "description": "Google Antigravity agentic CLI runtime installed on this host. Runs prompts via `agy --print`.",
@@ -81,7 +81,7 @@ AI_PROVIDER_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "openai",
-        "name": "OpenAI (ChatGPT)",
+        "name": "ChatGPT",
         "category": "cloud",
         "protocol": "openai",
         "description": "Official OpenAI API supporting GPT-4o, GPT-4.1, o3-mini, and o4-mini models.",
@@ -101,7 +101,7 @@ AI_PROVIDER_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "anthropic",
-        "name": "Anthropic (Claude)",
+        "name": "Claude AI",
         "category": "cloud",
         "protocol": "anthropic",
         "description": "Official Anthropic Messages API supporting Claude Sonnet 4, Claude Opus 4, and Claude 3.5 Haiku.",
@@ -290,6 +290,7 @@ DEFAULT_AI_SKILLS: List[Dict[str, Any]] = [
         "category": "Diagnostics",
         "description": "Diagnose high CPU/RAM load, slow services, disk saturation, and broken reverse proxies using live system telemetry.",
         "instructions": "Prioritize inspecting live CPU/RAM/disk usage, top processes, running services, and recent panel logs. Provide root-cause analysis and exact safe remediation commands.",
+        "starter_prompt": "Run a full server health check (CPU, RAM, disk, top processes, and panel logs) and flag any bottlenecks.",
         "enabled": True,
         "builtin": True,
     },
@@ -299,6 +300,7 @@ DEFAULT_AI_SKILLS: List[Dict[str, Any]] = [
         "category": "Website",
         "description": "Resolve 403/404/500/502/503 errors, reverse proxy misconfigurations, DNS mismatches, and SSL certificate renewals.",
         "instructions": "Inspect active websites, upstream target ports, proxy headers, SSL certificate expiry, and DNS records before suggesting Nginx/Apache configuration changes.",
+        "starter_prompt": "Audit my configured websites, reverse proxies, and SSL certificates for misconfigurations or upcoming expirations.",
         "enabled": True,
         "builtin": True,
     },
@@ -308,6 +310,7 @@ DEFAULT_AI_SKILLS: List[Dict[str, Any]] = [
         "category": "Database",
         "description": "Review MariaDB/MySQL/PostgreSQL/Redis instances, backup schedules, slow queries, and safe schema changes.",
         "instructions": "Always recommend creating a fresh backup before any DDL or destructive SQL operation. Inspect existing databases and recent backups first.",
+        "starter_prompt": "Inspect all managed databases and recent backups, and recommend a safe backup & maintenance checklist.",
         "enabled": False,
         "builtin": True,
     },
@@ -317,6 +320,7 @@ DEFAULT_AI_SKILLS: List[Dict[str, Any]] = [
         "category": "Containers",
         "description": "Debug crashing containers, Docker Compose stacks, port conflicts, tunnel exposure, and CI/CD rollouts.",
         "instructions": "Check running/exited containers, port bindings, tunnels, and deployment logs. Prefer non-destructive restarts and health checks.",
+        "starter_prompt": "Inspect my Docker containers and port bindings, and identify any stopped, unhealthy, or conflicting containers.",
         "enabled": False,
         "builtin": True,
     },
@@ -326,6 +330,117 @@ DEFAULT_AI_SKILLS: List[Dict[str, Any]] = [
         "category": "Security",
         "description": "Audit exposed ports, firewall rules, WAF policies, SSH hardening, and TLS posture without locking out admin access.",
         "instructions": "Never recommend firewall rules that could lock out SSH or panel access. Highlight high-risk findings first with concrete hardening steps.",
+        "starter_prompt": "Perform a security baseline & firewall audit on this server and rank findings by severity.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "perf-tuner",
+        "name": "Linux & macOS Performance Tuner",
+        "category": "Diagnostics",
+        "description": "Optimize kernel limits, file descriptors, memory pressure, swap usage, and worker concurrency for production workloads.",
+        "instructions": "Analyze CPU core count, RAM utilization, load average, and active processes. Recommend conservative, reversible tuning parameters tailored to the detected OS.",
+        "starter_prompt": "Analyze my host CPU/RAM profile and suggest optimal Nginx, database, and OS concurrency tuning.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "log-root-cause",
+        "name": "Log & Incident Root-Cause Analyst",
+        "category": "Diagnostics",
+        "description": "Correlate panel logs, HTTP status spikes, stack traces, and service crashes into a concise incident timeline.",
+        "instructions": "Inspect recent panel and service logs, group recurring error signatures, separate symptoms from root causes, and output a clear timeline with verification steps.",
+        "starter_prompt": "Analyze recent CrossPanel logs and summarize any errors, warnings, or recurring failure patterns.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "wordpress-php-ops",
+        "name": "WordPress & PHP-FPM Specialist",
+        "category": "Website",
+        "description": "Troubleshoot WordPress white screens, PHP-FPM pool exhaustion, WP-CLI automation, caching, and plugin conflicts.",
+        "instructions": "Check PHP-FPM status, website root paths, memory_limit/max_execution_time, OPcache, and safe non-destructive WP-CLI diagnostic commands before suggesting edits.",
+        "starter_prompt": "Review my web/PHP stack and give a checklist for hardening and speeding up WordPress & PHP-FPM sites.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "node-frontend-ops",
+        "name": "Node.js, Bun & SSR App Ops",
+        "category": "Website",
+        "description": "Debug Next.js, Vite, Express, FastAPI, PM2, and reverse-proxied app deployments including WebSocket upgrades.",
+        "instructions": "Verify upstream app ports, reverse proxy WebSocket headers (Upgrade/Connection), environment variables, and process manager stability.",
+        "starter_prompt": "Check my proxy projects and explain how to fix WebSocket, CORS, or 502 upstream issues cleanly.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "sql-query-optimizer",
+        "name": "SQL Query & Index Optimizer",
+        "category": "Database",
+        "description": "Rewrite slow SELECT/JOIN queries, design composite indexes, and size InnoDB/PostgreSQL connection pools safely.",
+        "instructions": "Explain query execution plans (EXPLAIN), recommend covering/composite indexes with exact CREATE INDEX statements, and warn about table locks on large tables.",
+        "starter_prompt": "Help me optimize a slow SQL query and design the right indexes without locking production tables.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "k8s-terraform-infra",
+        "name": "Kubernetes & Terraform Architect",
+        "category": "Containers",
+        "description": "Author and review Kubernetes manifests, Helm values, rollout debugging, and safe Terraform plan/apply workflows.",
+        "instructions": "Always validate manifests and run dry-run/plan before apply. Include readiness/liveness probes, resource requests/limits, and rollback strategies.",
+        "starter_prompt": "Review my container workload and generate a production-ready Kubernetes Deployment or Terraform plan checklist.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "dns-ssl-architect",
+        "name": "DNS & SSL/TLS Architecture Expert",
+        "category": "Security",
+        "description": "Configure A/AAAA/CNAME/MX/TXT/SPF/DKIM/DMARC records, Cloudflare proxy modes, and automated Let's Encrypt renewals.",
+        "instructions": "Compare local DNS records, public IP, and SSL certificate expiry dates. Spot DNS propagation conflicts, proxied CNAME pitfalls, and HTTP-01 vs DNS-01 challenges.",
+        "starter_prompt": "Check my DNS records, public IP, and SSL certificates for any mismatches or renewal risks.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "tunnel-proxy-architect",
+        "name": "Tunnel & Remote Access Specialist",
+        "category": "Networking",
+        "description": "Configure and troubleshoot Cloudflare Named Tunnels, Ngrok endpoints, and FRP (frps/frpc) NAT traversal.",
+        "instructions": "Inspect active CrossPanel tunnels, local target ports, and remote domains. Verify whether local services are listening before diagnosing tunnel errors.",
+        "starter_prompt": "Inspect my configured Cloudflare, Ngrok, and FRP tunnels and check if all target ports are healthy.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "cron-backup-dr",
+        "name": "Cron, Backup & Disaster Recovery Planner",
+        "category": "Automation",
+        "description": "Design automated cron backup schedules, retention policies, off-site sync, and tested restore procedures.",
+        "instructions": "Audit existing cron tasks and database backups. Recommend clean cron expressions with lock files, logging, and automated retention cleanup.",
+        "starter_prompt": "Audit my cron jobs and database backups and suggest a reliable 3-2-1 backup & recovery schedule.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "cicd-git-release",
+        "name": "CI/CD, Git & Ansible Automation",
+        "category": "Automation",
+        "description": "Build idempotent Ansible playbooks, Jenkins pipelines, Git push-to-deploy webhooks, and zero-downtime rollbacks.",
+        "instructions": "Ensure all automation scripts and Ansible tasks are idempotent, never hardcode secrets, and include pre-deploy health checks and rollback hooks.",
+        "starter_prompt": "Help me design a zero-downtime Git deploy pipeline or idempotent Ansible playbook for my server.",
+        "enabled": False,
+        "builtin": True,
+    },
+    {
+        "id": "chatops-incident-comms",
+        "name": "ChatOps & Incident Alerting Strategist",
+        "category": "Automation",
+        "description": "Format concise, high-signal operational summaries and incident alerts for Telegram, Discord, Slack, and Teams.",
+        "instructions": "Produce crisp, scannable incident or status updates with severity, affected services, key metrics, root cause, and next actions suitable for ChatOps channels.",
+        "starter_prompt": "Generate a concise live server status report formatted cleanly for our ChatOps team channel.",
         "enabled": False,
         "builtin": True,
     },
@@ -336,6 +451,7 @@ DEFAULT_CHATOPS_CHANNELS: List[Dict[str, Any]] = [
         "id": "telegram",
         "type": "telegram",
         "name": "Telegram",
+        "description": "Send alerts & live server reports via Telegram Bot API.",
         "enabled": False,
         "display_name": "",
         "bot_token": "",
@@ -351,6 +467,7 @@ DEFAULT_CHATOPS_CHANNELS: List[Dict[str, Any]] = [
         "id": "discord",
         "type": "discord",
         "name": "Discord",
+        "description": "Post rich operational messages to a Discord channel webhook.",
         "enabled": False,
         "display_name": "",
         "bot_token": "",
@@ -366,6 +483,39 @@ DEFAULT_CHATOPS_CHANNELS: List[Dict[str, Any]] = [
         "id": "slack",
         "type": "slack",
         "name": "Slack",
+        "description": "Deliver server summaries and notifications via Slack Incoming Webhook.",
+        "enabled": False,
+        "display_name": "",
+        "bot_token": "",
+        "chat_id": "",
+        "webhook_url": "",
+        "secret": "",
+        "read_only": True,
+        "last_status": "not_configured",
+        "last_message": "",
+        "last_tested_at": None,
+    },
+    {
+        "id": "teams",
+        "type": "teams",
+        "name": "Microsoft Teams",
+        "description": "Send incident reports to Microsoft Teams Workflows / Incoming Webhook.",
+        "enabled": False,
+        "display_name": "",
+        "bot_token": "",
+        "chat_id": "",
+        "webhook_url": "",
+        "secret": "",
+        "read_only": True,
+        "last_status": "not_configured",
+        "last_message": "",
+        "last_tested_at": None,
+    },
+    {
+        "id": "lark",
+        "type": "lark",
+        "name": "Lark / Feishu",
+        "description": "Notify ops groups via Lark or Feishu Custom Bot Webhook.",
         "enabled": False,
         "display_name": "",
         "bot_token": "",
@@ -381,6 +531,7 @@ DEFAULT_CHATOPS_CHANNELS: List[Dict[str, Any]] = [
         "id": "webhook",
         "type": "webhook",
         "name": "Custom Webhook",
+        "description": "POST structured JSON payloads with optional X-CrossPanel-Secret header.",
         "enabled": False,
         "display_name": "",
         "bot_token": "",
@@ -2070,6 +2221,48 @@ class AiServerTools:
 
 class AiChatOpsService:
     SETTINGS_KEY = "ai_chatops_channels"
+    HISTORY_KEY = "ai_chatops_history"
+
+    @staticmethod
+    def _clean_telegram_token(token: str) -> str:
+        t = (token or "").strip()
+        if t.lower().startswith("bot") and ":" in t and not t[:3].isdigit():
+            t = t[3:].strip()
+        return t
+
+    @classmethod
+    async def list_history(cls, db: AsyncSession) -> List[Dict[str, Any]]:
+        rows = await get_setting_json(db, cls.HISTORY_KEY, [])
+        return rows if isinstance(rows, list) else []
+
+    @classmethod
+    async def clear_history(cls, db: AsyncSession) -> None:
+        await set_setting_json(db, cls.HISTORY_KEY, [], "CrossPanel AI ChatOps delivery history")
+
+    @classmethod
+    async def _append_history(
+        cls,
+        db: AsyncSession,
+        channel_id: str,
+        channel_name: str,
+        ok: bool,
+        message: str,
+        detail: str,
+        latency_ms: int,
+    ) -> None:
+        history = await cls.list_history(db)
+        entry = {
+            "id": f"{int(time.time() * 1000)}-{channel_id}",
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "channel_id": channel_id,
+            "channel_name": channel_name,
+            "status": "sent" if ok else "failed",
+            "message_preview": (message or "").strip()[:160],
+            "detail": (detail or "")[:240],
+            "latency_ms": latency_ms,
+        }
+        history.insert(0, entry)
+        await set_setting_json(db, cls.HISTORY_KEY, history[:40], "CrossPanel AI ChatOps delivery history")
 
     @classmethod
     async def list_channels(cls, db: AsyncSession, mask: bool = True) -> List[Dict[str, Any]]:
@@ -2078,9 +2271,16 @@ class AiChatOpsService:
         merged = []
         for default_c in DEFAULT_CHATOPS_CHANNELS:
             row = {**default_c, **by_id.get(default_c["id"], {})}
+            row["description"] = default_c.get("description", row.get("description", ""))
+            configured = (
+                bool((row.get("bot_token") or "").strip() and (row.get("chat_id") or "").strip())
+                if row["id"] == "telegram"
+                else bool((row.get("webhook_url") or "").strip())
+            )
             if mask:
                 row = {
                     **row,
+                    "configured": configured,
                     "has_bot_token": bool((row.get("bot_token") or "").strip()),
                     "bot_token_masked": mask_secret(row.get("bot_token") or ""),
                     "bot_token": "",
@@ -2090,6 +2290,8 @@ class AiChatOpsService:
                     "has_secret": bool((row.get("secret") or "").strip()),
                     "secret": "",
                 }
+            else:
+                row["configured"] = configured
             merged.append(row)
         return merged
 
@@ -2104,25 +2306,125 @@ class AiChatOpsService:
             raise ValueError(f"Unknown ChatOps channel '{channel_id}'.")
 
         target = by_id[channel_id]
-        for field in ("enabled", "display_name", "chat_id", "read_only"):
+        creds_changed = False
+
+        if payload.get("clear_credentials"):
+            target["bot_token"] = ""
+            target["chat_id"] = ""
+            target["webhook_url"] = ""
+            target["secret"] = ""
+            target["enabled"] = False
+            target["last_status"] = "not_configured"
+            target["last_message"] = "Credentials cleared."
+            target["last_tested_at"] = None
+            await set_setting_json(db, cls.SETTINGS_KEY, list(by_id.values()), "CrossPanel AI ChatOps integrations")
+            channels = await cls.list_channels(db, mask=True)
+            return next(c for c in channels if c["id"] == channel_id)
+
+        for field in ("enabled", "display_name", "read_only"):
             if field in payload and payload[field] is not None:
                 target[field] = payload[field]
+
+        if "chat_id" in payload and isinstance(payload["chat_id"], str):
+            new_cid = payload["chat_id"].strip()
+            if new_cid != (target.get("chat_id") or ""):
+                target["chat_id"] = new_cid
+                creds_changed = True
+
         # Keep existing secrets if empty string was passed during edit
         for secret_field in ("bot_token", "webhook_url", "secret"):
             if secret_field in payload and isinstance(payload[secret_field], str) and payload[secret_field].strip():
-                target[secret_field] = payload[secret_field].strip()
+                val = payload[secret_field].strip()
+                if secret_field == "bot_token":
+                    val = cls._clean_telegram_token(val)
+                if val != (target.get(secret_field) or ""):
+                    target[secret_field] = val
+                    creds_changed = True
 
         configured = (
-            bool(target.get("bot_token") and target.get("chat_id"))
+            bool((target.get("bot_token") or "").strip() and (target.get("chat_id") or "").strip())
             if channel_id == "telegram"
-            else bool(target.get("webhook_url"))
+            else bool((target.get("webhook_url") or "").strip())
         )
-        if configured and target.get("last_status") == "not_configured":
+        if not configured:
+            target["last_status"] = "not_configured"
+            target["enabled"] = False
+        elif creds_changed or target.get("last_status") in ("not_configured", "error"):
             target["last_status"] = "configured"
+            target["last_message"] = "Configuration saved. Click Test to verify delivery."
 
         await set_setting_json(db, cls.SETTINGS_KEY, list(by_id.values()), "CrossPanel AI ChatOps integrations")
         channels = await cls.list_channels(db, mask=True)
         return next(c for c in channels if c["id"] == channel_id)
+
+    @classmethod
+    async def verify_telegram_bot(cls, db: AsyncSession, bot_token: Optional[str] = None) -> Dict[str, Any]:
+        token = cls._clean_telegram_token(bot_token or "")
+        if not token:
+            raw_channels = await cls.list_channels(db, mask=False)
+            tg = next((c for c in raw_channels if c["id"] == "telegram"), None)
+            token = cls._clean_telegram_token((tg or {}).get("bot_token") or "")
+        if not token:
+            return {"success": False, "message": "Enter a Telegram Bot Token first (from @BotFather).", "chats": []}
+
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                me_r = await client.get(f"https://api.telegram.org/bot{token}/getMe")
+                try:
+                    me_data = me_r.json()
+                except Exception:
+                    return {"success": False, "message": f"Telegram returned HTTP {me_r.status_code}: {me_r.text[:160]}", "chats": []}
+                if me_r.status_code != 200 or not me_data.get("ok"):
+                    return {
+                        "success": False,
+                        "message": f"Invalid Telegram Bot Token: {me_data.get('description') or me_r.text[:160]}",
+                        "chats": [],
+                    }
+                bot_info = me_data.get("result") or {}
+                bot_username = bot_info.get("username", "")
+
+                # Try fetching recent chats from getUpdates to auto-detect chat_id
+                chats: List[Dict[str, str]] = []
+                seen_ids = set()
+                try:
+                    upd_r = await client.get(f"https://api.telegram.org/bot{token}/getUpdates", params={"limit": 20})
+                    if upd_r.status_code == 200:
+                        upd_data = upd_r.json()
+                        for item in upd_data.get("result") or []:
+                            msg = (
+                                item.get("message")
+                                or item.get("channel_post")
+                                or item.get("edited_message")
+                                or (item.get("my_chat_member") or {})
+                            )
+                            chat = (msg or {}).get("chat") or {}
+                            cid = str(chat.get("id") or "").strip()
+                            if cid and cid not in seen_ids:
+                                seen_ids.add(cid)
+                                label = (
+                                    chat.get("title")
+                                    or f"{chat.get('first_name', '')} {chat.get('last_name', '')}".strip()
+                                    or chat.get("username")
+                                    or cid
+                                )
+                                chats.append({"chat_id": cid, "label": label, "type": str(chat.get("type") or "chat")})
+                except Exception:
+                    pass
+
+                hint = (
+                    f"Bot @{bot_username} verified! Found {len(chats)} recent chat(s)."
+                    if chats
+                    else f"Bot @{bot_username} verified! Send any message (e.g. /start) to @{bot_username} in Telegram, then click Detect Chat ID again."
+                )
+                return {
+                    "success": True,
+                    "bot_username": bot_username,
+                    "bot_name": bot_info.get("first_name", ""),
+                    "chats": chats,
+                    "message": hint,
+                }
+        except Exception as exc:
+            return {"success": False, "message": f"Telegram API unreachable: {exc}", "chats": []}
 
     @classmethod
     async def send_to_channel(cls, db: AsyncSession, channel_id: str, message: str) -> Dict[str, Any]:
@@ -2133,33 +2435,79 @@ class AiChatOpsService:
 
         ok = False
         detail = ""
+        started = time.perf_counter()
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 if channel_id == "telegram":
-                    token = (ch.get("bot_token") or "").strip()
+                    token = cls._clean_telegram_token(ch.get("bot_token") or "")
                     chat_id = (ch.get("chat_id") or "").strip()
                     if not token or not chat_id:
                         return {"success": False, "message": "Telegram Bot Token and Chat ID are required."}
                     r = await client.post(
                         f"https://api.telegram.org/bot{token}/sendMessage",
-                        json={"chat_id": chat_id, "text": message},
+                        json={"chat_id": chat_id, "text": message[:4000]},
                     )
-                    ok = r.status_code == 200 and r.json().get("ok", False)
-                    detail = "Delivered to Telegram." if ok else f"Telegram error ({r.status_code}): {r.text[:200]}"
+                    try:
+                        body = r.json()
+                    except Exception:
+                        body = {}
+                    ok = r.status_code == 200 and bool(body.get("ok"))
+                    desc = body.get("description") or r.text[:200]
+                    detail = "Delivered to Telegram." if ok else f"Telegram error ({r.status_code}): {desc}"
+
                 elif channel_id == "discord":
                     url = (ch.get("webhook_url") or "").strip()
                     if not url:
                         return {"success": False, "message": "Discord Webhook URL is required."}
-                    r = await client.post(url, json={"content": message[:1900]})
+                    r = await client.post(
+                        url,
+                        json={
+                            "username": ch.get("display_name") or "CrossPanel AI",
+                            "content": message[:1950],
+                        },
+                    )
                     ok = r.status_code in (200, 204)
                     detail = "Delivered to Discord." if ok else f"Discord error ({r.status_code}): {r.text[:200]}"
+
                 elif channel_id == "slack":
                     url = (ch.get("webhook_url") or "").strip()
                     if not url:
                         return {"success": False, "message": "Slack Webhook URL is required."}
-                    r = await client.post(url, json={"text": message})
-                    ok = r.status_code == 200
+                    r = await client.post(url, json={"text": message[:3900]})
+                    ok = r.status_code == 200 and (r.text.strip().lower() == "ok" or "ok" in r.text.lower())
                     detail = "Delivered to Slack." if ok else f"Slack error ({r.status_code}): {r.text[:200]}"
+
+                elif channel_id == "teams":
+                    url = (ch.get("webhook_url") or "").strip()
+                    if not url:
+                        return {"success": False, "message": "Microsoft Teams Webhook URL is required."}
+                    payload_teams = {
+                        "@type": "MessageCard",
+                        "@context": "http://schema.org/extensions",
+                        "summary": "CrossPanel AI Notification",
+                        "themeColor": "00B8D9",
+                        "title": ch.get("display_name") or "CrossPanel AI",
+                        "text": message.replace("\n", "\n\n")[:3800],
+                    }
+                    r = await client.post(url, json=payload_teams)
+                    ok = 200 <= r.status_code < 300
+                    detail = "Delivered to Microsoft Teams." if ok else f"Teams error ({r.status_code}): {r.text[:200]}"
+
+                elif channel_id == "lark":
+                    url = (ch.get("webhook_url") or "").strip()
+                    if not url:
+                        return {"success": False, "message": "Lark / Feishu Webhook URL is required."}
+                    r = await client.post(
+                        url,
+                        json={"msg_type": "text", "content": {"text": message[:3800]}},
+                    )
+                    try:
+                        body = r.json()
+                    except Exception:
+                        body = {}
+                    ok = r.status_code == 200 and (body.get("code") in (0, None) and body.get("StatusCode") in (0, None))
+                    detail = "Delivered to Lark / Feishu." if ok else f"Lark error ({r.status_code}): {r.text[:200]}"
+
                 else:
                     url = (ch.get("webhook_url") or "").strip()
                     if not url:
@@ -2170,7 +2518,12 @@ class AiChatOpsService:
                     r = await client.post(
                         url,
                         headers=headers,
-                        json={"source": "CrossPanel AI", "timestamp": datetime.utcnow().isoformat() + "Z", "message": message},
+                        json={
+                            "source": "CrossPanel AI",
+                            "channel": ch.get("display_name") or "Custom Webhook",
+                            "timestamp": datetime.utcnow().isoformat() + "Z",
+                            "message": message,
+                        },
                     )
                     ok = 200 <= r.status_code < 300
                     detail = f"Delivered to Custom Webhook (HTTP {r.status_code})." if ok else f"Webhook error ({r.status_code}): {r.text[:200]}"
@@ -2178,21 +2531,29 @@ class AiChatOpsService:
             ok = False
             detail = f"Delivery failed: {exc}"
 
-        # Persist test status
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        # Persist test status & history
         ch["last_status"] = "connected" if ok else "error"
         ch["last_message"] = detail[:240]
         ch["last_tested_at"] = datetime.utcnow().isoformat() + "Z"
         await set_setting_json(db, cls.SETTINGS_KEY, raw_channels, "CrossPanel AI ChatOps integrations")
-        return {"success": ok, "channel": channel_id, "message": detail}
+        await cls._append_history(db, channel_id, ch.get("name", channel_id), ok, message, detail, latency_ms)
+        append_panel_log("Panel", "ai/chatops", f"ChatOps [{channel_id}] -> {'OK' if ok else 'ERR'} ({latency_ms}ms): {detail[:120]}", "Info" if ok else "Warning")
+        return {"success": ok, "channel": channel_id, "latency_ms": latency_ms, "message": detail}
 
     @classmethod
-    async def broadcast(cls, db: AsyncSession, message: str) -> Dict[str, Any]:
+    async def broadcast(cls, db: AsyncSession, message: str, channel_ids: Optional[List[str]] = None) -> Dict[str, Any]:
         raw_channels = await cls.list_channels(db, mask=False)
-        enabled = [c for c in raw_channels if c.get("enabled")]
-        if not enabled:
-            return {"success": False, "sent": 0, "message": "No enabled ChatOps channels configured."}
+        if channel_ids:
+            wanted = set(channel_ids)
+            targets = [c for c in raw_channels if c["id"] in wanted and c.get("configured")]
+        else:
+            targets = [c for c in raw_channels if c.get("enabled") and c.get("configured")]
+        if not targets:
+            return {"success": False, "sent": 0, "total": 0, "results": [], "message": "No enabled & configured ChatOps channels found."}
         results = []
-        for ch in enabled:
+        for ch in targets:
             res = await cls.send_to_channel(db, ch["id"], message)
             results.append(res)
         ok_count = sum(1 for r in results if r.get("success"))
@@ -2201,7 +2562,7 @@ class AiChatOpsService:
             "sent": ok_count,
             "total": len(results),
             "results": results,
-            "message": f"Delivered to {ok_count}/{len(results)} enabled channel(s).",
+            "message": f"Delivered to {ok_count}/{len(results)} channel(s).",
         }
 
 

@@ -88,6 +88,7 @@ class SkillPayload(BaseModel):
     category: str = "Custom"
     description: str = ""
     instructions: str = ""
+    starter_prompt: Optional[str] = ""
     enabled: bool = True
 
 
@@ -96,6 +97,7 @@ class SkillUpdatePayload(BaseModel):
     category: Optional[str] = None
     description: Optional[str] = None
     instructions: Optional[str] = None
+    starter_prompt: Optional[str] = None
     enabled: Optional[bool] = None
 
 
@@ -107,10 +109,21 @@ class ChatOpsChannelPayload(BaseModel):
     webhook_url: Optional[str] = None
     secret: Optional[str] = None
     read_only: Optional[bool] = None
+    clear_credentials: Optional[bool] = False
+    test_on_save: Optional[bool] = False
 
 
 class ChatOpsTestPayload(BaseModel):
     message: Optional[str] = None
+
+
+class ChatOpsTelegramVerifyPayload(BaseModel):
+    bot_token: Optional[str] = ""
+
+
+class ChatOpsBroadcastPayload(BaseModel):
+    message: str
+    channel_ids: Optional[List[str]] = None
 
 
 class AiSettingsPayload(BaseModel):
@@ -166,7 +179,25 @@ async def _get_ai_skills(db: AsyncSession) -> List[Dict[str, Any]]:
     stored = await get_setting_json(db, "ai_skills", DEFAULT_AI_SKILLS)
     if not isinstance(stored, list) or not stored:
         return json.loads(json.dumps(DEFAULT_AI_SKILLS))
-    return stored
+
+    # Merge any newly added built-in skills while preserving user edits, enabled states, and custom skills
+    defaults_by_id = {s["id"]: s for s in DEFAULT_AI_SKILLS}
+    existing_ids = set()
+    merged: List[Dict[str, Any]] = []
+    for item in stored:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        sid = item["id"]
+        existing_ids.add(sid)
+        base = defaults_by_id.get(sid)
+        if base:
+            merged.append({**base, **item})
+        else:
+            merged.append(item)
+    for default_skill in DEFAULT_AI_SKILLS:
+        if default_skill["id"] not in existing_ids:
+            merged.append(json.loads(json.dumps(default_skill)))
+    return merged
 
 
 async def _list_conversations_summary(db: AsyncSession) -> List[Dict[str, Any]]:
@@ -209,6 +240,7 @@ async def get_ai_overview(db: AsyncSession = Depends(get_db)):
     ai_settings = await _get_ai_settings(db)
     skills = await _get_ai_skills(db)
     chatops = await AiChatOpsService.list_channels(db, mask=True)
+    chatops_history = await AiChatOpsService.list_history(db)
     usage = await get_usage_summary(db, ai_settings)
     conversations = await _list_conversations_summary(db)
 
@@ -220,6 +252,7 @@ async def get_ai_overview(db: AsyncSession = Depends(get_db)):
         "skills": skills,
         "tools": LIVE_SERVER_TOOLS,
         "chatops": chatops,
+        "chatops_history": chatops_history,
         "usage": usage,
         "settings": ai_settings,
     }
@@ -780,6 +813,7 @@ async def create_skill(payload: SkillPayload, db: AsyncSession = Depends(get_db)
         "category": payload.category.strip() or "Custom",
         "description": payload.description.strip(),
         "instructions": payload.instructions.strip() or payload.description.strip(),
+        "starter_prompt": (payload.starter_prompt or "").strip(),
         "enabled": payload.enabled,
         "builtin": False,
     }
@@ -794,7 +828,7 @@ async def update_skill(skill_id: str, payload: SkillUpdatePayload, db: AsyncSess
     target = next((s for s in skills if s.get("id") == skill_id), None)
     if not target:
         raise HTTPException(status_code=404, detail="Skill not found.")
-    for field in ("name", "category", "description", "instructions", "enabled"):
+    for field in ("name", "category", "description", "instructions", "starter_prompt", "enabled"):
         val = getattr(payload, field)
         if val is not None:
             target[field] = val.strip() if isinstance(val, str) else val
@@ -812,22 +846,76 @@ async def delete_skill(skill_id: str, db: AsyncSession = Depends(get_db)):
     return {"success": True, "skills": remaining}
 
 
+@router.post("/skills/reset")
+async def reset_builtin_skills(db: AsyncSession = Depends(get_db)):
+    skills = await _get_ai_skills(db)
+    custom = [s for s in skills if not s.get("builtin")]
+    restored = json.loads(json.dumps(DEFAULT_AI_SKILLS)) + custom
+    await set_setting_json(db, "ai_skills", restored, "CrossPanel AI specialized skills")
+    return {"success": True, "skills": restored}
+
+
 # ---------------------------------------------------------------------------
 # ChatOps Integrations
 # ---------------------------------------------------------------------------
 
 @router.get("/chatops")
 async def list_chatops(db: AsyncSession = Depends(get_db)):
-    return {"channels": await AiChatOpsService.list_channels(db, mask=True)}
+    return {
+        "channels": await AiChatOpsService.list_channels(db, mask=True),
+        "history": await AiChatOpsService.list_history(db),
+    }
+
+
+@router.post("/chatops/telegram/verify")
+async def verify_telegram_chatops(payload: ChatOpsTelegramVerifyPayload, db: AsyncSession = Depends(get_db)):
+    return await AiChatOpsService.verify_telegram_bot(db, bot_token=payload.bot_token)
+
+
+@router.post("/chatops/broadcast")
+async def broadcast_chatops(payload: ChatOpsBroadcastPayload, db: AsyncSession = Depends(get_db)):
+    msg = (payload.message or "").strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+    res = await AiChatOpsService.broadcast(db, msg, channel_ids=payload.channel_ids)
+    return {
+        **res,
+        "channels": await AiChatOpsService.list_channels(db, mask=True),
+        "history": await AiChatOpsService.list_history(db),
+    }
+
+
+@router.delete("/chatops/history")
+async def clear_chatops_history(db: AsyncSession = Depends(get_db)):
+    await AiChatOpsService.clear_history(db)
+    return {"success": True, "history": []}
 
 
 @router.put("/chatops/{channel_id}")
 async def save_chatops_channel(channel_id: str, payload: ChatOpsChannelPayload, db: AsyncSession = Depends(get_db)):
+    data = payload.model_dump(exclude_none=True)
+    test_on_save = bool(data.pop("test_on_save", False))
     try:
-        updated = await AiChatOpsService.save_channel(db, channel_id, payload.model_dump(exclude_none=True))
+        updated = await AiChatOpsService.save_channel(db, channel_id, data)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    return {"success": True, "channel": updated, "channels": await AiChatOpsService.list_channels(db, mask=True)}
+
+    test_result = None
+    if test_on_save and not data.get("clear_credentials"):
+        test_msg = f"[CrossPanel AI] Connection verified at {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}."
+        test_result = await AiChatOpsService.send_to_channel(db, channel_id, test_msg)
+        channels = await AiChatOpsService.list_channels(db, mask=True)
+        updated = next(c for c in channels if c["id"] == channel_id)
+    else:
+        channels = await AiChatOpsService.list_channels(db, mask=True)
+
+    return {
+        "success": True,
+        "channel": updated,
+        "test": test_result,
+        "channels": channels,
+        "history": await AiChatOpsService.list_history(db),
+    }
 
 
 @router.post("/chatops/{channel_id}/test")
@@ -835,7 +923,8 @@ async def test_chatops_channel(channel_id: str, payload: ChatOpsTestPayload, db:
     msg = (payload.message or "").strip() or f"[CrossPanel AI] Test notification at {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')} — ChatOps connection verified!"
     res = await AiChatOpsService.send_to_channel(db, channel_id, msg)
     channels = await AiChatOpsService.list_channels(db, mask=True)
-    return {**res, "channels": channels}
+    history = await AiChatOpsService.list_history(db)
+    return {**res, "channels": channels, "history": history}
 
 
 @router.post("/chatops/{channel_id}/summary")
@@ -855,7 +944,8 @@ async def send_chatops_server_summary(channel_id: str, db: AsyncSession = Depend
     )
     res = await AiChatOpsService.send_to_channel(db, channel_id, summary)
     channels = await AiChatOpsService.list_channels(db, mask=True)
-    return {**res, "summary": summary, "channels": channels}
+    history = await AiChatOpsService.list_history(db)
+    return {**res, "summary": summary, "channels": channels, "history": history}
 
 
 # ---------------------------------------------------------------------------

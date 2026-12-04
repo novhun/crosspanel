@@ -35,6 +35,7 @@ import {
   aiApi,
   type AiChatMessage,
   type AiChatOpsChannel,
+  type AiChatOpsHistoryEntry,
   type AiConversationSummary,
   type AiProviderItem,
   type AiProviderPreset,
@@ -137,6 +138,7 @@ export function AiWorkspace() {
   const [skills, setSkills] = useState<AiSkillItem[]>([]);
   const [tools, setTools] = useState<AiServerToolSpec[]>(isTestMode ? fallbackTools.map((t) => ({ ...t, executable: true })) : []);
   const [chatops, setChatops] = useState<AiChatOpsChannel[]>([]);
+  const [chatopsHistory, setChatopsHistory] = useState<AiChatOpsHistoryEntry[]>([]);
   const [usage, setUsage] = useState<AiUsageSummary>(EMPTY_USAGE);
   const [settings, setSettings] = useState<AiWorkspaceSettings>(DEFAULT_SETTINGS_STATE);
 
@@ -193,13 +195,22 @@ export function AiWorkspace() {
   const [toolRunning, setToolRunning] = useState(false);
   const [toolRunOutput, setToolRunOutput] = useState<string>("");
 
-  // Skill modal state
+  // Skill modal & filter state
+  const [skillQuery, setSkillQuery] = useState("");
+  const [skillCategory, setSkillCategory] = useState("All");
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [editingSkill, setEditingSkill] = useState<AiSkillItem | null>(null);
-  const [skillForm, setSkillForm] = useState({ name: "", category: "Custom", description: "", instructions: "", enabled: true });
+  const [skillForm, setSkillForm] = useState({
+    name: "",
+    category: "Custom",
+    description: "",
+    instructions: "",
+    starter_prompt: "",
+    enabled: true,
+  });
   const [savingSkill, setSavingSkill] = useState(false);
 
-  // ChatOps modal state
+  // ChatOps modal, Telegram verify & broadcast state
   const [editingChannel, setEditingChannel] = useState<AiChatOpsChannel | null>(null);
   const [channelForm, setChannelForm] = useState({
     display_name: "",
@@ -209,8 +220,15 @@ export function AiWorkspace() {
     webhook_url: "",
     secret: "",
     read_only: true,
+    test_on_save: true,
   });
   const [channelBusy, setChannelBusy] = useState<string | null>(null);
+  const [tgVerifying, setTgVerifying] = useState(false);
+  const [tgVerifyNote, setTgVerifyNote] = useState("");
+  const [tgDetectedChats, setTgDetectedChats] = useState<Array<{ chat_id: string; label: string; type: string }>>([]);
+  const [broadcastMsg, setBroadcastMsg] = useState("");
+  const [broadcastTarget, setBroadcastTarget] = useState("all");
+  const [broadcasting, setBroadcasting] = useState(false);
 
   // Settings saving state
   const [savingSettings, setSavingSettings] = useState(false);
@@ -256,6 +274,7 @@ export function AiWorkspace() {
         setSkills(data.skills || []);
         setTools(data.tools || []);
         setChatops(data.chatops || []);
+        setChatopsHistory(data.chatops_history || []);
         setUsage(data.usage || EMPTY_USAGE);
         if (data.settings) {
           setSettings(data.settings);
@@ -722,12 +741,29 @@ export function AiWorkspace() {
   }
 
   // -------------------------------------------------------------------------
-  // Skills CRUD
+  // Skills CRUD & Helpers
   // -------------------------------------------------------------------------
+
+  const skillCategories = useMemo(
+    () => ["All", ...Array.from(new Set(skills.map((s) => s.category || "Custom")))],
+    [skills],
+  );
+
+  const filteredSkills = useMemo(
+    () =>
+      skills.filter(
+        (s) =>
+          (skillCategory === "All" || s.category === skillCategory) &&
+          `${s.name} ${s.category} ${s.description} ${s.instructions}`
+            .toLowerCase()
+            .includes(skillQuery.toLowerCase()),
+      ),
+    [skills, skillCategory, skillQuery],
+  );
 
   function openNewSkill() {
     setEditingSkill(null);
-    setSkillForm({ name: "", category: "Operations", description: "", instructions: "", enabled: true });
+    setSkillForm({ name: "", category: "Operations", description: "", instructions: "", starter_prompt: "", enabled: true });
     setSkillModalOpen(true);
   }
 
@@ -738,6 +774,7 @@ export function AiWorkspace() {
       category: s.category,
       description: s.description,
       instructions: s.instructions,
+      starter_prompt: s.starter_prompt || "",
       enabled: s.enabled,
     });
     setSkillModalOpen(true);
@@ -781,21 +818,76 @@ export function AiWorkspace() {
     }
   }
 
+  async function handleResetBuiltinSkills() {
+    try {
+      const res = await aiApi.resetSkills();
+      setSkills(res.skills);
+      toast.success(`Restored ${res.skills.length} skills`);
+    } catch (err) {
+      toast.error(getErrMsg(err, "Failed to restore built-in skills"));
+    }
+  }
+
+  async function handleRunSkillInChat(s: AiSkillItem) {
+    if (!s.enabled && !isTestMode) {
+      await handleToggleSkill(s, true);
+    }
+    const prompt =
+      s.starter_prompt?.trim() || `Using the "${s.name}" skill, inspect my server and help with: ${s.description}`;
+    setDraft(prompt);
+    setTab("Chat");
+    toast.success(`Loaded "${s.name}" into Chat`);
+  }
+
   // -------------------------------------------------------------------------
   // ChatOps Actions
   // -------------------------------------------------------------------------
 
+  function isChannelConfigured(ch: AiChatOpsChannel): boolean {
+    if (typeof ch.configured === "boolean") return ch.configured;
+    return ch.id === "telegram" ? ch.has_bot_token && Boolean(ch.chat_id) : ch.has_webhook_url;
+  }
+
   function openChannelConfig(ch: AiChatOpsChannel) {
+    const configured = isChannelConfigured(ch);
     setEditingChannel(ch);
+    setTgVerifyNote("");
+    setTgDetectedChats([]);
     setChannelForm({
       display_name: ch.display_name || `${ch.name} Ops`,
-      enabled: ch.enabled || true,
+      enabled: configured ? ch.enabled : true,
       bot_token: "",
       chat_id: ch.chat_id || "",
       webhook_url: ch.webhook_url || "",
       secret: "",
       read_only: ch.read_only,
+      test_on_save: true,
     });
+  }
+
+  async function handleVerifyTelegramBot() {
+    setTgVerifying(true);
+    setTgVerifyNote("");
+    setTgDetectedChats([]);
+    try {
+      const res = await aiApi.verifyTelegramBot(channelForm.bot_token.trim() || undefined);
+      setTgVerifyNote(res.message);
+      setTgDetectedChats(res.chats || []);
+      if (res.success) {
+        toast.success(res.message);
+        if (!channelForm.chat_id.trim() && res.chats && res.chats.length > 0 && res.chats[0]) {
+          setChannelForm((f) => ({ ...f, chat_id: res.chats[0]?.chat_id ?? f.chat_id }));
+        }
+      } else {
+        toast.error(res.message);
+      }
+    } catch (err) {
+      const msg = getErrMsg(err, "Failed to verify Telegram bot");
+      setTgVerifyNote(msg);
+      toast.error(msg);
+    } finally {
+      setTgVerifying(false);
+    }
   }
 
   async function handleSaveChannel(e: FormEvent) {
@@ -807,16 +899,56 @@ export function AiWorkspace() {
         display_name: channelForm.display_name.trim(),
         enabled: channelForm.enabled,
         ...(channelForm.bot_token.trim() ? { bot_token: channelForm.bot_token.trim() } : {}),
-        ...(channelForm.chat_id.trim() ? { chat_id: channelForm.chat_id.trim() } : {}),
+        ...(editingChannel.id === "telegram" ? { chat_id: channelForm.chat_id.trim() } : {}),
         ...(channelForm.webhook_url.trim() ? { webhook_url: channelForm.webhook_url.trim() } : {}),
         ...(channelForm.secret.trim() ? { secret: channelForm.secret.trim() } : {}),
         read_only: channelForm.read_only,
+        test_on_save: channelForm.test_on_save,
       });
       setChatops(res.channels);
+      if (res.history) setChatopsHistory(res.history);
       setEditingChannel(null);
-      toast.success(`Saved ${editingChannel.name} ChatOps configuration`);
+      if (res.test) {
+        if (res.test.success) {
+          toast.success(`${editingChannel.name} saved & verified (${res.test.latency_ms ?? 0}ms)`);
+        } else {
+          toast.warning(`Saved ${editingChannel.name}, but live test failed: ${res.test.message}`);
+        }
+      } else {
+        toast.success(`Saved ${editingChannel.name} ChatOps configuration`);
+      }
     } catch (err) {
       toast.error(getErrMsg(err, "Failed to save ChatOps channel"));
+    } finally {
+      setChannelBusy(null);
+    }
+  }
+
+  async function handleToggleChannelEnabled(ch: AiChatOpsChannel, enabled: boolean) {
+    if (!isChannelConfigured(ch)) {
+      openChannelConfig(ch);
+      toast.info(`Configure ${ch.name} credentials first`);
+      return;
+    }
+    setChatops((prev) => prev.map((c) => (c.id === ch.id ? { ...c, enabled } : c)));
+    try {
+      const res = await aiApi.saveChatOpsChannel(ch.id, { enabled });
+      setChatops(res.channels);
+      toast.success(`${ch.name} ${enabled ? "enabled" : "disabled"}`);
+    } catch (err) {
+      toast.error(getErrMsg(err, `Failed to update ${ch.name}`));
+    }
+  }
+
+  async function handleDisconnectChannel(ch: AiChatOpsChannel) {
+    setChannelBusy(`clear-${ch.id}`);
+    try {
+      const res = await aiApi.saveChatOpsChannel(ch.id, { clear_credentials: true });
+      setChatops(res.channels);
+      if (editingChannel?.id === ch.id) setEditingChannel(null);
+      toast.success(`Cleared ${ch.name} credentials`);
+    } catch (err) {
+      toast.error(getErrMsg(err, `Failed to clear ${ch.name}`));
     } finally {
       setChannelBusy(null);
     }
@@ -827,7 +959,8 @@ export function AiWorkspace() {
     try {
       const res = await aiApi.testChatOpsChannel(ch.id);
       setChatops(res.channels);
-      if (res.success) toast.success(res.message);
+      if (res.history) setChatopsHistory(res.history);
+      if (res.success) toast.success(`${res.message} (${res.latency_ms ?? 0}ms)`);
       else toast.error(res.message);
     } catch (err) {
       toast.error(getErrMsg(err, `Failed to test ${ch.name}`));
@@ -841,12 +974,46 @@ export function AiWorkspace() {
     try {
       const res = await aiApi.sendChatOpsSummary(ch.id);
       setChatops(res.channels);
+      if (res.history) setChatopsHistory(res.history);
       if (res.success) toast.success(`Live server summary delivered to ${ch.name}`);
       else toast.error(res.message);
     } catch (err) {
       toast.error(getErrMsg(err, `Failed to send summary to ${ch.name}`));
     } finally {
       setChannelBusy(null);
+    }
+  }
+
+  async function handleBroadcastMessage(e: FormEvent) {
+    e.preventDefault();
+    const text = broadcastMsg.trim();
+    if (!text) return;
+    setBroadcasting(true);
+    try {
+      const targets = broadcastTarget === "all" ? undefined : [broadcastTarget];
+      const res = await aiApi.broadcastChatOps(text, targets);
+      setChatops(res.channels);
+      if (res.history) setChatopsHistory(res.history);
+      if (res.success) {
+        toast.success(res.message);
+        setBroadcastMsg("");
+      } else {
+        toast.error(res.message);
+      }
+    } catch (err) {
+      toast.error(getErrMsg(err, "Failed to send ChatOps message"));
+    } finally {
+      setBroadcasting(false);
+    }
+  }
+
+  async function handleClearChatOpsHistory() {
+    try {
+      const res = await aiApi.clearChatOpsHistory();
+      setChatopsHistory(res.history);
+      toast.success("ChatOps delivery history cleared");
+    } catch (err) {
+      toast.error(getErrMsg(err, "Failed to clear delivery history"));
     }
   }
 
@@ -1666,7 +1833,7 @@ export function AiWorkspace() {
                   </div>
                   <p className="mt-3 text-xs text-muted-foreground">
                     {runtimes?.agy.installed
-                      ? "CrossPanel invokes `agy --print --output-format text` using your local Antigravity CLI session."
+                      ? "CrossPanel invokes `agy --output-format text --print=...` using your local Antigravity CLI session."
                       : `Install script: ${runtimes?.agy.install_hint || "curl -fsSL https://antigravity.google/cli/install.sh | bash"}`}
                   </p>
                 </div>
@@ -1815,25 +1982,66 @@ export function AiWorkspace() {
         <>
           <PageHeader
             title="Skills"
-            desc="Specialized system instruction modules injected into CrossPanel AI conversations when enabled."
+            desc={`Specialized DevOps instruction modules injected into CrossPanel AI (${skills.filter((s) => s.enabled).length} of ${skills.length} active).`}
             action={
-              <Button size="sm" onClick={openNewSkill}>
-                <Plus />
-                New Skill
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => void handleResetBuiltinSkills()}>
+                  <RefreshCw />
+                  Restore Built-in
+                </Button>
+                <Button size="sm" onClick={openNewSkill}>
+                  <Plus />
+                  New Skill
+                </Button>
+              </div>
             }
           />
-          <div className="grid gap-4 xl:grid-cols-3">
-            {skills.map((s) => (
+
+          {/* Search & Category Filter */}
+          <div className="mb-5 flex flex-wrap items-center gap-3">
+            <input
+              className={`${inputCls} max-w-xs`}
+              aria-label="Search skills"
+              placeholder="Search skills..."
+              value={skillQuery}
+              onChange={(e) => setSkillQuery(e.target.value)}
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {skillCategories.map((cat) => (
+                <Button
+                  key={cat}
+                  size="sm"
+                  variant={skillCategory === cat ? "secondary" : "outline"}
+                  className="h-8 px-3 text-xs"
+                  onClick={() => setSkillCategory(cat)}
+                >
+                  {cat}
+                </Button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {filteredSkills.map((s) => (
               <article key={s.id} className="flex flex-col rounded-xl border border-border bg-card p-5">
                 <div className="mb-3 flex items-center justify-between gap-2">
-                  <BookOpen className="h-5 w-5 text-cyan" />
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="h-5 w-5 text-cyan" />
+                    {!s.builtin && <Pill tone="primary">Custom</Pill>}
+                  </div>
                   <Pill tone={s.enabled ? "success" : "muted"}>{s.category}</Pill>
                 </div>
                 <h2 className="break-words text-base font-semibold">{s.name}</h2>
-                <p className="my-2.5 flex-1 text-xs leading-6 text-muted-foreground">{s.description}</p>
-                <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/60 pt-3">
-                  <div className="flex items-center gap-1.5">
+                <p className="my-2 text-xs leading-6 text-muted-foreground">{s.description}</p>
+                <p className="mb-3 line-clamp-2 rounded-lg bg-secondary/40 px-2.5 py-2 font-mono text-[11px] text-muted-foreground">
+                  {s.instructions}
+                </p>
+                <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button variant="secondary" size="sm" onClick={() => void handleRunSkillInChat(s)}>
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Use
+                    </Button>
                     <Button variant="outline" size="sm" onClick={() => openEditSkill(s)}>
                       <Pencil className="h-3.5 w-3.5" />
                       Edit
@@ -1859,6 +2067,11 @@ export function AiWorkspace() {
               </article>
             ))}
           </div>
+          {!filteredSkills.length && (
+            <p className="rounded-xl border border-border bg-card p-8 text-center text-sm text-muted-foreground">
+              No skills match your search filter.
+            </p>
+          )}
         </>
       )}
 
@@ -1966,42 +2179,74 @@ export function AiWorkspace() {
       )}
 
       {/* =================================================================== */}
-      {/* TAB 5: REAL CHATOPS (TELEGRAM, DISCORD, SLACK, WEBHOOK)             */}
+      {/* TAB 5: REAL CHATOPS (TELEGRAM, DISCORD, SLACK, TEAMS, LARK, WEBHOOK) */}
       {/* =================================================================== */}
       {tab === "ChatOps" && (
-        <>
+        <div className="space-y-6">
           <PageHeader
             title="ChatOps Integrations"
-            desc="Deliver live server health reports and AI operational alerts to Telegram, Discord, Slack, or custom webhooks."
+            desc="Connect Telegram, Discord, Slack, Microsoft Teams, Lark/Feishu, or custom webhooks for live alerts & server health reports."
+            action={
+              <Button variant="outline" size="sm" onClick={() => void loadOverview()}>
+                <RefreshCw className={loading ? "animate-spin" : ""} />
+                Refresh
+              </Button>
+            }
           />
-          <div className="mb-5 flex items-center gap-2 border-y border-border py-3.5 text-xs text-muted-foreground">
-            <ShieldCheck className="h-4 w-4 text-success" />
-            Credentials are stored in CrossPanel database and masked on read · Write notifications require confirmation
+          <div className="flex flex-wrap items-center justify-between gap-2 border-y border-border py-3 text-xs text-muted-foreground">
+            <span className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-success" />
+              Credentials stored securely in CrossPanel DB and masked on read · Supports Telegram Bot Auto-Detect & Live Delivery Testing
+            </span>
+            <span className="font-mono text-foreground">
+              {chatops.filter((c) => isChannelConfigured(c) && c.enabled).length} / {chatops.length} enabled
+            </span>
           </div>
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {chatops.map((ch) => {
-              const isConfigured =
-                ch.id === "telegram" ? ch.has_bot_token && Boolean(ch.chat_id) : ch.has_webhook_url;
+              const configured = isChannelConfigured(ch);
               return (
                 <article key={ch.id} className="flex flex-col rounded-xl border border-border bg-card p-5">
-                  <div className="mb-3 flex items-center justify-between">
-                    <Plug className="h-5 w-5 text-cyan" />
-                    <Pill tone={statusTone(ch.last_status)}>
-                      {ch.last_status === "not_configured" ? "Not configured" : ch.last_status}
-                    </Pill>
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Plug className="h-5 w-5 text-cyan" />
+                      <Pill tone={statusTone(ch.last_status)}>
+                        {ch.last_status === "not_configured" ? "Not configured" : ch.last_status}
+                      </Pill>
+                    </div>
+                    <Switch
+                      aria-label={`Toggle ${ch.name}`}
+                      checked={configured && ch.enabled}
+                      onCheckedChange={(v) => void handleToggleChannelEnabled(ch, v)}
+                    />
                   </div>
                   <h2 className="text-base font-semibold">{ch.name}</h2>
                   <p className="mt-1 text-xs text-muted-foreground">
-                    {ch.display_name || (isConfigured ? "Configured" : "Add credentials to connect")}
+                    {ch.display_name || ch.description || (configured ? "Configured" : "Add credentials to connect")}
                   </p>
-                  {ch.last_message && (
-                    <p className="mt-2 line-clamp-2 text-[11px] text-muted-foreground">{ch.last_message}</p>
+                  {configured && (
+                    <p className="mt-2 truncate font-mono text-[11px] text-muted-foreground">
+                      {ch.id === "telegram"
+                        ? `Chat ID: ${ch.chat_id} · Token: ${ch.bot_token_masked}`
+                        : `Webhook: ${ch.webhook_url_masked || "saved"}`}
+                    </p>
                   )}
-                  <div className="mt-auto flex flex-wrap gap-2 pt-4">
+                  {ch.last_message && (
+                    <p
+                      className={`mt-2 line-clamp-2 text-[11px] ${
+                        ch.last_status === "error" ? "text-destructive" : "text-muted-foreground"
+                      }`}
+                    >
+                      {ch.last_message}
+                    </p>
+                  )}
+                  <div className="mt-auto flex flex-wrap gap-2 border-t border-border/60 pt-4">
                     <Button variant="outline" size="sm" onClick={() => openChannelConfig(ch)}>
+                      <Settings2 className="h-3.5 w-3.5" />
                       Configure
                     </Button>
-                    {isConfigured && (
+                    {configured && (
                       <>
                         <Button
                           variant="secondary"
@@ -2019,7 +2264,18 @@ export function AiWorkspace() {
                           onClick={() => void handleSendChannelSummary(ch)}
                         >
                           {channelBusy === `summary-${ch.id}` ? <Loader2 className="animate-spin" /> : <Send />}
-                          Send Report
+                          Report
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="ml-auto h-8 w-8 text-muted-foreground hover:text-destructive"
+                          disabled={channelBusy !== null}
+                          onClick={() => void handleDisconnectChannel(ch)}
+                          title={`Clear ${ch.name} credentials`}
+                          aria-label={`Disconnect ${ch.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
                         </Button>
                       </>
                     )}
@@ -2028,7 +2284,104 @@ export function AiWorkspace() {
               );
             })}
           </div>
-        </>
+
+          {/* Broadcast / Send Custom Notification Panel */}
+          <section className="rounded-xl border border-border bg-card p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold">Send Alert or Broadcast Message</h2>
+                <p className="text-xs text-muted-foreground">
+                  Dispatch an immediate operational message to one channel or all enabled ChatOps channels.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { label: "Deploy Notice", text: "[CrossPanel] Production deployment completed successfully. All services healthy." },
+                  { label: "Maintenance", text: "[CrossPanel] Scheduled maintenance starting in 10 minutes. Brief restart expected." },
+                  { label: "Security Alert", text: "[CrossPanel Security] Review firewall & WAF logs — anomalous traffic spike detected." },
+                ].map((tpl) => (
+                  <Button
+                    key={tpl.label}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-[11px]"
+                    onClick={() => setBroadcastMsg(tpl.text)}
+                  >
+                    {tpl.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
+            <form className="grid gap-3 md:grid-cols-[220px_minmax(0,1fr)_auto]" onSubmit={(e) => void handleBroadcastMessage(e)}>
+              <select
+                aria-label="ChatOps target channel"
+                className={inputCls}
+                value={broadcastTarget}
+                onChange={(e) => setBroadcastTarget(e.target.value)}
+              >
+                <option value="all">All enabled channels</option>
+                {chatops
+                  .filter((c) => isChannelConfigured(c))
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.display_name || "Configured"})
+                    </option>
+                  ))}
+              </select>
+              <input
+                className={inputCls}
+                placeholder="Type an operational alert or status message to deliver now..."
+                value={broadcastMsg}
+                onChange={(e) => setBroadcastMsg(e.target.value)}
+              />
+              <Button type="submit" disabled={!broadcastMsg.trim() || broadcasting}>
+                {broadcasting ? <Loader2 className="animate-spin" /> : <Send />}
+                Send Now
+              </Button>
+            </form>
+          </section>
+
+          {/* Delivery History Log */}
+          <section>
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-base font-semibold">Recent Delivery History ({chatopsHistory.length})</h2>
+              {chatopsHistory.length > 0 && (
+                <Button variant="ghost" size="sm" onClick={() => void handleClearChatOpsHistory()}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Clear Log
+                </Button>
+              )}
+            </div>
+            {chatopsHistory.length > 0 ? (
+              <Table
+                head={["Time (UTC)", "Channel", "Status", "Latency", "Message", "Result"]}
+                rows={chatopsHistory.map((h) => [
+                  <span key={h.id} className="font-mono text-xs text-muted-foreground">
+                    {h.timestamp.replace("T", " ").slice(0, 19)}
+                  </span>,
+                  h.channel_name,
+                  <Pill key={`${h.id}-st`} tone={h.status === "sent" ? "success" : "danger"}>
+                    {h.status}
+                  </Pill>,
+                  <span key={`${h.id}-ms`} className="font-mono text-xs">
+                    {h.latency_ms}ms
+                  </span>,
+                  <span key={`${h.id}-msg`} className="block max-w-xs truncate text-xs">
+                    {h.message_preview}
+                  </span>,
+                  <span key={`${h.id}-det`} className="block max-w-xs truncate text-xs text-muted-foreground">
+                    {h.detail}
+                  </span>,
+                ])}
+              />
+            ) : (
+              <p className="rounded-xl border border-border bg-card p-6 text-center text-sm text-muted-foreground">
+                No ChatOps deliveries yet. Configure a channel above and click Test or Report to verify delivery.
+              </p>
+            )}
+          </section>
+        </div>
       )}
 
       {/* =================================================================== */}
@@ -2469,6 +2822,15 @@ export function AiWorkspace() {
                 placeholder="Detailed rules and workflow steps for the AI..."
               />
             </label>
+            <label className="block space-y-1.5 text-sm">
+              <span>Quick Starter Prompt (optional)</span>
+              <input
+                className={inputCls}
+                value={skillForm.starter_prompt}
+                onChange={(e) => setSkillForm((f) => ({ ...f, starter_prompt: e.target.value }))}
+                placeholder="Default prompt prefilled when clicking Use on this skill"
+              />
+            </label>
             <label className="flex items-center justify-between text-xs">
               <span>Enable immediately</span>
               <Switch checked={skillForm.enabled} onCheckedChange={(v) => setSkillForm((f) => ({ ...f, enabled: v }))} />
@@ -2488,11 +2850,11 @@ export function AiWorkspace() {
 
       {/* ChatOps Channel Config Modal */}
       <Dialog open={editingChannel !== null} onOpenChange={(open) => { if (!open) setEditingChannel(null); }}>
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{editingChannel?.name} ChatOps</DialogTitle>
             <DialogDescription>
-              Configure real credentials to send test alerts and live server reports to {editingChannel?.name}.
+              Configure real credentials to send test alerts, broadcasts, and live server reports to {editingChannel?.name}.
             </DialogDescription>
           </DialogHeader>
           {editingChannel && (
@@ -2514,18 +2876,52 @@ export function AiWorkspace() {
                     <span>
                       Telegram Bot Token{" "}
                       {editingChannel.has_bot_token && (
-                        <span className="text-xs text-muted-foreground">(saved: {editingChannel.bot_token_masked})</span>
+                        <span className="text-xs text-muted-foreground">(saved: {editingChannel.bot_token_masked} — leave blank to keep)</span>
                       )}
                     </span>
-                    <input
-                      type="password"
-                      className={`${inputCls} font-mono text-xs`}
-                      required={!editingChannel.has_bot_token}
-                      value={channelForm.bot_token}
-                      onChange={(e) => setChannelForm((f) => ({ ...f, bot_token: e.target.value }))}
-                      placeholder="123456:ABC-DEF..."
-                    />
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        className={`${inputCls} font-mono text-xs`}
+                        required={!editingChannel.has_bot_token}
+                        value={channelForm.bot_token}
+                        onChange={(e) => setChannelForm((f) => ({ ...f, bot_token: e.target.value }))}
+                        placeholder="123456:ABC-DEF..."
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="shrink-0"
+                        disabled={tgVerifying || (!channelForm.bot_token.trim() && !editingChannel.has_bot_token)}
+                        onClick={() => void handleVerifyTelegramBot()}
+                      >
+                        {tgVerifying ? <Loader2 className="animate-spin" /> : <CheckCircle2 />}
+                        Verify & Detect
+                      </Button>
+                    </div>
                   </label>
+
+                  {tgVerifyNote && (
+                    <div className="rounded-lg border border-border bg-secondary/40 p-3 text-xs">
+                      <p className="text-foreground">{tgVerifyNote}</p>
+                      {tgDetectedChats.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {tgDetectedChats.map((c) => (
+                            <button
+                              key={c.chat_id}
+                              type="button"
+                              onClick={() => setChannelForm((f) => ({ ...f, chat_id: c.chat_id }))}
+                              className="rounded-md border border-cyan/40 bg-cyan/10 px-2 py-1 font-mono text-[11px] text-cyan hover:bg-cyan/20"
+                            >
+                              {c.label} ({c.chat_id})
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <label className="block space-y-1.5 text-sm">
                     <span>Telegram Chat ID</span>
                     <input
@@ -2533,15 +2929,20 @@ export function AiWorkspace() {
                       className={`${inputCls} font-mono text-xs`}
                       value={channelForm.chat_id}
                       onChange={(e) => setChannelForm((f) => ({ ...f, chat_id: e.target.value }))}
-                      placeholder="-1001234567890"
+                      placeholder="-1001234567890 or personal chat ID"
                     />
                   </label>
                 </>
               ) : (
                 <label className="block space-y-1.5 text-sm">
-                  <span>Webhook URL</span>
+                  <span>
+                    Webhook URL{" "}
+                    {editingChannel.has_webhook_url && (
+                      <span className="text-xs text-muted-foreground">(saved — edit or keep current URL)</span>
+                    )}
+                  </span>
                   <input
-                    required
+                    required={!editingChannel.has_webhook_url}
                     type="url"
                     className={`${inputCls} font-mono text-xs`}
                     value={channelForm.webhook_url}
@@ -2551,7 +2952,11 @@ export function AiWorkspace() {
                         ? "https://discord.com/api/webhooks/..."
                         : editingChannel.id === "slack"
                           ? "https://hooks.slack.com/services/..."
-                          : "https://your-endpoint.example.com/webhook"
+                          : editingChannel.id === "teams"
+                            ? "https://outlook.office.com/webhook/..."
+                            : editingChannel.id === "lark"
+                              ? "https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                              : "https://your-endpoint.example.com/webhook"
                     }
                   />
                 </label>
@@ -2559,7 +2964,12 @@ export function AiWorkspace() {
 
               {editingChannel.id === "webhook" && (
                 <label className="block space-y-1.5 text-sm">
-                  <span>Optional Secret Header (`X-CrossPanel-Secret`)</span>
+                  <span>
+                    Optional Secret Header (`X-CrossPanel-Secret`){" "}
+                    {editingChannel.has_secret && (
+                      <span className="text-xs text-muted-foreground">(saved — leave blank to keep)</span>
+                    )}
+                  </span>
                   <input
                     type="password"
                     className={`${inputCls} font-mono text-xs`}
@@ -2570,19 +2980,44 @@ export function AiWorkspace() {
                 </label>
               )}
 
-              <label className="flex items-center justify-between text-xs">
-                <span>Enable channel for notifications</span>
-                <Switch checked={channelForm.enabled} onCheckedChange={(v) => setChannelForm((f) => ({ ...f, enabled: v }))} />
-              </label>
+              <div className="space-y-2.5 border-y border-border py-3 text-xs">
+                <label className="flex items-center justify-between">
+                  <span>Enable channel for notifications & broadcasts</span>
+                  <Switch checked={channelForm.enabled} onCheckedChange={(v) => setChannelForm((f) => ({ ...f, enabled: v }))} />
+                </label>
+                <label className="flex items-center justify-between">
+                  <span>Send live verification test message on save</span>
+                  <Switch
+                    checked={channelForm.test_on_save}
+                    onCheckedChange={(v) => setChannelForm((f) => ({ ...f, test_on_save: v }))}
+                  />
+                </label>
+              </div>
 
-              <div className="flex justify-end gap-2">
-                <Button type="button" variant="outline" onClick={() => setEditingChannel(null)}>
-                  Cancel
-                </Button>
-                <Button type="submit" disabled={channelBusy !== null}>
-                  {channelBusy === editingChannel.id ? <Loader2 className="animate-spin" /> : <Check />}
-                  Save Channel
-                </Button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {isChannelConfigured(editingChannel) ? (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    disabled={channelBusy !== null}
+                    onClick={() => void handleDisconnectChannel(editingChannel)}
+                  >
+                    <Trash2 />
+                    Disconnect
+                  </Button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex gap-2">
+                  <Button type="button" variant="outline" onClick={() => setEditingChannel(null)}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={channelBusy !== null}>
+                    {channelBusy === editingChannel.id ? <Loader2 className="animate-spin" /> : <Check />}
+                    Save Channel
+                  </Button>
+                </div>
               </div>
             </form>
           )}
