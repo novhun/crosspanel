@@ -312,30 +312,59 @@ def _read_tool_pid(tool_dir: str) -> Optional[int]:
     return None
 
 
-def _kill_tool_pid(tool_dir: str) -> None:
+def _kill_tool_pid(tool_dir: str, port: Optional[int] = None) -> None:
     pid_path = os.path.join(tool_dir, ".tool.pid")
-    if not os.path.isfile(pid_path):
-        return
-    try:
-        with open(pid_path, "r", encoding="utf-8") as pf:
-            pid = int(pf.read().strip())
-        if pid > 0:
-            try:
-                import psutil
-
-                proc = psutil.Process(pid)
-                proc.terminate()
+    killed_pids = set()
+    if os.path.isfile(pid_path):
+        try:
+            with open(pid_path, "r", encoding="utf-8") as pf:
+                pid = int(pf.read().strip())
+            if pid > 0:
+                killed_pids.add(pid)
                 try:
-                    proc.wait(timeout=2.0)
-                except psutil.TimeoutExpired:
-                    proc.kill()
-            except Exception:
-                if os.name != "nt":
-                    os.kill(pid, 15)
-    except Exception:
-        pass
+                    import psutil
+
+                    proc = psutil.Process(pid)
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                except Exception:
+                    if os.name != "nt":
+                        os.kill(pid, 15)
+        except Exception:
+            pass
+        try:
+            os.remove(pid_path)
+        except Exception:
+            pass
+
+    # Also clean up any orphaned tool processes still bound to this tool_dir or port
+    # (prevents duplicate Windows SO_REUSEADDR php.exe listeners serving stale config)
     try:
-        os.remove(pid_path)
+        import psutil
+
+        norm_dir = os.path.normcase(os.path.abspath(tool_dir))
+        port_tokens = (f":{port}",) if port else ()
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            pid = proc.info.get("pid")
+            if not pid or pid in killed_pids or pid == os.getpid():
+                continue
+            cmdline = proc.info.get("cmdline") or []
+            joined = " ".join(str(c) for c in cmdline)
+            joined_norm = os.path.normcase(joined)
+            matches_dir = norm_dir in joined_norm
+            matches_port = bool(port_tokens and any(tok in joined for tok in port_tokens) and any(k in joined_norm for k in ("php", "pgadmin", "mongo-express")))
+            if matches_dir or matches_port:
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except psutil.TimeoutExpired:
+                        proc.kill()
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -423,7 +452,7 @@ def _find_php_bin() -> Optional[str]:
 
 async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
     tool_dir = os.path.join(DB_TOOLS_DIR, tool_id)
-    _kill_tool_pid(tool_dir)
+    _kill_tool_pid(tool_dir, port=port)
     os.makedirs(tool_dir, exist_ok=True)
     log_path = os.path.join(tool_dir, "tool.log")
     popen_kw = _detached_popen_kwargs()
@@ -432,16 +461,28 @@ async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
         php_bin = _find_php_bin()
         if not php_bin:
             return {"success": False, "message": "PHP runtime is required to serve native phpMyAdmin/Adminer. Install PHP-FPM first or choose Docker mode."}
+        php_ini: Optional[str] = None
+        if os.name == "nt":
+            php_ini = PackageManagerService.ensure_php_win_extensions(php_bin)
         doc_root = tool_dir
         if not os.path.isfile(os.path.join(doc_root, "index.php")):
             if tool_id == "phpmyadmin" and os.path.isdir("/usr/share/phpmyadmin"):
                 doc_root = "/usr/share/phpmyadmin"
             elif tool_id == "adminer" and os.path.isfile("/usr/share/adminer/adminer.php"):
                 doc_root = "/usr/share/adminer"
+        php_cmd = [php_bin]
+        if php_ini and os.path.isfile(php_ini):
+            php_cmd.extend(["-c", php_ini])
+        php_cmd.extend(["-S", f"0.0.0.0:{port}", "-t", doc_root])
+        php_env = dict(os.environ)
+        php_dir = os.path.dirname(php_bin)
+        if php_dir and php_dir not in php_env.get("PATH", ""):
+            php_env["PATH"] = f"{php_dir}{os.pathsep}{php_env.get('PATH', '')}"
         with open(log_path, "ab") as out_fp:
             proc = subprocess.Popen(
-                [php_bin, "-S", f"0.0.0.0:{port}", "-t", doc_root],
+                php_cmd,
                 cwd=doc_root,
+                env=php_env,
                 stdout=out_fp,
                 stderr=out_fp,
                 **popen_kw,
@@ -1004,7 +1045,7 @@ async def control_database_tool(tool_id: str, action: str, req: ToolModeRequest 
 
     tool_dir = os.path.join(DB_TOOLS_DIR, tool_id)
     if action == "stop":
-        _kill_tool_pid(tool_dir)
+        _kill_tool_pid(tool_dir, port=port)
         return {"success": True, "message": f"{spec['name']} stopped."}
     return await _start_native_tool(tool_id, port)
 
@@ -1188,6 +1229,80 @@ async def list_databases(
     return items
 
 
+async def _run_mariadb_admin_sql(
+    sql: str,
+    db: Optional[AsyncSession] = None,
+    host: str = "127.0.0.1",
+    port: int = 3306,
+    admin_user: str = "root",
+    admin_password: str = "",
+) -> Dict[str, Any]:
+    """Run administrative MariaDB/MySQL SQL automatically trying empty, saved, and default passwords."""
+    user = admin_user or "root"
+    candidates: List[str] = []
+    if admin_password:
+        candidates.append(admin_password)
+    candidates.append("")
+    if db is not None:
+        try:
+            q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.user == user))
+            for row in q.scalars().all():
+                if row.db_password and row.db_password not in candidates:
+                    candidates.append(row.db_password)
+        except Exception:
+            pass
+    if "crosspanel" not in candidates:
+        candidates.append("crosspanel")
+
+    last_res: Dict[str, Any] = {"success": False, "stdout": "", "stderr": ""}
+    for pw in candidates:
+        res = await _run_mariadb_sql(sql, host=host, port=port, username=user, password=pw)
+        if res["success"]:
+            return res
+        last_res = res
+        err_low = (res.get("stderr") or "").lower()
+        if "access denied" not in err_low and "using password" not in err_low:
+            break
+    return last_res
+
+
+async def _run_postgres_admin_sql(
+    sql: str,
+    db: Optional[AsyncSession] = None,
+    host: str = "127.0.0.1",
+    port: int = 5432,
+    admin_user: str = "postgres",
+    admin_password: str = "",
+) -> Dict[str, Any]:
+    """Run administrative PostgreSQL SQL automatically trying empty, saved, and default passwords."""
+    user = admin_user or "postgres"
+    candidates: List[str] = []
+    if admin_password:
+        candidates.append(admin_password)
+    candidates.append("")
+    if db is not None:
+        try:
+            q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.user == user))
+            for row in q.scalars().all():
+                if row.db_password and row.db_password not in candidates:
+                    candidates.append(row.db_password)
+        except Exception:
+            pass
+    if "crosspanel" not in candidates:
+        candidates.append("crosspanel")
+
+    last_res: Dict[str, Any] = {"success": False, "stdout": "", "stderr": ""}
+    for pw in candidates:
+        res = await _run_postgres_sql(sql, host=host, port=port, username=user, password=pw)
+        if res["success"]:
+            return res
+        last_res = res
+        err_low = (res.get("stderr") or "").lower()
+        if "password" not in err_low and "authentication" not in err_low:
+            break
+    return last_res
+
+
 @router.post("/create")
 async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.name):
@@ -1220,15 +1335,16 @@ async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(req
             sql_parts.append(f"GRANT ALL PRIVILEGES ON `{req.name}`.* TO '{req.user}'@'%';")
             sql_parts.append(f"GRANT ALL PRIVILEGES ON `{req.name}`.* TO '{req.user}'@'localhost';")
             sql_parts.append("FLUSH PRIVILEGES;")
-        res = await _run_mariadb_sql(
+        res = await _run_mariadb_admin_sql(
             "\n".join(sql_parts),
+            db=db,
             host=host,
             port=port,
-            username=req.admin_user or "root",
-            password=req.admin_password or "",
+            admin_user=req.admin_user or "root",
+            admin_password=req.admin_password or "",
         )
         if not res["success"]:
-            raise HTTPException(status_code=400, detail=f"MariaDB/MySQL error: {res['stderr'] or 'Unable to connect as admin. Install/start MariaDB or pass admin credentials.'}")
+            raise HTTPException(status_code=400, detail=f"MariaDB/MySQL error: {res['stderr'] or 'Unable to connect to MariaDB. Make sure MariaDB is installed and running.'}")
     elif "postgres" in engine_low:
         stmts = []
         if req.user != "postgres":
@@ -1236,11 +1352,11 @@ async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(req
                 stmts.append(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{req.user}') THEN CREATE USER \"{req.user}\" WITH PASSWORD '{safe_pw}'; ELSE ALTER USER \"{req.user}\" WITH PASSWORD '{safe_pw}'; END IF; END $$;")
             else:
                 stmts.append(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{req.user}') THEN CREATE USER \"{req.user}\"; END IF; END $$;")
-        res_u = await _run_postgres_sql("\n".join(stmts) if stmts else "SELECT 1;", host=host, port=port, username=req.admin_user or "postgres", password=req.admin_password or "")
+        res_u = await _run_postgres_admin_sql("\n".join(stmts) if stmts else "SELECT 1;", db=db, host=host, port=port, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
         if not res_u["success"]:
             raise HTTPException(status_code=400, detail=f"PostgreSQL error: {res_u['stderr'] or 'Unable to connect to PostgreSQL server.'}")
         owner_clause = f' OWNER "{req.user}"' if req.user != "postgres" else ""
-        res_db = await _run_postgres_sql(f'CREATE DATABASE "{req.name}"{owner_clause};', host=host, port=port, username=req.admin_user or "postgres", password=req.admin_password or "")
+        res_db = await _run_postgres_admin_sql(f'CREATE DATABASE "{req.name}"{owner_clause};', db=db, host=host, port=port, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
         if not res_db["success"] and "already exists" not in res_db["stderr"].lower():
             raise HTTPException(status_code=400, detail=f"PostgreSQL CREATE DATABASE failed: {res_db['stderr']}")
     elif "mongo" in engine_low:
@@ -1322,24 +1438,48 @@ async def create_database_user(req: CreateDbUserRequest, _admin: User = Depends(
         else:
             sql.append(f"GRANT ALL PRIVILEGES ON *.* TO '{req.username}'@'%' WITH GRANT OPTION;")
         sql.append("FLUSH PRIVILEGES;")
-        res = await _run_mariadb_sql("\n".join(sql), username=req.admin_user or "root", password=req.admin_password or "")
+        res = await _run_mariadb_admin_sql("\n".join(sql), db=db, admin_user=req.admin_user or "root", admin_password=req.admin_password or "")
         if not res["success"]:
             raise HTTPException(status_code=400, detail=res["stderr"] or "Failed to create MariaDB user")
     elif "postgres" in low:
         sql = f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{req.username}') THEN CREATE USER \"{req.username}\" WITH PASSWORD '{safe_pw}'; ELSE ALTER USER \"{req.username}\" WITH PASSWORD '{safe_pw}'; END IF; END $$;"
         if target_db and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", target_db):
             sql += f'\nGRANT ALL PRIVILEGES ON DATABASE "{target_db}" TO "{req.username}";'
-        res = await _run_postgres_sql(sql, username=req.admin_user or "postgres", password=req.admin_password or "")
+        res = await _run_postgres_admin_sql(sql, db=db, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
         if not res["success"]:
             raise HTTPException(status_code=400, detail=res["stderr"] or "Failed to create PostgreSQL user")
     else:
         raise HTTPException(status_code=400, detail=f"User management not supported for {req.engine}")
 
-    # Sync stored credentials on any matching ManagedDatabase rows
+    # Sync stored credentials on any matching ManagedDatabase rows (and upsert granted DB so password is saved & shown)
     q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.user == req.username))
     for row in q.scalars().all():
         row.db_password = req.password
         row.connection_string = build_connection_string(row.engine, row.name, row.user, req.password, row.host, row.port)
+    if target_db and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", target_db):
+        default_port = 5432 if "postgres" in low else 3306
+        db_q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == target_db))
+        db_row = db_q.scalar_one_or_none()
+        conn_str = build_connection_string(req.engine, target_db, req.username, req.password, "127.0.0.1", default_port)
+        if db_row:
+            db_row.user = req.username
+            db_row.db_password = req.password
+            db_row.connection_string = conn_str
+        else:
+            db.add(
+                ManagedDatabase(
+                    name=target_db,
+                    engine=req.engine,
+                    user=req.username,
+                    db_password=req.password,
+                    connection_string=conn_str,
+                    host="127.0.0.1",
+                    port=default_port,
+                    size_mb=0,
+                    tables_count=0,
+                    run_mode="native",
+                )
+            )
     await db.commit()
     return {"success": True, "message": f"User '{req.username}' created & privileges granted on {req.engine}."}
 
@@ -1357,12 +1497,12 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
             f"ALTER USER IF EXISTS '{req.username}'@'localhost' IDENTIFIED BY '{safe_pw}';",
             "FLUSH PRIVILEGES;",
         ])
-        res = await _run_mariadb_sql(sql, username=req.admin_user or "root", password=req.admin_password or "")
+        res = await _run_mariadb_admin_sql(sql, db=db, admin_user=req.admin_user or "root", admin_password=req.admin_password or "")
         if not res["success"]:
             raise HTTPException(status_code=400, detail=res["stderr"] or "Failed to update password")
     elif "postgres" in low:
         sql = f'ALTER USER "{req.username}" WITH PASSWORD \'{safe_pw}\';'
-        res = await _run_postgres_sql(sql, username=req.admin_user or "postgres", password=req.admin_password or "")
+        res = await _run_postgres_admin_sql(sql, db=db, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
         if not res["success"]:
             raise HTTPException(status_code=400, detail=res["stderr"] or "Failed to update PostgreSQL password")
     elif "sqlite" in low:
@@ -1374,9 +1514,34 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
     if req.database_name:
         stmt = stmt.where(ManagedDatabase.name == req.database_name)
     res_rows = await db.execute(stmt)
-    for row in res_rows.scalars().all():
+    matched_rows = res_rows.scalars().all()
+    for row in matched_rows:
         row.db_password = req.new_password
         row.connection_string = build_connection_string(row.engine, row.name, row.user, req.new_password, row.host, row.port)
+    if req.database_name and not matched_rows:
+        default_port = 5432 if "postgres" in low else 3306 if ("maria" in low or "mysql" in low) else 0
+        db_q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == req.database_name))
+        existing_db = db_q.scalar_one_or_none()
+        conn_str = build_connection_string(req.engine, req.database_name, req.username, req.new_password, "127.0.0.1", default_port)
+        if existing_db:
+            existing_db.user = req.username
+            existing_db.db_password = req.new_password
+            existing_db.connection_string = conn_str
+        else:
+            db.add(
+                ManagedDatabase(
+                    name=req.database_name,
+                    engine=req.engine,
+                    user=req.username,
+                    db_password=req.new_password,
+                    connection_string=conn_str,
+                    host="127.0.0.1",
+                    port=default_port,
+                    size_mb=0,
+                    tables_count=0,
+                    run_mode="native",
+                )
+            )
     await db.commit()
     return {"success": True, "message": f"Password updated for '{req.username}' ({req.engine})."}
 
@@ -1773,7 +1938,8 @@ def _ensure_phpmyadmin_signon(tool_dir: str):
             "    $_SESSION['PMA_single_signon_port'] = (int)($_POST['port'] ?? 3306);\n"
             "    unset($_SESSION['PMA_single_signon_error_message']);\n"
             "    session_write_close();\n"
-            "    header('Location: /index.php?server=1');\n"
+            "    header('Cache-Control: no-store, no-cache, must-revalidate');\n"
+            "    header('Location: /index.php?server=1&_t=' . time());\n"
             "    exit;\n"
             "}\n"
             "\n"
@@ -1791,7 +1957,8 @@ def _ensure_phpmyadmin_signon(tool_dir: str):
             "            unset($_SESSION['PMA_single_signon_error_message']);\n"
             "            $db = !empty($data['db']) ? $data['db'] : '';\n"
             "            session_write_close();\n"
-            "            $target = '/index.php?server=1' . ($db ? '&db=' . urlencode($db) : '');\n"
+            "            $target = '/index.php?server=1' . ($db ? '&db=' . urlencode($db) : '') . '&_t=' . time();\n"
+            "            header('Cache-Control: no-store, no-cache, must-revalidate');\n"
             "            header('Location: ' . $target);\n"
             "            exit;\n"
             "        }\n"
@@ -1889,9 +2056,32 @@ async def auto_login_database_panel(
         chosen_info = await _detect_tool(chosen_id)
 
     port = DB_TOOL_SPECS[chosen_id]["default_port"]
+    needs_restart = False
     if chosen_id == "phpmyadmin":
         _ensure_phpmyadmin_signon(os.path.join(DB_TOOLS_DIR, "phpmyadmin"))
-    if not chosen_info["running"]:
+    if chosen_id in ("phpmyadmin", "adminer") and chosen_info["native_installed"] and os.name == "nt":
+        php_bin = _find_php_bin()
+        if php_bin:
+            php_ini = PackageManagerService.ensure_php_win_extensions(php_bin)
+            pid_path = os.path.join(DB_TOOLS_DIR, chosen_id, ".tool.pid")
+            if php_ini and os.path.isfile(php_ini) and os.path.isfile(pid_path):
+                if os.path.getmtime(php_ini) > os.path.getmtime(pid_path):
+                    needs_restart = True
+            # Detect orphaned duplicate php.exe processes bound to the same port/dir
+            try:
+                import psutil
+
+                norm_dir = os.path.normcase(os.path.abspath(os.path.join(DB_TOOLS_DIR, chosen_id)))
+                matches = 0
+                for proc in psutil.process_iter(["cmdline"]):
+                    joined = os.path.normcase(" ".join(str(c) for c in (proc.info.get("cmdline") or [])))
+                    if norm_dir in joined or (f":{port}" in joined and "php" in joined):
+                        matches += 1
+                if matches > 1:
+                    needs_restart = True
+            except Exception:
+                pass
+    if not chosen_info["running"] or needs_restart:
         if chosen_info["native_installed"]:
             start_res = await _start_native_tool(chosen_id, port)
             if not start_res.get("success"):

@@ -1691,6 +1691,89 @@ class PackageManagerService:
         return [], ""
 
     @classmethod
+    def ensure_php_win_extensions(cls, php_path_or_dir: str) -> Optional[str]:
+        """Ensure Windows php.ini exists with absolute extension_dir and core DB/web extensions enabled (mysqli, mbstring, openssl, etc.)."""
+        if not php_path_or_dir:
+            return None
+        php_dir = os.path.dirname(php_path_or_dir) if os.path.isfile(php_path_or_dir) else php_path_or_dir
+        if not os.path.isdir(php_dir):
+            return None
+        ext_dir = os.path.join(php_dir, "ext")
+        ini_path = os.path.join(php_dir, "php.ini")
+        dev_ini = os.path.join(php_dir, "php.ini-development")
+        prod_ini = os.path.join(php_dir, "php.ini-production")
+
+        if not os.path.isfile(ini_path):
+            src_ini = dev_ini if os.path.isfile(dev_ini) else (prod_ini if os.path.isfile(prod_ini) else None)
+            if src_ini:
+                try:
+                    shutil.copyfile(src_ini, ini_path)
+                except Exception:
+                    return None
+            else:
+                try:
+                    with open(ini_path, "w", encoding="utf-8") as f:
+                        f.write("[PHP]\n")
+                except Exception:
+                    return None
+
+        try:
+            with open(ini_path, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+        except Exception:
+            return ini_path
+
+        changed = False
+        if os.path.isdir(ext_dir):
+            abs_ext = ext_dir.replace("\\", "/")
+            ext_dir_line = f'extension_dir = "{abs_ext}"'
+            if re.search(r'(?m)^extension_dir\s*=', txt):
+                new_txt = re.sub(r'(?m)^extension_dir\s*=.*$', ext_dir_line, txt, count=1)
+            elif re.search(r'(?m)^;\s*extension_dir\s*=\s*"ext"', txt):
+                new_txt = re.sub(r'(?m)^;\s*extension_dir\s*=\s*"ext".*$', ext_dir_line, txt, count=1)
+            else:
+                new_txt = txt + f"\n{ext_dir_line}\n"
+            if new_txt != txt:
+                txt = new_txt
+                changed = True
+
+            core_exts = (
+                "curl",
+                "fileinfo",
+                "gd",
+                "intl",
+                "mbstring",
+                "mysqli",
+                "openssl",
+                "pdo_mysql",
+                "pdo_pgsql",
+                "pdo_sqlite",
+                "pgsql",
+                "sqlite3",
+                "zip",
+            )
+            for ext in core_exts:
+                dll_path = os.path.join(ext_dir, f"php_{ext}.dll")
+                if not os.path.isfile(dll_path):
+                    continue
+                if re.search(rf"(?m)^\s*extension\s*=\s*(?:php_)?{re.escape(ext)}(?:\.dll)?\s*$", txt):
+                    continue
+                commented_pat = rf"(?m)^;\s*extension\s*=\s*(?:php_)?{re.escape(ext)}(?:\.dll)?\s*$"
+                if re.search(commented_pat, txt):
+                    txt = re.sub(commented_pat, f"extension={ext}", txt, count=1)
+                else:
+                    txt += f"\nextension={ext}\n"
+                changed = True
+
+        if changed:
+            try:
+                with open(ini_path, "w", encoding="utf-8") as f:
+                    f.write(txt)
+            except Exception:
+                pass
+        return ini_path
+
+    @classmethod
     def _post_install_win_portable(
         cls,
         key: str,
@@ -1719,14 +1802,7 @@ class PackageManagerService:
                     f.write(txt)
 
         elif key == "php-fpm":
-            ini_path = os.path.join(svc_dir, "php.ini")
-            dev_ini = os.path.join(svc_dir, "php.ini-development")
-            if not os.path.isfile(ini_path) and os.path.isfile(dev_ini):
-                with open(dev_ini, "r", encoding="utf-8", errors="replace") as f:
-                    txt = f.read()
-                txt = txt.replace(';extension_dir = "ext"', 'extension_dir = "ext"')
-                with open(ini_path, "w", encoding="utf-8") as f:
-                    f.write(txt)
+            cls.ensure_php_win_extensions(svc_dir)
 
         elif key == "mariadb":
             data_dir = os.path.join(svc_dir, "data")

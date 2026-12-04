@@ -118,8 +118,6 @@ export function DatabasesWorkspace() {
     engine: "MariaDB",
     user: "",
     password: "",
-    adminUser: "root",
-    adminPassword: "",
   });
   const [isCreatingDb, setIsCreatingDb] = useState(false);
 
@@ -130,14 +128,12 @@ export function DatabasesWorkspace() {
     username: "",
     password: "",
     grantDatabase: "",
-    adminUser: "root",
-    adminPassword: "",
   });
   const [isCreatingUser, setIsCreatingUser] = useState(false);
 
   // Change DB User Password Modal
   const [changePwTarget, setChangePwTarget] = useState<{ engine: string; username: string; dbName?: string | undefined } | null>(null);
-  const [changePwForm, setChangePwForm] = useState({ newPassword: "", adminUser: "root", adminPassword: "" });
+  const [changePwForm, setChangePwForm] = useState({ newPassword: "" });
   const [isUpdatingPw, setIsUpdatingPw] = useState(false);
 
   const loadLiveDatabaseData = async () => {
@@ -419,8 +415,6 @@ export function DatabasesWorkspace() {
         engine: createDbForm.engine,
         user: createDbForm.user.trim() || (createDbForm.engine === "PostgreSQL" ? "postgres" : "root"),
         password: createDbForm.password,
-        admin_user: createDbForm.adminUser.trim() || undefined,
-        admin_password: createDbForm.adminPassword || undefined,
       });
       toast.success(res.message);
       setCreateDbOpen(false);
@@ -444,8 +438,6 @@ export function DatabasesWorkspace() {
         username: createUserForm.username.trim(),
         password: createUserForm.password,
         grant_database: createUserForm.grantDatabase.trim() || undefined,
-        admin_user: createUserForm.adminUser.trim() || undefined,
-        admin_password: createUserForm.adminPassword || undefined,
       });
       toast.success(res.message);
       setCreateUserOpen(false);
@@ -469,12 +461,10 @@ export function DatabasesWorkspace() {
         username: changePwTarget.username,
         new_password: changePwForm.newPassword,
         database_name: changePwTarget.dbName,
-        admin_user: changePwForm.adminUser.trim() || undefined,
-        admin_password: changePwForm.adminPassword || undefined,
       });
       toast.success(res.message);
       setChangePwTarget(null);
-      setChangePwForm({ ...changePwForm, newPassword: "" });
+      setChangePwForm({ newPassword: "" });
       await loadLiveDatabaseData();
     } catch (err: any) {
       const detail = (err?.detail as any)?.detail || err?.message || "Failed to update password";
@@ -891,7 +881,7 @@ export function DatabasesWorkspace() {
                         title="Change password"
                         onClick={() => {
                           setChangePwTarget({ engine: u.engine, username: u.username });
-                          setChangePwForm({ newPassword: "", adminUser: u.engine === "PostgreSQL" ? "postgres" : "root", adminPassword: "" });
+                          setChangePwForm({ newPassword: "" });
                         }}
                         className="text-muted-foreground hover:text-cyan"
                       >
@@ -1129,11 +1119,7 @@ export function DatabasesWorkspace() {
                             variant="ghost"
                             onClick={() => {
                               setChangePwTarget({ engine: db.engine, username: db.user, dbName: db.name });
-                              setChangePwForm({
-                                newPassword: "",
-                                adminUser: db.engine === "PostgreSQL" ? "postgres" : "root",
-                                adminPassword: "",
-                              });
+                              setChangePwForm({ newPassword: "" });
                             }}
                           >
                             <KeyRound className="size-3.5 mr-1" />Change Password
@@ -1541,11 +1527,9 @@ export function DatabasesWorkspace() {
                 className={inputCls}
                 value={createDbForm.engine}
                 onChange={(e) => {
-                  const eng = e.target.value;
                   setCreateDbForm({
                     ...createDbForm,
-                    engine: eng,
-                    adminUser: eng === "PostgreSQL" ? "postgres" : "root",
+                    engine: e.target.value,
                   });
                 }}
               >
@@ -1586,28 +1570,6 @@ export function DatabasesWorkspace() {
                 onChange={(e) => setCreateDbForm({ ...createDbForm, password: e.target.value })}
               />
             </label>
-            {createDbForm.engine !== "SQLite" && (
-              <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-secondary/20 p-3">
-                <label className="block space-y-1 text-xs">
-                  <span className="text-muted-foreground">Admin Username</span>
-                  <input
-                    className={inputCls}
-                    value={createDbForm.adminUser}
-                    onChange={(e) => setCreateDbForm({ ...createDbForm, adminUser: e.target.value })}
-                  />
-                </label>
-                <label className="block space-y-1 text-xs">
-                  <span className="text-muted-foreground">Admin Password (if set)</span>
-                  <input
-                    type="password"
-                    className={inputCls}
-                    placeholder="Admin password"
-                    value={createDbForm.adminPassword}
-                    onChange={(e) => setCreateDbForm({ ...createDbForm, adminPassword: e.target.value })}
-                  />
-                </label>
-              </div>
-            )}
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" onClick={() => setCreateDbOpen(false)}>Cancel</Button>
               <Button type="submit" disabled={isCreatingDb}>
@@ -1637,7 +1599,6 @@ export function DatabasesWorkspace() {
                     setCreateUserForm({
                       ...createUserForm,
                       engine: e.target.value,
-                      adminUser: e.target.value === "PostgreSQL" ? "postgres" : "root",
                     })
                   }
                 >
@@ -1677,25 +1638,6 @@ export function DatabasesWorkspace() {
                 />
               </label>
             </div>
-            <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-secondary/20 p-3">
-              <label className="block space-y-1 text-xs">
-                <span className="text-muted-foreground">Admin Username</span>
-                <input
-                  className={inputCls}
-                  value={createUserForm.adminUser}
-                  onChange={(e) => setCreateUserForm({ ...createUserForm, adminUser: e.target.value })}
-                />
-              </label>
-              <label className="block space-y-1 text-xs">
-                <span className="text-muted-foreground">Admin Password</span>
-                <input
-                  type="password"
-                  className={inputCls}
-                  value={createUserForm.adminPassword}
-                  onChange={(e) => setCreateUserForm({ ...createUserForm, adminPassword: e.target.value })}
-                />
-              </label>
-            </div>
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" onClick={() => setCreateUserOpen(false)}>Cancel</Button>
               <Button type="submit" disabled={isCreatingUser}>
@@ -1722,19 +1664,9 @@ export function DatabasesWorkspace() {
                 type="password"
                 className={inputCls}
                 value={changePwForm.newPassword}
-                onChange={(e) => setChangePwForm({ ...changePwForm, newPassword: e.target.value })}
+                onChange={(e) => setChangePwForm({ newPassword: e.target.value })}
               />
             </label>
-            <div className="grid grid-cols-2 gap-3">
-              <label className="block space-y-1 text-xs">
-                <span className="text-muted-foreground">Admin User</span>
-                <input className={inputCls} value={changePwForm.adminUser} onChange={(e) => setChangePwForm({ ...changePwForm, adminUser: e.target.value })} />
-              </label>
-              <label className="block space-y-1 text-xs">
-                <span className="text-muted-foreground">Admin Password</span>
-                <input type="password" className={inputCls} value={changePwForm.adminPassword} onChange={(e) => setChangePwForm({ ...changePwForm, adminPassword: e.target.value })} />
-              </label>
-            </div>
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" onClick={() => setChangePwTarget(null)}>Cancel</Button>
               <Button type="submit" disabled={isUpdatingPw}>

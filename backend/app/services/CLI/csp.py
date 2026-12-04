@@ -575,23 +575,55 @@ async def cmd_db(args: argparse.Namespace) -> None:
         elif sub == "list":
             items = await list_databases(current_user=cli_admin, db=db)
             out_json(items) if as_json else print_table(
-                ["ID", "Name", "Engine", "User", "Host:Port", "Size MB", "Tables"],
-                [[d["id"], d["name"], d["engine"], d["user"], f"{d['host']}:{d['port']}", d["size_mb"], d["tables_count"]] for d in items],
+                ["ID", "Name", "Engine", "User", "Password", "Host:Port", "Size MB", "Tables"],
+                [
+                    [
+                        d["id"],
+                        d["name"],
+                        d["engine"],
+                        d["user"],
+                        d.get("password") or "-",
+                        f"{d['host']}:{d['port']}",
+                        d["size_mb"],
+                        d["tables_count"],
+                    ]
+                    for d in items
+                ],
             )
         elif sub == "create":
             if not args.name:
-                err("Database name required: csp db create <name> [--engine sqlite|mariadb|postgresql]")
+                err("Database name required: csp db create <name> [--engine sqlite|mariadb|postgresql] [--user <user>] [--password <pw>]")
                 return
+            import secrets
+
+            pw = args.password
+            if not pw and args.engine.lower() != "sqlite" and args.user not in ("root", "postgres"):
+                pw = secrets.token_urlsafe(12)
             req = CreateDatabaseRequest(
                 name=args.name,
                 engine=args.engine,
                 user=args.user,
-                password=args.password,
+                password=pw,
                 host=args.host,
                 port=args.port,
             )
             res = await create_database(req, _admin=cli_admin, db=db)
-            out_json(res) if as_json else ok(f"Created database '{args.name}' ({args.engine})")
+            if as_json:
+                out_json(res)
+            else:
+                db_info = res.get("database") or {}
+                ok(f"Created database '{args.name}' ({args.engine})")
+                print_table(
+                    ["Field", "Value"],
+                    [
+                        ["Database", db_info.get("name", args.name)],
+                        ["Engine", db_info.get("engine", args.engine)],
+                        ["User", db_info.get("user", args.user)],
+                        ["Password", db_info.get("password") or pw or "-"],
+                        ["Host:Port", f"{db_info.get('host', args.host)}:{db_info.get('port', args.port or '-')}"],
+                        ["Connection String", db_info.get("connection_string") or "-"],
+                    ],
+                )
         elif sub == "delete":
             if not args.name:
                 err("Database name required: csp db delete <name>")
