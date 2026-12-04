@@ -17,8 +17,8 @@ if errorlevel 1 (
 )
 
 if not exist "node_modules\" (
-    echo [INFO] Installing frontend dependencies (npm install)...
-    npm install --legacy-peer-deps
+    echo [INFO] Installing frontend dependencies ^(npm install^)...
+    call npm install --legacy-peer-deps
     if errorlevel 1 (
         echo [ERROR] npm install failed.
         pause
@@ -31,7 +31,7 @@ echo [INFO] Frontend URL: http://localhost:5173
 echo ===================================================
 echo.
 
-npm run dev -- %*
+call npm run dev -- %*
 
 if errorlevel 1 (
     echo.

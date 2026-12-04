@@ -48,7 +48,7 @@ if errorlevel 1 (
 
 cd /d "%~dp0frontend"
 if not exist "node_modules\" (
-    echo [INFO] Installing frontend dependencies (npm install --legacy-peer-deps)...
+    echo [INFO] Installing frontend dependencies ^(npm install --legacy-peer-deps^)...
     call npm install --legacy-peer-deps
 )
 
