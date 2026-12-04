@@ -102,6 +102,17 @@ async def _ensure_db():
     await init_db()
 
 
+def _cli_admin_user():
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        id=0,
+        username="cli",
+        email="cli@localhost",
+        role="superadmin",
+        is_active=True,
+    )
+
+
 # ==============================================================================
 # Overview & Interactive Menu
 # ==============================================================================
@@ -314,7 +325,7 @@ async def cmd_system(args: argparse.Namespace) -> None:
             [[d["mountpoint"], d["device"], d["fstype"], d["used_gb"], d["total_gb"], f"{d['percent']}%"] for d in data.get("disks", [])],
         )
     elif sub == "processes":
-        procs = await list_system_processes(limit=getattr(args, "limit", 25))
+        procs = await list_system_processes(sort_by="cpu", limit=getattr(args, "limit", 25), search=None)
         data = [p.model_dump() if hasattr(p, "model_dump") else dict(p) for p in procs]
         if as_json:
             out_json(data)
@@ -334,9 +345,11 @@ async def cmd_system(args: argparse.Namespace) -> None:
         else:
             ok(res.get("message", f"Process {pid} terminated"))
     elif sub == "logs":
+        await _ensure_db()
         cat = getattr(args, "category", "System") or "System"
         lines = getattr(args, "lines", 40) or 40
-        res = await get_system_logs(lines=lines, category=cat)
+        async with AsyncSessionLocal() as db:
+            res = await get_system_logs(lines=lines, category=cat, db=db)
         if as_json:
             out_json(res)
             return
@@ -551,6 +564,7 @@ async def cmd_db(args: argparse.Namespace) -> None:
     sub = getattr(args, "sub", "list") or "list"
     as_json = getattr(args, "json", False)
 
+    cli_admin = _cli_admin_user()
     async with AsyncSessionLocal() as db:
         if sub == "engines":
             items = await list_database_engines()
@@ -559,7 +573,7 @@ async def cmd_db(args: argparse.Namespace) -> None:
                 [[e["name"], e["status"], "yes" if e["installed"] else "no", e["active_mode"], e["port"], e["native_version"] or "-"] for e in items],
             )
         elif sub == "list":
-            items = await list_databases(db)
+            items = await list_databases(current_user=cli_admin, db=db)
             out_json(items) if as_json else print_table(
                 ["ID", "Name", "Engine", "User", "Host:Port", "Size MB", "Tables"],
                 [[d["id"], d["name"], d["engine"], d["user"], f"{d['host']}:{d['port']}", d["size_mb"], d["tables_count"]] for d in items],
@@ -576,22 +590,22 @@ async def cmd_db(args: argparse.Namespace) -> None:
                 host=args.host,
                 port=args.port,
             )
-            res = await create_database(req, db)
+            res = await create_database(req, _admin=cli_admin, db=db)
             out_json(res) if as_json else ok(f"Created database '{args.name}' ({args.engine})")
         elif sub == "delete":
             if not args.name:
                 err("Database name required: csp db delete <name>")
                 return
-            res = await delete_database(args.name, db)
+            res = await delete_database(args.name, _admin=cli_admin, db=db)
             out_json(res) if as_json else ok(res.get("message", f"Deleted {args.name}"))
         elif sub == "backup":
             if not args.name:
                 err("Database name required: csp db backup <name>")
                 return
-            res = await create_database_backup(args.name, db)
+            res = await create_database_backup(args.name, storage_connection_id=None, remote_path="", db=db)
             out_json(res) if as_json else ok(res.get("message", f"Backup created for {args.name}"))
         elif sub == "backups":
-            items = await list_backups(db)
+            items = await list_backups(db=db)
             out_json(items) if as_json else print_table(
                 ["ID", "Filename", "Database", "Engine", "Size", "Time"],
                 [[b["id"], b["filename"], b.get("database_name"), b["engine"], b["size"], b["time"]] for b in items],
@@ -600,7 +614,7 @@ async def cmd_db(args: argparse.Namespace) -> None:
             if not args.filename:
                 err("Backup filename required: csp db restore <filename>")
                 return
-            res = await restore_backup(args.filename, db)
+            res = await restore_backup(args.filename, _admin=cli_admin, db=db)
             out_json(res) if as_json else ok(res.get("message", f"Restored {args.filename}"))
         elif sub == "query":
             if not args.name or not args.sql:
@@ -748,9 +762,10 @@ async def cmd_firewall(args: argparse.Namespace) -> None:
     sub = getattr(args, "sub", "list") or "list"
     as_json = getattr(args, "json", False)
 
+    cli_admin = _cli_admin_user()
     async with AsyncSessionLocal() as db:
         if sub == "list":
-            rules = await get_firewall_rules(db)
+            rules = await get_firewall_rules(db=db)
             out_json(rules) if as_json else print_table(
                 ["ID", "Name", "Port", "Protocol", "Action", "Dir", "OS"],
                 [[r.get("id", "-"), r.get("name"), r.get("port"), r.get("protocol"), r.get("action"), r.get("direction", "IN"), r.get("os_type", "-")] for r in rules],
@@ -767,16 +782,16 @@ async def cmd_firewall(args: argparse.Namespace) -> None:
                 direction=args.direction,
                 enabled=True,
             )
-            res = await add_firewall_rule(rule_in, db)
+            res = await add_firewall_rule(rule_in, _admin=cli_admin, db=db)
             out_json(res) if as_json else ok(res.get("os_result", {}).get("message", f"Rule added for port {args.target}"))
         elif sub == "delete":
             if not args.target:
                 err("Rule ID or name required: csp firewall delete <id_or_name>")
                 return
-            res = await delete_firewall_rule(str(args.target), db)
+            res = await delete_firewall_rule(str(args.target), _admin=cli_admin, db=db)
             out_json(res) if as_json else ok(f"Firewall rule '{args.target}' deleted")
         elif sub == "backup":
-            rules = await get_firewall_rules(db)
+            rules = await get_firewall_rules(db=db)
             out_file = args.file or "crosspanel-firewall-backup.json"
             Path(out_file).write_text(json.dumps({"rules": rules}, indent=2, default=str), encoding="utf-8")
             ok(f"Backed up {len(rules)} firewall rules to {out_file}")
@@ -800,7 +815,8 @@ async def cmd_firewall(args: argparse.Namespace) -> None:
                         direction=r.get("direction") or "IN",
                         enabled=bool(r.get("enabled", True)),
                     ),
-                    db,
+                    _admin=cli_admin,
+                    db=db,
                 )
                 count += 1
             ok(f"Restored {count} firewall rules from {in_file}")

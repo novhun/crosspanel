@@ -265,20 +265,51 @@ def check_port(host: str, port: int, timeout: float = 1.0) -> bool:
         return False
 
 
+def _is_pid_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        import psutil
+
+        if not psutil.pid_exists(pid):
+            return False
+        proc = psutil.Process(pid)
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        if os.name == "nt":
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except Exception:
+            return False
+
+
+def _detached_popen_kwargs() -> Dict[str, Any]:
+    if os.name == "nt":
+        flags = 0
+        for flag_name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+            flags |= getattr(subprocess, flag_name, 0)
+        return {"creationflags": flags, "stdin": subprocess.DEVNULL, "close_fds": True}
+    return {"start_new_session": True, "stdin": subprocess.DEVNULL}
+
+
 def _read_tool_pid(tool_dir: str) -> Optional[int]:
     pid_path = os.path.join(tool_dir, ".tool.pid")
     if not os.path.isfile(pid_path):
         return None
     try:
-        pid = int(open(pid_path, "r", encoding="utf-8").read().strip())
-        os.kill(pid, 0)
-        return pid
+        with open(pid_path, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
+        if _is_pid_running(pid):
+            return pid
     except Exception:
-        try:
-            os.remove(pid_path)
-        except Exception:
-            pass
-        return None
+        pass
+    try:
+        os.remove(pid_path)
+    except Exception:
+        pass
+    return None
 
 
 def _kill_tool_pid(tool_dir: str) -> None:
@@ -286,8 +317,21 @@ def _kill_tool_pid(tool_dir: str) -> None:
     if not os.path.isfile(pid_path):
         return
     try:
-        pid = int(open(pid_path, "r", encoding="utf-8").read().strip())
-        os.kill(pid, 15)
+        with open(pid_path, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
+        if pid > 0:
+            try:
+                import psutil
+
+                proc = psutil.Process(pid)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+            except Exception:
+                if os.name != "nt":
+                    os.kill(pid, 15)
     except Exception:
         pass
     try:
@@ -371,7 +415,10 @@ async def _detect_tool(tool_id: str) -> Dict[str, Any]:
 
 
 def _find_php_bin() -> Optional[str]:
-    return PackageManagerService.find_binary(["php", "php8.3", "php8.2", "php8.1", "php.exe"])
+    return (
+        PackageManagerService.find_binary(["php.exe", "php", "php8.3", "php8.2", "php8.1"], service_key="php-fpm")
+        or PackageManagerService.find_binary(["php", "php8.3", "php8.2", "php8.1", "php.exe"])
+    )
 
 
 async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
@@ -379,6 +426,7 @@ async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
     _kill_tool_pid(tool_dir)
     os.makedirs(tool_dir, exist_ok=True)
     log_path = os.path.join(tool_dir, "tool.log")
+    popen_kw = _detached_popen_kwargs()
 
     if tool_id in ("phpmyadmin", "adminer"):
         php_bin = _find_php_bin()
@@ -390,35 +438,42 @@ async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
                 doc_root = "/usr/share/phpmyadmin"
             elif tool_id == "adminer" and os.path.isfile("/usr/share/adminer/adminer.php"):
                 doc_root = "/usr/share/adminer"
-        out_fp = open(log_path, "ab")
-        proc = subprocess.Popen(
-            [php_bin, "-S", f"0.0.0.0:{port}", "-t", doc_root],
-            cwd=doc_root,
-            stdout=out_fp,
-            stderr=out_fp,
-            start_new_session=True,
-        )
+        with open(log_path, "ab") as out_fp:
+            proc = subprocess.Popen(
+                [php_bin, "-S", f"0.0.0.0:{port}", "-t", doc_root],
+                cwd=doc_root,
+                stdout=out_fp,
+                stderr=out_fp,
+                **popen_kw,
+            )
         with open(os.path.join(tool_dir, ".tool.pid"), "w", encoding="utf-8") as f:
             f.write(str(proc.pid))
         await asyncio.sleep(0.5)
+        if proc.poll() is not None:
+            tail = ""
+            if os.path.isfile(log_path):
+                with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                    tail = "\n".join(lf.read().splitlines()[-8:]).strip()
+            return {"success": False, "message": f"{DB_TOOL_SPECS[tool_id]['name']} exited immediately after launch.{(' Logs: ' + tail) if tail else ''}"}
         return {"success": True, "url": f"http://localhost:{port}", "message": f"{DB_TOOL_SPECS[tool_id]['name']} started natively on port {port}."}
 
     if tool_id == "pgadmin":
-        venv_py = os.path.join(tool_dir, ".venv", "Scripts" if os.name == "nt" else "bin", "python")
+        py_name = "python.exe" if os.name == "nt" else "python"
+        venv_py = os.path.join(tool_dir, ".venv", "Scripts" if os.name == "nt" else "bin", py_name)
         if not os.path.isfile(venv_py):
             return {"success": False, "message": "pgAdmin native venv not found. Install pgAdmin 4 first."}
         env = dict(os.environ)
         env["PGADMIN_LISTEN_PORT"] = str(port)
         env["PGADMIN_LISTEN_ADDRESS"] = "0.0.0.0"
-        out_fp = open(log_path, "ab")
-        proc = subprocess.Popen(
-            [venv_py, "-m", "pgadmin4"],
-            cwd=tool_dir,
-            env=env,
-            stdout=out_fp,
-            stderr=out_fp,
-            start_new_session=True,
-        )
+        with open(log_path, "ab") as out_fp:
+            proc = subprocess.Popen(
+                [venv_py, "-m", "pgadmin4"],
+                cwd=tool_dir,
+                env=env,
+                stdout=out_fp,
+                stderr=out_fp,
+                **popen_kw,
+            )
         with open(os.path.join(tool_dir, ".tool.pid"), "w", encoding="utf-8") as f:
             f.write(str(proc.pid))
         await asyncio.sleep(0.8)
@@ -431,8 +486,8 @@ async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
             env = dict(os.environ)
             env["VCAP_APP_PORT"] = str(port)
             env["ME_CONFIG_SITE_PORT"] = str(port)
-            out_fp = open(log_path, "ab")
-            proc = subprocess.Popen([node_bin, app_js], cwd=tool_dir, env=env, stdout=out_fp, stderr=out_fp, start_new_session=True)
+            with open(log_path, "ab") as out_fp:
+                proc = subprocess.Popen([node_bin, app_js], cwd=tool_dir, env=env, stdout=out_fp, stderr=out_fp, **popen_kw)
             with open(os.path.join(tool_dir, ".tool.pid"), "w", encoding="utf-8") as f:
                 f.write(str(proc.pid))
             return {"success": True, "url": f"http://localhost:{port}", "message": f"Mongo Express started on port {port}."}
@@ -478,6 +533,41 @@ def _find_maria_bin(names: List[str]) -> Optional[str]:
     )
 
 
+async def _exec_subprocess_capture(
+    cmd: List[str],
+    stdin_bytes: Optional[bytes] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout: float = 12.0,
+    timeout_msg: str = "Command timed out.",
+) -> Dict[str, Any]:
+    """Run a subprocess safely across all asyncio event loops (including Windows SelectorEventLoop under uvicorn --reload)."""
+    def _run_sync() -> Dict[str, Any]:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            cp = subprocess.run(
+                cmd,
+                input=stdin_bytes,
+                stdin=None if stdin_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=timeout,
+                creationflags=creationflags,
+            )
+            return {
+                "success": cp.returncode == 0,
+                "stdout": (cp.stdout or b"").decode("utf-8", errors="replace").strip(),
+                "stderr": (cp.stderr or b"").decode("utf-8", errors="replace").strip(),
+                "returncode": cp.returncode,
+            }
+        except subprocess.TimeoutExpired:
+            return {"success": False, "stdout": "", "stderr": timeout_msg, "returncode": -1}
+        except Exception as exc:
+            return {"success": False, "stdout": "", "stderr": str(exc), "returncode": -1}
+
+    return await asyncio.to_thread(_run_sync)
+
+
 async def _run_mariadb_sql(
     sql: str,
     host: str = "127.0.0.1",
@@ -498,25 +588,17 @@ async def _run_mariadb_sql(
             env["MYSQL_PWD"] = password
         if database:
             cmd.append(database)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        res = await _exec_subprocess_capture(
+            cmd,
+            stdin_bytes=sql.encode("utf-8"),
             env=env,
+            timeout=12.0,
+            timeout_msg="MariaDB/MySQL query timed out.",
         )
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=12.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            return {"success": False, "stdout": "", "stderr": "MariaDB/MySQL query timed out."}
         return {
-            "success": proc.returncode == 0,
-            "stdout": out.decode("utf-8", errors="replace").strip(),
-            "stderr": err.decode("utf-8", errors="replace").strip(),
+            "success": res["success"],
+            "stdout": res["stdout"],
+            "stderr": res["stderr"],
         }
 
     if container:
@@ -527,24 +609,16 @@ async def _run_mariadb_sql(
         docker_cmd.extend([container, "mariadb" if "mariadb" in container else "mysql", f"-u{username}", "--batch", "--raw"])
         if database:
             docker_cmd.append(database)
-        proc = await asyncio.create_subprocess_exec(
-            *docker_cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        res = await _exec_subprocess_capture(
+            docker_cmd,
+            stdin_bytes=sql.encode("utf-8"),
+            timeout=12.0,
+            timeout_msg="MariaDB Docker query timed out.",
         )
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=12.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            return {"success": False, "stdout": "", "stderr": "MariaDB Docker query timed out."}
         return {
-            "success": proc.returncode == 0,
-            "stdout": out.decode("utf-8", errors="replace").strip(),
-            "stderr": err.decode("utf-8", errors="replace").strip(),
+            "success": res["success"],
+            "stdout": res["stdout"],
+            "stderr": res["stderr"],
         }
 
     return {"success": False, "stdout": "", "stderr": f"MariaDB/MySQL server is not reachable on {host}:{port} and no local mariadb/mysql client binary was found."}
@@ -579,29 +653,21 @@ async def _run_postgres_sql(
         if tuples_only:
             cmd.append("-t")
         cmd.extend(["-A", "-F", "\t", "-c", sql])
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        res = await _exec_subprocess_capture(
+            cmd,
+            stdin_bytes=None,
             env=env,
+            timeout=12.0,
+            timeout_msg="PostgreSQL query timed out.",
         )
-        try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=12.0)
-        except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            return {"success": False, "stdout": "", "stderr": "PostgreSQL query timed out."}
-        if proc.returncode != 0 and get_os_type() == "linux" and not password and (username in ("postgres", "")):
+        if not res["success"] and get_os_type() == "linux" and not password and (username in ("postgres", "")):
             rc2, out2, err2 = await PackageManagerService.run_shell(f"sudo -n -u postgres psql -w -d {database or 'postgres'} -A -F $'\\t' -c {json.dumps(sql)}", timeout=10.0)
             if rc2 == 0:
                 return {"success": True, "stdout": out2, "stderr": err2}
         return {
-            "success": proc.returncode == 0,
-            "stdout": out.decode("utf-8", errors="replace").strip(),
-            "stderr": err.decode("utf-8", errors="replace").strip(),
+            "success": res["success"],
+            "stdout": res["stdout"],
+            "stderr": res["stderr"],
         }
 
     return {"success": False, "stdout": "", "stderr": f"PostgreSQL server is not reachable on {host}:{port}."}

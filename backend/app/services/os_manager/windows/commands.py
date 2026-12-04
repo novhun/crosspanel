@@ -89,9 +89,10 @@ class WindowsCommands:
 
     @classmethod
     async def run_powershell(cls, cmd: str, timeout: float = 10.0) -> Dict[str, Any]:
+        ps_args = ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd]
         try:
             proc = await asyncio.create_subprocess_exec(
-                "powershell", "-NoProfile", "-NonInteractive", "-Command", cmd,
+                *ps_args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -102,6 +103,30 @@ class WindowsCommands:
                 "stderr": stderr.decode("utf-8", errors="ignore").strip(),
                 "exit_code": proc.returncode,
             }
+        except NotImplementedError:
+            def _run_sync() -> Dict[str, Any]:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                try:
+                    cp = subprocess.run(
+                        ps_args,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=timeout,
+                        creationflags=creationflags,
+                    )
+                    return {
+                        "success": cp.returncode == 0,
+                        "stdout": (cp.stdout or b"").decode("utf-8", errors="ignore").strip(),
+                        "stderr": (cp.stderr or b"").decode("utf-8", errors="ignore").strip(),
+                        "exit_code": cp.returncode,
+                    }
+                except subprocess.TimeoutExpired:
+                    return {"success": False, "stdout": "", "stderr": "PowerShell command timed out", "exit_code": -1}
+                except Exception as exc:
+                    return {"success": False, "stdout": "", "stderr": str(exc), "exit_code": -1}
+
+            return await asyncio.to_thread(_run_sync)
         except asyncio.TimeoutError:
             try:
                 proc.kill()

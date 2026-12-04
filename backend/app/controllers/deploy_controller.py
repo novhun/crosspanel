@@ -627,15 +627,27 @@ def _read_pid(app_dir: str) -> Optional[int]:
     if not os.path.isfile(pid_file):
         return None
     try:
-        pid = int(open(pid_file, "r", encoding="utf-8").read().strip())
-        os.kill(pid, 0)
-        return pid
+        with open(pid_file, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
+        if pid > 0:
+            try:
+                import psutil
+
+                if psutil.pid_exists(pid):
+                    proc = psutil.Process(pid)
+                    if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                        return pid
+            except Exception:
+                if os.name != "nt":
+                    os.kill(pid, 0)
+                    return pid
     except Exception:
-        try:
-            os.remove(pid_file)
-        except Exception:
-            pass
-        return None
+        pass
+    try:
+        os.remove(pid_file)
+    except Exception:
+        pass
+    return None
 
 
 def _kill_pid(app_dir: str) -> None:
@@ -643,8 +655,21 @@ def _kill_pid(app_dir: str) -> None:
     if not os.path.isfile(pid_file):
         return
     try:
-        pid = int(open(pid_file, "r", encoding="utf-8").read().strip())
-        os.kill(pid, signal.SIGTERM)
+        with open(pid_file, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
+        if pid > 0:
+            try:
+                import psutil
+
+                proc = psutil.Process(pid)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+            except Exception:
+                if os.name != "nt":
+                    os.kill(pid, signal.SIGTERM)
     except Exception:
         pass
     try:

@@ -859,6 +859,81 @@ class PackageManagerService:
                 PackageManagerService._emit_log(task_id, text)
 
     @staticmethod
+    def _run_subprocess_sync_stream(
+        cmd: Any,
+        *,
+        shell: bool = False,
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        timeout: float = 180.0,
+        task_id: Optional[str] = None,
+    ) -> Tuple[int, str, str]:
+        """Thread-safe fallback when asyncio.create_subprocess_* raises NotImplementedError (e.g. Windows SelectorEventLoop)."""
+        import threading
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            shell=shell,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags,
+        )
+        out_lines: List[str] = []
+        err_lines: List[str] = []
+
+        def _pump(pipe, collector: List[str]) -> None:
+            if pipe is None:
+                return
+            buf = b""
+            try:
+                while True:
+                    chunk = pipe.read(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    parts = re.split(rb"[\r\n]+", buf)
+                    buf = parts.pop()
+                    for raw_line in parts:
+                        text = raw_line.decode("utf-8", errors="replace").strip()
+                        if text:
+                            collector.append(text)
+                            PackageManagerService._emit_log(task_id, text)
+                if buf:
+                    text = buf.decode("utf-8", errors="replace").strip()
+                    if text:
+                        collector.append(text)
+                        PackageManagerService._emit_log(task_id, text)
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, out_lines), daemon=True)
+        t_err = threading.Thread(target=_pump, args=(proc.stderr, err_lines), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            PackageManagerService._emit_log(task_id, f"[ERROR] Command timed out after {int(timeout)}s")
+            return -1, "\n".join(out_lines).strip(), f"Command timed out after {int(timeout)}s"
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        return rc, "\n".join(out_lines).strip(), "\n".join(err_lines).strip()
+
+    @staticmethod
     async def run_shell(
         cmd: str,
         timeout: float = 180.0,
@@ -889,6 +964,15 @@ class PackageManagerService:
                 proc.returncode or 0,
                 stdout.decode("utf-8", errors="replace").strip(),
                 stderr.decode("utf-8", errors="replace").strip(),
+            )
+        except NotImplementedError:
+            return await asyncio.to_thread(
+                PackageManagerService._run_subprocess_sync_stream,
+                cmd,
+                shell=True,
+                cwd=cwd,
+                timeout=timeout,
+                task_id=task_id,
             )
         except asyncio.TimeoutError:
             try:
@@ -941,6 +1025,23 @@ class PackageManagerService:
                 "stderr": stderr.decode("utf-8", errors="replace").strip(),
                 "exit_code": proc.returncode or 0,
             }
+        except NotImplementedError:
+            try:
+                rc, out, err = await asyncio.to_thread(
+                    PackageManagerService._run_subprocess_sync_stream,
+                    cmd_list,
+                    shell=False,
+                    cwd=cwd,
+                    env=env,
+                    timeout=timeout,
+                    task_id=task_id,
+                )
+                return {"success": rc == 0, "stdout": out, "stderr": err, "exit_code": rc}
+            except FileNotFoundError:
+                return {"success": False, "stdout": "", "stderr": f"Command not found: {cmd_list[0]}", "exit_code": -1}
+            except Exception as e:
+                PackageManagerService._emit_log(task_id, f"[ERROR] {e}")
+                return {"success": False, "stdout": "", "stderr": str(e), "exit_code": -1}
         except asyncio.TimeoutError:
             try:
                 proc.kill()
@@ -1278,6 +1379,11 @@ class PackageManagerService:
         try:
             cls._emit_log(task_id, f"Connecting to {url} ...")
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp, open(part_path, "wb") as out_f:
+                is_zip_target = dest_path.lower().endswith(".zip")
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if is_zip_target and any(t in content_type for t in ("text/html", "text/plain", "application/json", "application/xml")):
+                    raise ValueError(f"Mirror returned {content_type} instead of a ZIP archive")
+
                 clen_raw = resp.headers.get("Content-Length")
                 expected_bytes = int(clen_raw) if clen_raw and clen_raw.isdigit() else 0
                 if expected_bytes > 0:
@@ -1292,6 +1398,8 @@ class PackageManagerService:
                     chunk = resp.read(256 * 1024)
                     if not chunk:
                         break
+                    if total == 0 and is_zip_target and not chunk.startswith(b"PK"):
+                        raise ValueError("Mirror response is not a valid ZIP file (bad magic header)")
                     out_f.write(chunk)
                     total += len(chunk)
 
@@ -1338,6 +1446,8 @@ class PackageManagerService:
 
             if total <= 1024:
                 raise ValueError(f"Downloaded archive too small ({total} bytes)")
+            if dest_path.lower().endswith(".zip") and not zipfile.is_zipfile(part_path):
+                raise ValueError("Downloaded file is not a valid ZIP archive")
             os.replace(part_path, dest_path)
             cls._emit_progress(task_id, p_end)
             cls._emit_log(
@@ -1478,9 +1588,31 @@ class PackageManagerService:
             m_ver = re.match(r"^(\d+\.\d+)", req_ver)
             if m_ver:
                 target_major = m_ver.group(1)
-            resolved_ver = req_ver or "11.4"
+            resolved_ver = req_ver or "11.8"
+            fast_mirror_roots = (
+                "https://mirrors.aliyun.com/mariadb",
+                "https://mirrors.xtom.com/mariadb",
+                "https://ftp.yz.yamagata-u.ac.jp/pub/dbms/mariadb",
+                "https://mirror.rackspace.com/mariadb",
+                "https://mirror.kumi.systems/mariadb",
+            )
+
+            def _add_mariadb_mirrors(ver_str: str, fname: str, api_dl_url: str = "") -> None:
+                rel_path = f"mariadb-{ver_str}/winx64-packages/{fname}"
+                for root in fast_mirror_roots:
+                    u = f"{root}/{rel_path}"
+                    if u not in urls:
+                        urls.append(u)
+                if api_dl_url:
+                    clean_dl = "https://" + api_dl_url[len("http://"):] if api_dl_url.startswith("http://") else api_dl_url
+                    if clean_dl not in urls:
+                        urls.append(clean_dl)
+                archive_url = f"https://archive.mariadb.org/{rel_path}"
+                if archive_url not in urls:
+                    urls.append(archive_url)
+
             if req_ver and re.match(r"^\d+\.\d+\.\d+$", req_ver):
-                urls.append(f"https://archive.mariadb.org/mariadb-{req_ver}/winx64-packages/mariadb-{req_ver}-winx64.zip")
+                _add_mariadb_mirrors(req_ver, f"mariadb-{req_ver}-winx64.zip")
             try:
                 idx = cls._http_get_json("https://downloads.mariadb.org/rest-api/mariadb/", timeout=10.0)
                 majors = idx.get("major_releases") or []
@@ -1505,29 +1637,15 @@ class PackageManagerService:
                         for f in rel_obj.get("files") or []:
                             fname = str(f.get("file_name", ""))
                             if fname.endswith("winx64.zip"):
-                                # Prefer official MariaDB GeoIP CDN mirror first (fast regional download),
-                                # falling back to archive.mariadb.org if CDN fails or stalls.
-                                dl_url = str(f.get("file_download_url") or "")
-                                if dl_url.startswith("http://"):
-                                    dl_url = "https://" + dl_url[len("http://"):]
-                                if dl_url and dl_url not in urls:
-                                    urls.append(dl_url)
-                                archive_url = f"https://archive.mariadb.org/mariadb-{rel_ver}/winx64-packages/{fname}"
-                                if archive_url not in urls:
-                                    urls.append(archive_url)
+                                _add_mariadb_mirrors(rel_ver, fname, str(f.get("file_download_url") or ""))
                         if urls:
                             break
             except Exception:
                 pass
-            for ver_fb in ("11.4.14", "13.1.2"):
-                cdn_fb = f"https://downloads.mariadb.org/f/mariadb-{ver_fb}/winx64-packages/mariadb-{ver_fb}-winx64.zip"
-                if cdn_fb not in urls:
-                    urls.append(cdn_fb)
-                fb = f"https://archive.mariadb.org/mariadb-{ver_fb}/winx64-packages/mariadb-{ver_fb}-winx64.zip"
-                if fb not in urls:
-                    urls.append(fb)
-            if resolved_ver in ("", "11.4"):
-                resolved_ver = "11.4.14"
+            if not urls:
+                for ver_fb in ("11.8.2", "11.4.7"):
+                    _add_mariadb_mirrors(ver_fb, f"mariadb-{ver_fb}-winx64.zip")
+                resolved_ver = "11.8.2"
             return urls, resolved_ver
 
         if key == "postgresql":
@@ -1730,7 +1848,7 @@ class PackageManagerService:
                 size_bytes = cls._download_url_to_file(
                     url,
                     dest,
-                    timeout=20.0,
+                    timeout=12.0 if has_more_mirrors else 30.0,
                     task_id=task_id,
                     progress_range=progress_range,
                     min_speed_bps=(180 * 1024) if has_more_mirrors else None,
@@ -2182,13 +2300,35 @@ class PackageManagerService:
             if spec.get("portable_win"):
                 cls._emit_log(task_id, f"Using Windows portable native installer for {spec['display_name']}...")
                 p_res = await asyncio.to_thread(cls._install_win_portable_sync, key, spec, version, task_id)
-                if p_res.get("success") or not install_cmd:
+                if p_res.get("success"):
                     after = await cls.detect_package(key)
                     p_res["installed"] = after["installed"] or bool(p_res.get("success"))
                     p_res["version"] = p_res.get("version") or after["version"]
                     p_res["manager"] = "portable"
                     return p_res
-                cls._emit_log(task_id, f"[WARN] Portable ZIP install failed; falling back to system package manager ({manager})...")
+
+                # Build a real system package manager fallback command (never execute display text like "portable install ...")
+                fallback_cmd = ""
+                fallback_mgr = ""
+                if cls._find_winget() and spec.get("winget_id"):
+                    wid = spec["winget_id"]
+                    fallback_cmd = f"winget install --id {wid} -e --accept-package-agreements --accept-source-agreements --silent"
+                    fallback_mgr = "winget"
+                elif cls._find_choco() and spec.get("choco_pkg"):
+                    cpkg = spec["choco_pkg"]
+                    fallback_cmd = f"choco install {cpkg} -y --no-progress"
+                    fallback_mgr = "chocolatey"
+
+                if not fallback_cmd:
+                    after = await cls.detect_package(key)
+                    p_res["installed"] = after["installed"]
+                    p_res["version"] = p_res.get("version") or after["version"]
+                    p_res["manager"] = "portable"
+                    return p_res
+
+                cls._emit_log(task_id, f"[WARN] Portable ZIP install failed; falling back to {fallback_mgr}...")
+                install_cmd = fallback_cmd
+                manager = fallback_mgr
 
             # Adjust versioned winget ID for PHP / PostgreSQL if user selected a specific version
             win_cmd = install_cmd

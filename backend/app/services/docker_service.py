@@ -981,20 +981,49 @@ services:
                 if bin_dir and bin_dir not in env.get("PATH", ""):
                     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
 
-            proc = await asyncio.create_subprocess_exec(
-                *resolved_cmd,
-                cwd=cwd,
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            return {
-                "success": proc.returncode == 0,
-                "stdout": stdout.decode("utf-8", errors="ignore").strip(),
-                "stderr": stderr.decode("utf-8", errors="ignore").strip(),
-                "exit_code": proc.returncode
-            }
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *resolved_cmd,
+                    cwd=cwd,
+                    env=env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                return {
+                    "success": proc.returncode == 0,
+                    "stdout": stdout.decode("utf-8", errors="ignore").strip(),
+                    "stderr": stderr.decode("utf-8", errors="ignore").strip(),
+                    "exit_code": proc.returncode
+                }
+            except NotImplementedError:
+                import subprocess as _sp
+
+                def _run_sync() -> Dict[str, Any]:
+                    creationflags = getattr(_sp, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                    try:
+                        cp = _sp.run(
+                            resolved_cmd,
+                            cwd=cwd,
+                            env=env,
+                            stdin=_sp.DEVNULL,
+                            stdout=_sp.PIPE,
+                            stderr=_sp.PIPE,
+                            timeout=timeout,
+                            creationflags=creationflags,
+                        )
+                        return {
+                            "success": cp.returncode == 0,
+                            "stdout": (cp.stdout or b"").decode("utf-8", errors="ignore").strip(),
+                            "stderr": (cp.stderr or b"").decode("utf-8", errors="ignore").strip(),
+                            "exit_code": cp.returncode,
+                        }
+                    except _sp.TimeoutExpired:
+                        return {"success": False, "stdout": "", "stderr": "Command timed out", "exit_code": -1}
+                    except FileNotFoundError:
+                        return {"success": False, "stdout": "", "stderr": f"Command not found: {cmd_list[0]}", "exit_code": -1}
+
+                return await asyncio.to_thread(_run_sync)
         except asyncio.TimeoutError:
             try:
                 proc.kill()
