@@ -62,6 +62,9 @@ export interface GeneralSettings {
   panel_name: string;
   panel_port: string;
   target_os: string;
+  detected_os?: string;
+  host_os?: string;
+  host_platform?: string;
   timezone: string;
   terminal_enabled: boolean;
   two_factor_auth: boolean;

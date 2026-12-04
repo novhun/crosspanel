@@ -133,6 +133,14 @@ export function SystemReports() {
           <Pill tone={isLive ? "success" : "muted"}>
             {isLive ? "● Connected (Live Host)" : "● Connecting..."}
           </Pill>
+          <a
+            href="/logs?tab=monitor"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-card/80 px-2.5 text-xs font-medium text-cyan hover:border-cyan/50 hover:bg-accent/50 transition-colors"
+            title="Open historical CPU, RAM, Disk, Traffic & Disk I/O charts"
+          >
+            <Activity className="h-3.5 w-3.5" />
+            History Charts
+          </a>
           <Btn variant="ghost" className="h-8 w-8 p-0" aria-label={paused ? "Resume reports" : "Pause reports"} title={paused ? "Resume reports" : "Pause reports"} onClick={() => setPaused(value => !value)}>
             {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
           </Btn>

@@ -2,12 +2,15 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  BarChart3,
+  Clock,
   Copy,
   Database,
   Download,
   FileText,
   FolderSync,
   Globe,
+  HardDrive,
   KeyRound,
   Layers,
   Maximize2,
@@ -16,13 +19,15 @@ import {
   RefreshCw,
   Search,
   Server,
+  Settings2,
   Shield,
   Terminal,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
-import { PageHeader, Panel, Pill } from "@/components/cp/ui";
+import { PageHeader, Panel, Pill, inputCls } from "@/components/cp/ui";
 import { meta } from "@/components/cp/meta";
+import { MetricsMonitorPanel } from "@/components/cp/MetricsMonitorPanel";
 import {
   filterLogs,
   LOG_CATEGORIES,
@@ -32,13 +37,15 @@ import {
   type LogLevel,
 } from "@/components/cp/log-data";
 import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { systemApi } from "@/api/system.api";
+import { systemApi, type LogStorageResponse } from "@/api/system.api";
 import { useCrossPanelSync } from "@/lib/sync";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/logs")({
   head: () => meta("Log Center", "Inspect live system, service, website, database, terminal, SSH, FTP, and panel logs."),
@@ -92,7 +99,15 @@ function parseInitialCategory(): LogCategory {
   return "All";
 }
 
+function parseInitialView(): "logs" | "monitor" {
+  if (typeof window === "undefined") return "logs";
+  const tab = (new URLSearchParams(window.location.search).get("tab") || "").trim().toLowerCase();
+  if (tab === "monitor" || tab === "metrics" || tab === "charts") return "monitor";
+  return "logs";
+}
+
 function LogsPage() {
+  const [viewMode, setViewMode] = useState<"logs" | "monitor">(parseInitialView);
   const [category, setCategory] = useState<LogCategory>(parseInitialCategory);
   const [source, setSource] = useState("All");
   const [level, setLevel] = useState<LogLevel | "All">("All");
@@ -106,6 +121,30 @@ function LogsPage() {
   const [fullLogOpen, setFullLogOpen] = useState(false);
   const [wrapLines, setWrapLines] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<string>("");
+
+  // Log Storage (MB/GB), Cleanup & Auto-Clean Retention State
+  const [storage, setStorage] = useState<LogStorageResponse | null>(null);
+  const [storageOpen, setStorageOpen] = useState(false);
+  const [retentionEnabled, setRetentionEnabled] = useState(true);
+  const [retentionDays, setRetentionDays] = useState("30");
+  const [includeProjectLogs, setIncludeProjectLogs] = useState(true);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [cleaningTarget, setCleaningTarget] = useState<string | null>(null);
+
+  const fetchStorage = useCallback(async () => {
+    if (import.meta.env.MODE === "test") return;
+    try {
+      const res = await systemApi.getLogStorage();
+      setStorage(res);
+      if (res.retention) {
+        setRetentionEnabled(res.retention.enabled);
+        setRetentionDays(String(res.retention.retention_days));
+        setIncludeProjectLogs(res.retention.include_project_logs);
+      }
+    } catch {
+      // Ignore if backend offline
+    }
+  }, []);
 
   const fetchLogs = useCallback(
     async (cat: LogCategory, limit: number, silent = false) => {
@@ -133,15 +172,21 @@ function LogsPage() {
   }, [category, lineLimit, fetchLogs]);
 
   useEffect(() => {
+    void fetchStorage();
+  }, [fetchStorage]);
+
+  useEffect(() => {
     if (!autoRefresh) return;
     const id = window.setInterval(() => {
       void fetchLogs(category, lineLimit, true);
+      void fetchStorage();
     }, 5000);
     return () => window.clearInterval(id);
-  }, [autoRefresh, category, lineLimit, fetchLogs]);
+  }, [autoRefresh, category, lineLimit, fetchLogs, fetchStorage]);
 
   useCrossPanelSync(() => {
     void fetchLogs(category, lineLimit, true);
+    void fetchStorage();
   });
 
   const dynamicSources = useMemo(() => {
@@ -184,9 +229,9 @@ function LogsPage() {
   const handleClearManaged = async () => {
     setClearing(true);
     try {
-      await systemApi.clearLogs(category);
-      toast.success(`Cleared managed ${category} logs`);
-      await fetchLogs(category, lineLimit);
+      const res = await systemApi.clearLogs(category);
+      toast.success(res.message || `Cleared ${category} logs${res.freed_formatted ? ` (${res.freed_formatted} freed)` : ""}`);
+      await Promise.all([fetchLogs(category, lineLimit), fetchStorage()]);
     } catch {
       toast.error("Only administrators can clear managed logs");
     } finally {
@@ -194,46 +239,165 @@ function LogsPage() {
     }
   };
 
-  const canClear = Boolean(CATEGORY_META[category].clearable);
+  const handleSaveRetention = async () => {
+    const days = Math.max(1, Math.min(365, Math.round(Number(retentionDays) || 30)));
+    setRetentionDays(String(days));
+    setSavingPolicy(true);
+    try {
+      const res = await systemApi.updateLogRetention({
+        enabled: retentionEnabled,
+        retention_days: days,
+        metrics_retention_days: days,
+        include_project_logs: includeProjectLogs,
+      });
+      toast.success(res.message);
+      await fetchStorage();
+    } catch (err: any) {
+      toast.error(err?.detail || err?.message || "Failed to update retention policy (admin required)");
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const handleCleanAction = async (opts: {
+    targetKey: string;
+    category: string;
+    olderThanDays?: number | null;
+    includeMetrics?: boolean;
+  }) => {
+    setCleaningTarget(opts.targetKey);
+    try {
+      const res = await systemApi.cleanLogs({
+        category: opts.category,
+        ...(opts.olderThanDays !== undefined ? { older_than_days: opts.olderThanDays } : {}),
+        ...(opts.includeMetrics !== undefined ? { include_metrics: opts.includeMetrics } : {}),
+      });
+      toast.success(res.message || `Freed ${res.freed_formatted}`);
+      await Promise.all([fetchStorage(), fetchLogs(category, lineLimit, true)]);
+    } catch (err: any) {
+      toast.error(err?.detail || err?.message || "Failed to clean logs (admin required)");
+    } finally {
+      setCleaningTarget(null);
+    }
+  };
+
+  const categorySizeMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const item of storage?.by_category || []) {
+      if (item.bytes > 0) map[item.category] = item.formatted;
+    }
+    return map;
+  }, [storage]);
+
+  const canClear = Boolean(CATEGORY_META[category].clearable) || category === "All" || Boolean(categorySizeMap[category]);
 
   return (
     <>
       <div className="space-y-6">
         <PageHeader
-          title="Log Center"
-          desc={CATEGORY_META[category].description}
+          title="Log Center & Monitor"
+          desc={
+            viewMode === "monitor"
+              ? "Historical CPU, RAM, Disk, Network Traffic & Disk I/O charts with 5m, 15m, 1h, 1d, This Month, and Any Date filters"
+              : CATEGORY_META[category].description
+          }
           action={
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant={autoRefresh ? "default" : "outline"}
-                onClick={() => setAutoRefresh((v) => !v)}
-                className={autoRefresh ? "bg-emerald-600 text-white hover:bg-emerald-700" : ""}
-              >
-                {autoRefresh ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                {autoRefresh ? "Live (5s)" : "Auto-Refresh"}
-              </Button>
-              <Button variant="outline" onClick={() => void fetchLogs(category, lineLimit)} disabled={loading}>
-                <RefreshCw className={loading ? "animate-spin" : ""} />
-                Refresh
-              </Button>
-              <Button variant="outline" onClick={() => setFullLogOpen(true)} disabled={visible.length === 0}>
-                <Maximize2 />
-                Full Log
-              </Button>
-              <Button variant="outline" onClick={download} disabled={visible.length === 0}>
-                <Download />
-                Download
-              </Button>
-              {canClear && (
-                <Button variant="outline" onClick={handleClearManaged} disabled={clearing}>
-                  <Trash2 className="h-4 w-4" />
-                  Clear
+            viewMode === "logs" ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant={autoRefresh ? "default" : "outline"}
+                  onClick={() => setAutoRefresh((v) => !v)}
+                  className={autoRefresh ? "bg-emerald-600 text-white hover:bg-emerald-700" : ""}
+                >
+                  {autoRefresh ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                  {autoRefresh ? "Live (5s)" : "Auto-Refresh"}
                 </Button>
-              )}
-            </div>
+                <Button variant="outline" onClick={() => void fetchLogs(category, lineLimit)} disabled={loading}>
+                  <RefreshCw className={loading ? "animate-spin" : ""} />
+                  Refresh
+                </Button>
+                <Button variant="outline" onClick={() => setFullLogOpen(true)} disabled={visible.length === 0}>
+                  <Maximize2 />
+                  Full Log
+                </Button>
+                <Button variant="outline" onClick={download} disabled={visible.length === 0}>
+                  <Download />
+                  Download
+                </Button>
+                {canClear && (
+                  <Button variant="outline" onClick={handleClearManaged} disabled={clearing}>
+                    <Trash2 className="h-4 w-4" />
+                    Clear
+                  </Button>
+                )}
+              </div>
+            ) : undefined
           }
         />
 
+        {/* Primary View Switcher + Log Storage (MB/GB) & Auto-Clean Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-border bg-card/70 p-1">
+            <Button
+              type="button"
+              size="sm"
+              variant={viewMode === "logs" ? "default" : "ghost"}
+              className="gap-1.5 text-xs sm:text-sm"
+              onClick={() => setViewMode("logs")}
+            >
+              <FileText className="h-4 w-4" />
+              Log Stream
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={viewMode === "monitor" ? "default" : "ghost"}
+              className="gap-1.5 text-xs sm:text-sm"
+              onClick={() => setViewMode("monitor")}
+            >
+              <BarChart3 className="h-4 w-4" />
+              System &amp; Resource Monitor
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card/80 px-3.5 py-2 text-xs">
+            <div className="flex items-center gap-2">
+              <HardDrive className="size-4 text-cyan" />
+              <span className="text-muted-foreground">Log Storage:</span>
+              <span className="font-mono text-sm font-semibold text-foreground">
+                {storage?.total_formatted ?? "0 B"}
+              </span>
+              {storage && (
+                <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                  ({storage.total_files} files · Cleanable {storage.cleanable_formatted})
+                </span>
+              )}
+            </div>
+            <span className="hidden h-4 w-px bg-border sm:inline-block" />
+            <Pill tone={storage?.retention.enabled ? "success" : "muted"}>
+              {storage?.retention.enabled
+                ? `Auto-clean: ${storage.retention.retention_days}d`
+                : "Auto-clean: Off"}
+            </Pill>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2.5 text-xs"
+              onClick={() => {
+                void fetchStorage();
+                setStorageOpen(true);
+              }}
+            >
+              <Settings2 className="mr-1 size-3.5" />
+              Storage &amp; Auto-Clean
+            </Button>
+          </div>
+        </div>
+
+        {viewMode === "monitor" ? (
+          <MetricsMonitorPanel onDataChanged={() => void fetchStorage()} />
+        ) : (
         <Panel>
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
             <div>
@@ -258,6 +422,11 @@ function LogsPage() {
                   <TabsTrigger key={tab} value={tab} className="gap-1.5 text-xs sm:text-sm">
                     <CategoryIcon category={tab} />
                     <span>{CATEGORY_META[tab].label}</span>
+                    {tab !== "All" && categorySizeMap[tab] && (
+                      <span className="rounded bg-secondary/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        {categorySizeMap[tab]}
+                      </span>
+                    )}
                   </TabsTrigger>
                 ))}
               </TabsList>
@@ -379,7 +548,210 @@ function LogsPage() {
             </div>
           </div>
         </Panel>
+        )}
       </div>
+
+      {/* Log Storage (MB/GB), Cleanup & Auto-Retention Modal */}
+      <Dialog open={storageOpen} onOpenChange={setStorageOpen}>
+        <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <HardDrive className="size-4 text-cyan" />
+              Log Storage, Cleanup &amp; Auto-Clean Retention
+            </DialogTitle>
+            <DialogDescription>
+              Inspect real log disk footprint (KB / MB / GB), clean individual categories, or configure automatic retention cleanup.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-5">
+            {/* Summary Cards */}
+            <div className="grid grid-cols-3 gap-3">
+              <div className="rounded-xl border border-border bg-secondary/30 p-3">
+                <div className="text-[11px] text-muted-foreground">Total Log Data</div>
+                <div className="mt-1 font-mono text-lg font-bold text-foreground">
+                  {storage?.total_formatted ?? "0 B"}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {storage?.total_files ?? 0} log files
+                </div>
+              </div>
+              <div className="rounded-xl border border-border bg-secondary/30 p-3">
+                <div className="text-[11px] text-muted-foreground">Cleanable Space</div>
+                <div className="mt-1 font-mono text-lg font-bold text-cyan">
+                  {storage?.cleanable_formatted ?? "0 B"}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  Writable logs + metrics
+                </div>
+              </div>
+              <div className="rounded-xl border border-border bg-secondary/30 p-3">
+                <div className="text-[11px] text-muted-foreground">Monitor History</div>
+                <div className="mt-1 font-mono text-lg font-bold text-primary">
+                  {storage?.metrics_formatted ?? "0 B"}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  {storage?.metrics_samples_count ?? 0} entries
+                </div>
+              </div>
+            </div>
+
+            {/* Auto-Clean Retention Settings */}
+            <div className="space-y-3 rounded-xl border border-border bg-card/60 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                    <Clock className="size-4 text-cyan" />
+                    Auto-Clean Retention Policy
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Automatically prune log entries and metric history older than your selected retention window.
+                  </p>
+                </div>
+                <Switch checked={retentionEnabled} onCheckedChange={setRetentionEnabled} />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[7, 14, 30, 60, 90].map((days) => {
+                  const active = Number(retentionDays) === days;
+                  return (
+                    <Button
+                      key={days}
+                      type="button"
+                      size="sm"
+                      variant={active ? "secondary" : "outline"}
+                      className={cn("h-7 px-2.5 text-xs", active && "border-cyan/60 text-cyan")}
+                      onClick={() => setRetentionDays(String(days))}
+                    >
+                      {days} Days{days === 30 ? " (Default)" : ""}
+                    </Button>
+                  );
+                })}
+                <label className="ml-auto inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <span>Custom:</span>
+                  <input
+                    aria-label="Custom retention days"
+                    type="number"
+                    min="1"
+                    max="365"
+                    className={cn(inputCls, "h-7 w-20 px-2 font-mono text-xs")}
+                    value={retentionDays}
+                    onChange={(e) => setRetentionDays(e.target.value)}
+                  />
+                  <span>days</span>
+                </label>
+              </div>
+
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  className="accent-cyan"
+                  checked={includeProjectLogs}
+                  onChange={(e) => setIncludeProjectLogs(e.target.checked)}
+                />
+                <span>Also clean deployed project logs inside backend/data/projects</span>
+              </label>
+
+              {storage?.retention.last_cleanup_at && (
+                <div className="text-[11px] text-muted-foreground">
+                  Last cleanup: <span className="font-mono text-foreground">{new Date(storage.retention.last_cleanup_at).toLocaleString()}</span> · Freed{" "}
+                  <span className="font-mono text-cyan">{storage.retention.last_freed_formatted}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button type="button" size="sm" onClick={handleSaveRetention} disabled={savingPolicy}>
+                  {savingPolicy ? "Saving..." : "Save Auto-Clean Policy"}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={cleaningTarget !== null}
+                  onClick={() =>
+                    void handleCleanAction({
+                      targetKey: "retention-now",
+                      category: "All",
+                      olderThanDays: Math.max(1, Math.min(365, Math.round(Number(retentionDays) || 30))),
+                      includeMetrics: true,
+                    })
+                  }
+                >
+                  <Trash2 className="mr-1.5 size-3.5" />
+                  {cleaningTarget === "retention-now"
+                    ? "Cleaning..."
+                    : `Run Clean Now (> ${Math.max(1, Math.round(Number(retentionDays) || 30))}d)`}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  className="ml-auto"
+                  disabled={cleaningTarget !== null}
+                  onClick={() =>
+                    void handleCleanAction({
+                      targetKey: "all-now",
+                      category: "All",
+                      olderThanDays: null,
+                      includeMetrics: true,
+                    })
+                  }
+                >
+                  <Trash2 className="mr-1.5 size-3.5" />
+                  {cleaningTarget === "all-now" ? "Cleaning..." : "Clean All Logs Now"}
+                </Button>
+              </div>
+            </div>
+
+            {/* Category Breakdown Table */}
+            <div className="overflow-hidden rounded-xl border border-border">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-border bg-secondary/60 text-[11px] text-muted-foreground">
+                  <tr>
+                    <th className="px-3.5 py-2.5">Category</th>
+                    <th className="px-3.5 py-2.5">Files / Entries</th>
+                    <th className="px-3.5 py-2.5">Total Size</th>
+                    <th className="px-3.5 py-2.5">Cleanable</th>
+                    <th className="px-3.5 py-2.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/70">
+                  {(storage?.by_category || []).map((row) => (
+                    <tr key={row.category} className="hover:bg-secondary/25">
+                      <td className="px-3.5 py-2.5 font-medium text-foreground">{row.category}</td>
+                      <td className="px-3.5 py-2.5 font-mono text-muted-foreground">
+                        {row.category === "Monitor" ? `${row.file_count} entries` : `${row.file_count} files`}
+                      </td>
+                      <td className="px-3.5 py-2.5 font-mono font-semibold text-foreground">{row.formatted}</td>
+                      <td className="px-3.5 py-2.5 font-mono text-cyan">{row.cleanable_formatted}</td>
+                      <td className="px-3.5 py-2.5 text-right">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-2 text-xs text-destructive hover:bg-destructive/10"
+                          disabled={!row.clearable || row.cleanable_bytes === 0 || cleaningTarget !== null}
+                          onClick={() =>
+                            void handleCleanAction({
+                              targetKey: row.category,
+                              category: row.category,
+                              olderThanDays: null,
+                              includeMetrics: row.category === "Monitor",
+                            })
+                          }
+                        >
+                          <Trash2 className="mr-1 size-3" />
+                          {cleaningTarget === row.category ? "Cleaning..." : "Clean"}
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={Boolean(selected)} onOpenChange={(open) => !open && setSelected(undefined)}>
         <DialogContent className="max-h-[85dvh] w-[calc(100%-2rem)] max-w-3xl overflow-y-auto">

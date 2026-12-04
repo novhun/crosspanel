@@ -36,19 +36,67 @@ class GeneralSettingsPayload(BaseModel):
 from app.controllers.auth_controller import require_admin
 from app.models.user import User
 from app.services.os_manager.factory import os_manager_factory
+from app.services.metrics_service import MetricsService
 from app.core.config import settings
 
 router = APIRouter(prefix="/system", tags=["System & Metrics"])
+
+def _detected_os_label() -> str:
+    if settings.HOST_OS == "mac":
+        return "macOS"
+    if settings.HOST_OS == "windows":
+        return "Windows"
+    return "Linux"
+
+
+def _normalize_factory_target_os(value: str) -> str:
+    low = (value or "auto").strip().lower()
+    if low == "auto" or low.startswith("auto"):
+        return "auto"
+    if "mac" in low or "darwin" in low:
+        return "mac"
+    if "win" in low:
+        return "windows"
+    if "linux" in low:
+        return "linux"
+    return "auto"
+
+
+def _detected_os_label() -> str:
+    if settings.HOST_OS == "mac":
+        return "macOS (brew services)"
+    if settings.HOST_OS == "windows":
+        return "Windows (Services)"
+    return "Linux (systemd)"
+
+
+def _normalize_factory_target_os(value: str) -> str:
+    low = (value or "auto").strip().lower()
+    if low == "auto" or low.startswith("auto"):
+        return "auto"
+    if "mac" in low or "darwin" in low:
+        return "mac"
+    if "win" in low:
+        return "windows"
+    if "linux" in low:
+        return "linux"
+    return "auto"
+
 
 @router.get("/settings")
 async def get_general_settings(_admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(SystemSetting))
     rows = result.scalars().all()
     setting_map = {r.key: r.value for r in rows}
+    detected_label = _detected_os_label()
+    saved_target_os = setting_map.get("target_os", "auto")
     return {
         "panel_name": setting_map.get("panel_name", settings.PROJECT_NAME),
         "panel_port": setting_map.get("panel_port", str(settings.PORT)),
-        "target_os": setting_map.get("target_os", "Linux (systemd)"),
+        "target_os": saved_target_os,
+        "detected_os": detected_label,
+        "host_os": settings.HOST_OS,
+        "host_platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "timezone": setting_map.get("timezone", "UTC"),
         "terminal_enabled": setting_map.get("terminal_enabled", "true") == "true",
         "two_factor_auth": setting_map.get("two_factor_auth", "false") == "true",
@@ -67,6 +115,8 @@ async def save_general_settings(payload: GeneralSettingsPayload, _admin: User = 
             item.value = val_str
         else:
             db.add(SystemSetting(key=k, value=val_str))
+    if "target_os" in data and data["target_os"] is not None:
+        os_manager_factory.set_target_os(_normalize_factory_target_os(str(data["target_os"])))
     await db.commit()
     return {"success": True, "message": "Settings saved to database"}
 
@@ -74,6 +124,49 @@ async def save_general_settings(payload: GeneralSettingsPayload, _admin: User = 
 async def get_system_status():
     stats = await os_manager_factory.get_system_stats()
     return stats
+
+
+@router.get("/metrics/history")
+async def get_metrics_history(
+    range: str = Query(default="1h", description="Preset window: 5m, 15m, 30m, 1h, 6h, 1d, 7d, this_month, 30d, custom"),
+    start_date: Optional[str] = Query(default=None, description="ISO date or datetime (YYYY-MM-DD or YYYY-MM-DDTHH:MM)"),
+    end_date: Optional[str] = Query(default=None, description="ISO date or datetime (YYYY-MM-DD or YYYY-MM-DDTHH:MM)"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return time-series CPU, RAM, Disk, Network Traffic, and Disk I/O history with summary stats."""
+    return await MetricsService.query_history(
+        db=db,
+        range_key=range,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+@router.post("/metrics/sample")
+async def trigger_metrics_sample(db: AsyncSession = Depends(get_db)):
+    """Record an immediate live host metric sample into SQLite."""
+    snap = await MetricsService.record_sample(db=db)
+    return {
+        "success": True,
+        "recorded_at": snap["recorded_at"].isoformat() + "Z",
+        "cpu_percent": snap["cpu_percent"],
+        "ram_percent": snap["ram_percent"],
+        "disk_percent": snap["disk_percent"],
+    }
+
+
+@router.delete("/metrics/history")
+async def clear_metrics_history(
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Clear stored historical metric samples."""
+    from sqlalchemy import delete as sql_delete
+    from app.models.settings import MetricSample
+
+    await db.execute(sql_delete(MetricSample))
+    await db.commit()
+    return {"success": True, "message": "Metric monitor history cleared."}
 
 class FirewallTogglePayload(BaseModel):
     setting: str = "firewall"  # firewall, stealth, block_all, allow_signed
@@ -629,6 +722,19 @@ def _run_log_cmd(cmd: List[str], limit: int) -> List[str]:
     return []
 
 
+class LogRetentionPayload(BaseModel):
+    enabled: Optional[bool] = None
+    retention_days: Optional[int] = None
+    metrics_retention_days: Optional[int] = None
+    include_project_logs: Optional[bool] = None
+
+
+class LogCleanPayload(BaseModel):
+    category: str = "All"
+    older_than_days: Optional[int] = None
+    include_metrics: bool = False
+
+
 @router.get("/logs")
 async def get_system_logs(
     lines: int = Query(100, ge=10, le=500),
@@ -640,16 +746,73 @@ async def get_system_logs(
     return await collect_logs(category=category, lines=lines, db=db)
 
 
+@router.get("/logs/storage")
+async def get_system_log_storage(db: AsyncSession = Depends(get_db)):
+    from app.services.log_service import get_log_storage_stats
+
+    return await get_log_storage_stats(db)
+
+
+@router.get("/logs/retention")
+async def get_system_log_retention(db: AsyncSession = Depends(get_db)):
+    from app.services.log_service import get_log_retention_policy
+
+    return await get_log_retention_policy(db)
+
+
+@router.put("/logs/retention")
+async def update_system_log_retention(
+    payload: LogRetentionPayload,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.log_service import save_log_retention_policy
+
+    updated = await save_log_retention_policy(db, payload.model_dump(exclude_unset=True))
+    return {
+        "success": True,
+        "retention": updated,
+        "message": (
+            f"Auto-clean enabled ({updated['retention_days']} days retention)."
+            if updated["enabled"]
+            else "Auto-clean policy disabled."
+        ),
+    }
+
+
+@router.post("/logs/clean")
+async def clean_system_logs(
+    payload: LogCleanPayload,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.log_service import clean_logs
+
+    return await clean_logs(
+        db=db,
+        category=payload.category,
+        older_than_days=payload.older_than_days,
+        include_metrics=payload.include_metrics,
+    )
+
+
 @router.post("/logs/clear")
 async def clear_system_logs(
     category: str = Query("Panel"),
     _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
 ):
-    from app.services.log_service import clear_managed_logs, append_panel_log
+    from app.services.log_service import clean_logs
 
-    cleared = clear_managed_logs(category)
-    append_panel_log("Panel", "system/logs", f"Cleared managed log files for category={category}: {', '.join(cleared) or 'none'}", "Info")
-    return {"success": True, "cleared": cleared, "category": category}
+    res = await clean_logs(db=db, category=category, older_than_days=None, include_metrics=False)
+    return {
+        "success": True,
+        "cleared": res["cleared_files"],
+        "freed_bytes": res["freed_bytes"],
+        "freed_formatted": res["freed_formatted"],
+        "category": category,
+        "message": res["message"],
+    }
 
 
 @router.get("/updates/check")

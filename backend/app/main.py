@@ -56,8 +56,18 @@ async def lifespan(app: FastAPI):
         CronService.start_scheduler()
     except Exception:
         pass
+    try:
+        from app.services.metrics_service import MetricsService
+        MetricsService.start_collector()
+    except Exception:
+        pass
     yield
     # Shutdown logic
+    try:
+        from app.services.metrics_service import MetricsService
+        await MetricsService.stop_collector()
+    except Exception:
+        pass
     try:
         from app.services.cron_service import CronService
         await CronService.stop_scheduler()
@@ -308,4 +318,11 @@ async def serve_frontend_spa(full_path: str):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+        reload_dirs=["app"],
+        reload_excludes=["data/*"],
+    )

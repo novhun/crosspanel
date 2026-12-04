@@ -74,14 +74,15 @@ venv\Scripts\python.exe -m app.services.CLI.installer >nul 2>&1
 echo [INFO] Starting FastAPI server...
 echo [INFO] Host: %HOST%
 echo [INFO] Port: %PORT%
-echo [INFO] API Documentation: http://localhost:%PORT%/docs
+echo [INFO] Web Control Panel:  http://localhost:%PORT%/
+echo [INFO] API Documentation:  http://localhost:%PORT%/docs
 echo [INFO] Alternative Docs:   http://localhost:%PORT%/redoc
 echo ===================================================
 echo Press Ctrl+C to stop the server.
 echo ===================================================
 echo.
 
-venv\Scripts\python.exe -m uvicorn app.main:app --host %HOST% --port %PORT% --reload %*
+venv\Scripts\python.exe -m uvicorn app.main:app --host %HOST% --port %PORT% --reload --reload-dir app --reload-exclude "data/*" %*
 
 if errorlevel 1 (
     echo.

@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import glob
+import json
 import os
 import platform
 import re
@@ -8,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -20,6 +21,8 @@ from app.models.settings import (
     FtpAccount,
     FtpConnection,
     ManagedDatabase,
+    MetricSample,
+    SystemSetting,
     TunnelConfig,
 )
 from app.models.user import AuthSession
@@ -763,3 +766,425 @@ async def collect_logs(
         "logs": [e["detail"] for e in entries],
         "entries": entries,
     }
+
+
+# ---------------------------------------------------------------------------
+# Log Storage Footprint (B / KB / MB / GB), Cleanup & Auto-Retention Engine
+# ---------------------------------------------------------------------------
+
+_RETENTION_SETTING_KEY = "log_retention_policy"
+DEFAULT_RETENTION_POLICY: Dict[str, Any] = {
+    "enabled": True,
+    "retention_days": 30,
+    "metrics_retention_days": 30,
+    "include_project_logs": True,
+    "last_cleanup_at": None,
+    "last_freed_bytes": 0,
+}
+
+
+def format_bytes_human(num_bytes: int) -> str:
+    """Format byte sizes cleanly, automatically switching to MB or GB for larger logs."""
+    size = max(0, int(num_bytes or 0))
+    if size >= 1024 ** 3:
+        return f"{size / (1024 ** 3):.2f} GB"
+    if size >= 1024 ** 2:
+        return f"{size / (1024 ** 2):.2f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size} B"
+
+
+def _discover_category_log_files() -> Dict[str, List[Tuple[str, bool]]]:
+    """
+    Discover real log files per category as list of (abs_path, is_managed_or_writable).
+    Managed CrossPanel logs and writable project/web logs can be cleaned directly.
+    """
+    sys_name = platform.system()
+    buckets: Dict[str, List[Tuple[str, bool]]] = {
+        c: [] for c in LOG_CATEGORIES if c != "All"
+    }
+    seen: set = set()
+
+    def _add(cat: str, path_str: str, managed: bool = False) -> None:
+        try:
+            if not path_str or not os.path.isfile(path_str):
+                return
+            real = os.path.realpath(path_str)
+            if real in seen:
+                return
+            seen.add(real)
+            writable = managed or os.access(real, os.W_OK)
+            buckets[cat].append((real, writable))
+        except Exception:
+            pass
+
+    # 1. CrossPanel managed logs (backend/data/logs/*.log)
+    if MANAGED_LOGS_DIR.is_dir():
+        for p in MANAGED_LOGS_DIR.glob("*.log"):
+            stem = p.stem.lower()
+            cat = normalize_category(stem)
+            if cat == "All":
+                cat = "Panel"
+            _add(cat, str(p), managed=True)
+
+    # Top-level backend/data/*.log
+    if _DATA_DIR.is_dir():
+        for p in _DATA_DIR.glob("*.log"):
+            _add("Panel", str(p), managed=True)
+
+        # Deployed project logs (backend/data/projects/*/*.log and logs/*.log)
+        projects_dir = _DATA_DIR / "projects"
+        if projects_dir.is_dir():
+            for pat in ("*/*.log", "*/logs/*.log", "*/*/*.log"):
+                for p in projects_dir.glob(pat):
+                    if p.is_file():
+                        _add("Website", str(p), managed=True)
+
+    # 2. Host web / DB / FTP / Service / System / SSH logs (read size; clean only if writable)
+    web_globs = [
+        "/var/log/nginx/*.log",
+        "/opt/homebrew/var/log/nginx/*.log",
+        "/usr/local/var/log/nginx/*.log",
+        "/var/log/apache2/*.log",
+        "/var/log/httpd/*.log",
+        "/opt/homebrew/var/log/httpd/*.log",
+        "/var/log/caddy/*.log",
+    ]
+    for g in web_globs:
+        for p in glob.glob(g):
+            _add("Website", p, managed=False)
+
+    db_globs = [
+        "/var/log/mysql/*.log",
+        "/var/log/mariadb/*.log",
+        "/opt/homebrew/var/log/mysql/*.log",
+        "/opt/homebrew/var/log/mariadb/*.log",
+        "/var/log/postgresql/*.log",
+        "/opt/homebrew/var/log/postgres*.log",
+        "/var/log/redis/*.log",
+        "/opt/homebrew/var/log/redis*.log",
+        "/var/log/mongodb/*.log",
+        "/opt/homebrew/var/log/mongodb/*.log",
+    ]
+    for g in db_globs:
+        for p in glob.glob(g):
+            _add("Database", p, managed=False)
+
+    ftp_paths = [
+        "/var/log/vsftpd.log",
+        "/var/log/proftpd/proftpd.log",
+        "/var/log/pure-ftpd/transfer.log",
+        "/var/log/xferlog",
+        "/var/log/ftp.log",
+        "/opt/homebrew/var/log/vsftpd.log",
+        "/opt/homebrew/var/log/pure-ftpd.log",
+    ]
+    for p in ftp_paths:
+        _add("FTP", p, managed=False)
+
+    ssh_paths = ["/var/log/auth.log", "/var/log/secure"]
+    for p in ssh_paths:
+        _add("SSH", p, managed=False)
+
+    if sys_name == "Darwin":
+        _add("System", "/var/log/system.log", managed=False)
+        for p in glob.glob("/opt/homebrew/var/log/*.log"):
+            _add("Service", p, managed=False)
+    elif sys_name == "Linux":
+        for p in ("/var/log/syslog", "/var/log/messages", "/var/log/kern.log"):
+            _add("System", p, managed=False)
+
+    return buckets
+
+
+async def get_log_retention_policy(db: AsyncSession) -> Dict[str, Any]:
+    res = await db.execute(select(SystemSetting).where(SystemSetting.key == _RETENTION_SETTING_KEY))
+    row = res.scalars().first()
+    policy = dict(DEFAULT_RETENTION_POLICY)
+    if row and row.value:
+        try:
+            parsed = json.loads(row.value)
+            if isinstance(parsed, dict):
+                policy.update(parsed)
+        except Exception:
+            pass
+    policy["retention_days"] = max(1, min(365, int(policy.get("retention_days") or 30)))
+    policy["metrics_retention_days"] = max(
+        1, min(365, int(policy.get("metrics_retention_days") or policy["retention_days"]))
+    )
+    policy["enabled"] = bool(policy.get("enabled", True))
+    policy["include_project_logs"] = bool(policy.get("include_project_logs", True))
+    policy["last_freed_bytes"] = int(policy.get("last_freed_bytes") or 0)
+    policy["last_freed_formatted"] = format_bytes_human(policy["last_freed_bytes"])
+    return policy
+
+
+async def save_log_retention_policy(db: AsyncSession, patch: Dict[str, Any]) -> Dict[str, Any]:
+    current = await get_log_retention_policy(db)
+    if "enabled" in patch and patch["enabled"] is not None:
+        current["enabled"] = bool(patch["enabled"])
+    if "retention_days" in patch and patch["retention_days"] is not None:
+        days = max(1, min(365, int(patch["retention_days"])))
+        current["retention_days"] = days
+        if "metrics_retention_days" not in patch or patch["metrics_retention_days"] is None:
+            current["metrics_retention_days"] = days
+    if "metrics_retention_days" in patch and patch["metrics_retention_days"] is not None:
+        current["metrics_retention_days"] = max(1, min(365, int(patch["metrics_retention_days"])))
+    if "include_project_logs" in patch and patch["include_project_logs"] is not None:
+        current["include_project_logs"] = bool(patch["include_project_logs"])
+    if "last_cleanup_at" in patch:
+        current["last_cleanup_at"] = patch["last_cleanup_at"]
+    if "last_freed_bytes" in patch:
+        current["last_freed_bytes"] = int(patch["last_freed_bytes"] or 0)
+
+    to_store = {
+        "enabled": current["enabled"],
+        "retention_days": current["retention_days"],
+        "metrics_retention_days": current["metrics_retention_days"],
+        "include_project_logs": current["include_project_logs"],
+        "last_cleanup_at": current.get("last_cleanup_at"),
+        "last_freed_bytes": current.get("last_freed_bytes", 0),
+    }
+
+    res = await db.execute(select(SystemSetting).where(SystemSetting.key == _RETENTION_SETTING_KEY))
+    row = res.scalars().first()
+    if row:
+        row.value = json.dumps(to_store)
+    else:
+        db.add(SystemSetting(key=_RETENTION_SETTING_KEY, value=json.dumps(to_store)))
+    await db.commit()
+
+    current["last_freed_formatted"] = format_bytes_human(current.get("last_freed_bytes", 0))
+    return current
+
+
+async def get_log_storage_stats(db: AsyncSession) -> Dict[str, Any]:
+    buckets = await asyncio.to_thread(_discover_category_log_files)
+    retention = await get_log_retention_policy(db)
+
+    # Count MetricSample rows in SQLite
+    metrics_count = 0
+    try:
+        cnt_res = await db.execute(select(func.count(MetricSample.id)))
+        metrics_count = int(cnt_res.scalar() or 0)
+    except Exception:
+        metrics_count = 0
+    # Each metric_samples row + index occupies ~220 bytes in SQLite
+    metrics_bytes = metrics_count * 220
+
+    by_category: List[Dict[str, Any]] = []
+    total_bytes = 0
+    total_files = 0
+    cleanable_bytes = 0
+
+    for cat in LOG_CATEGORIES:
+        if cat == "All":
+            continue
+        files = buckets.get(cat, [])
+        cat_bytes = 0
+        cat_cleanable = 0
+        writable_count = 0
+        for fpath, writable in files:
+            try:
+                sz = os.path.getsize(fpath)
+            except Exception:
+                sz = 0
+            cat_bytes += sz
+            if writable:
+                writable_count += 1
+                cat_cleanable += sz
+        total_bytes += cat_bytes
+        total_files += len(files)
+        cleanable_bytes += cat_cleanable
+        by_category.append({
+            "category": cat,
+            "bytes": cat_bytes,
+            "formatted": format_bytes_human(cat_bytes),
+            "cleanable_bytes": cat_cleanable,
+            "cleanable_formatted": format_bytes_human(cat_cleanable),
+            "file_count": len(files),
+            "writable_files": writable_count,
+            "clearable": writable_count > 0,
+        })
+
+    # Include Monitor (Metrics DB) in total storage
+    grand_total_bytes = total_bytes + metrics_bytes
+    grand_cleanable_bytes = cleanable_bytes + metrics_bytes
+
+    by_category.append({
+        "category": "Monitor",
+        "bytes": metrics_bytes,
+        "formatted": format_bytes_human(metrics_bytes),
+        "cleanable_bytes": metrics_bytes,
+        "cleanable_formatted": format_bytes_human(metrics_bytes),
+        "file_count": metrics_count,
+        "writable_files": 1 if metrics_count > 0 else 0,
+        "clearable": metrics_count > 0,
+    })
+
+    return {
+        "total_bytes": grand_total_bytes,
+        "total_formatted": format_bytes_human(grand_total_bytes),
+        "file_logs_bytes": total_bytes,
+        "file_logs_formatted": format_bytes_human(total_bytes),
+        "cleanable_bytes": grand_cleanable_bytes,
+        "cleanable_formatted": format_bytes_human(grand_cleanable_bytes),
+        "total_files": total_files,
+        "metrics_samples_count": metrics_count,
+        "metrics_bytes": metrics_bytes,
+        "metrics_formatted": format_bytes_human(metrics_bytes),
+        "by_category": by_category,
+        "retention": retention,
+    }
+
+
+def _prune_managed_file_by_age(fpath: str, cutoff_dt: datetime.datetime) -> int:
+    """Remove lines older than cutoff_dt from a CrossPanel managed log file. Returns bytes freed."""
+    try:
+        before_sz = os.path.getsize(fpath)
+        with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        kept: List[str] = []
+        for line in lines:
+            m = _MANAGED_LINE_RE.match(line)
+            if m:
+                try:
+                    ts = datetime.datetime.strptime(m.group("ts"), "%Y-%m-%d %H:%M:%S")
+                    if ts < cutoff_dt:
+                        continue
+                except Exception:
+                    pass
+            kept.append(line)
+        if len(kept) != len(lines):
+            with open(fpath, "w", encoding="utf-8", errors="replace") as f:
+                f.writelines(kept)
+            after_sz = os.path.getsize(fpath)
+            return max(0, before_sz - after_sz)
+    except Exception:
+        pass
+    return 0
+
+
+def _clean_files_sync(
+    category: str,
+    older_than_days: Optional[int],
+    include_project_logs: bool,
+) -> Tuple[List[str], int]:
+    buckets = _discover_category_log_files()
+    raw_cat = (category or "All").strip()
+    if raw_cat.lower() == "monitor":
+        return [], 0
+
+    norm_cat = "All" if raw_cat.lower() == "all" else normalize_category(raw_cat)
+    target_cats = (
+        [c for c in LOG_CATEGORIES if c != "All"] if norm_cat == "All" else [norm_cat]
+    )
+
+    cutoff_dt = (
+        datetime.datetime.now() - datetime.timedelta(days=older_than_days)
+        if older_than_days is not None
+        else None
+    )
+    cutoff_ts = cutoff_dt.timestamp() if cutoff_dt is not None else None
+    projects_prefix = os.path.realpath(str(_DATA_DIR / "projects"))
+    managed_prefix = os.path.realpath(str(MANAGED_LOGS_DIR))
+
+    cleared_files: List[str] = []
+    freed_bytes = 0
+
+    for c in target_cats:
+        for fpath, writable in buckets.get(c, []):
+            if not writable:
+                continue
+            if not include_project_logs and fpath.startswith(projects_prefix):
+                continue
+            try:
+                before_sz = os.path.getsize(fpath)
+                if before_sz == 0:
+                    continue
+                if cutoff_dt is not None and cutoff_ts is not None:
+                    if fpath.startswith(managed_prefix):
+                        freed = _prune_managed_file_by_age(fpath, cutoff_dt)
+                        if freed > 0:
+                            freed_bytes += freed
+                            cleared_files.append(os.path.basename(fpath))
+                    else:
+                        mtime = os.path.getmtime(fpath)
+                        if mtime < cutoff_ts:
+                            with open(fpath, "w", encoding="utf-8") as f:
+                                f.write("")
+                            freed_bytes += before_sz
+                            cleared_files.append(os.path.basename(fpath))
+                else:
+                    with open(fpath, "w", encoding="utf-8") as f:
+                        f.write("")
+                    freed_bytes += before_sz
+                    cleared_files.append(os.path.basename(fpath))
+            except Exception:
+                continue
+
+    return cleared_files, freed_bytes
+
+
+async def clean_logs(
+    db: AsyncSession,
+    category: str = "All",
+    older_than_days: Optional[int] = None,
+    include_metrics: bool = False,
+) -> Dict[str, Any]:
+    policy = await get_log_retention_policy(db)
+    include_project_logs = bool(policy.get("include_project_logs", True))
+
+    cleared_files, freed_bytes = await asyncio.to_thread(
+        _clean_files_sync,
+        category,
+        older_than_days,
+        include_project_logs,
+    )
+
+    deleted_metric_rows = 0
+    should_clean_metrics = include_metrics or (category or "").strip().lower() == "monitor"
+    if should_clean_metrics:
+        try:
+            if older_than_days is not None:
+                cutoff = datetime.datetime.utcnow() - datetime.timedelta(days=older_than_days)
+                res = await db.execute(delete(MetricSample).where(MetricSample.recorded_at < cutoff))
+            else:
+                res = await db.execute(delete(MetricSample))
+            deleted_metric_rows = int(res.rowcount or 0)
+            freed_bytes += deleted_metric_rows * 220
+            await db.commit()
+        except Exception:
+            await db.rollback()
+
+    now_iso = datetime.datetime.utcnow().isoformat() + "Z"
+    await save_log_retention_policy(
+        db,
+        {"last_cleanup_at": now_iso, "last_freed_bytes": freed_bytes},
+    )
+
+    freed_fmt = format_bytes_human(freed_bytes)
+    mode_desc = f"older than {older_than_days} day(s)" if older_than_days is not None else "all writable entries"
+    append_panel_log(
+        "Panel",
+        "system/logs",
+        f"Log cleanup ({category}, {mode_desc}): freed {freed_fmt} ({len(cleared_files)} file(s), {deleted_metric_rows} metric rows)",
+        "Info",
+    )
+
+    return {
+        "success": True,
+        "category": category,
+        "older_than_days": older_than_days,
+        "cleared_files": cleared_files,
+        "deleted_metric_rows": deleted_metric_rows,
+        "freed_bytes": freed_bytes,
+        "freed_formatted": freed_fmt,
+        "message": (
+            f"Cleaned {freed_fmt} ({len(cleared_files)} log file(s)"
+            + (f", {deleted_metric_rows} metric samples" if deleted_metric_rows else "")
+            + ")."
+        ),
+    }
+

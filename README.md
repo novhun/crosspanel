@@ -161,7 +161,7 @@ cd backend
 python -m venv venv
 source venv/bin/activate        # Windows: .\venv\Scripts\activate
 pip install -r requirements.txt
-PYTHONPATH=. python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+PYTHONPATH=. python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app --reload-exclude "data/*"
 
 # Frontend (new terminal)
 cd frontend

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, Text, DateTime
+from sqlalchemy import Column, Integer, Float, String, Boolean, Text, DateTime
 from datetime import datetime
 from app.db.database import Base
 
@@ -56,7 +56,6 @@ class DeployedApp(Base):
     settings_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-
 
 class DeploymentRecord(Base):
     __tablename__ = "deployment_records"
@@ -362,7 +361,6 @@ class Website(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
-
 class SubAccount(Base):
     __tablename__ = "sub_accounts"
 
@@ -379,7 +377,6 @@ class SubAccount(Base):
     resources = Column(Text, default="[]")  # JSON list of resource names
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-
 
 class CloudConnection(Base):
     __tablename__ = "cloud_connections"
@@ -398,7 +395,6 @@ class CloudConnection(Base):
     meta_json = Column(Text, default="{}")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-
 
 class CloudWebhook(Base):
     __tablename__ = "cloud_webhooks"
@@ -436,7 +432,6 @@ class GitConnection(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
-
 class LocalDnsRecord(Base):
     __tablename__ = "local_dns_records"
 
@@ -453,4 +448,40 @@ class LocalDnsRecord(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+    id = Column(Integer, primary_key=True, index=True)
+    recorded_at = Column(DateTime, index=True, default=datetime.utcnow, nullable=False)
+    cpu_percent = Column(Float, default=0.0)
+    ram_percent = Column(Float, default=0.0)
+    ram_used_gb = Column(Float, default=0.0)
+    ram_total_gb = Column(Float, default=0.0)
+    disk_percent = Column(Float, default=0.0)
+    disk_used_gb = Column(Float, default=0.0)
+    disk_total_gb = Column(Float, default=0.0)
+    net_up_kbps = Column(Float, default=0.0)
+    net_down_kbps = Column(Float, default=0.0)
+    net_sent_gb = Column(Float, default=0.0)
+    net_recv_gb = Column(Float, default=0.0)
+    disk_read_mbps = Column(Float, default=0.0)
+    disk_write_mbps = Column(Float, default=0.0)
+    load_avg_1m = Column(Float, default=0.0)
 
+
+class MetricSample(Base):
+    __tablename__ = "metric_samples"
+
+    id = Column(Integer, primary_key=True, index=True)
+    recorded_at = Column(DateTime, index=True, default=datetime.utcnow, nullable=False)
+    cpu_percent = Column(Float, default=0.0)
+    ram_percent = Column(Float, default=0.0)
+    ram_used_gb = Column(Float, default=0.0)
+    ram_total_gb = Column(Float, default=0.0)
+    disk_percent = Column(Float, default=0.0)
+    disk_used_gb = Column(Float, default=0.0)
+    disk_total_gb = Column(Float, default=0.0)
+    net_up_kbps = Column(Float, default=0.0)
+    net_down_kbps = Column(Float, default=0.0)
+    net_sent_gb = Column(Float, default=0.0)
+    net_recv_gb = Column(Float, default=0.0)
+    disk_read_mbps = Column(Float, default=0.0)
+    disk_write_mbps = Column(Float, default=0.0)
+    load_avg_1m = Column(Float, default=0.0)

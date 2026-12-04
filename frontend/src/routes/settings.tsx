@@ -44,7 +44,8 @@ type SettingsTab = "security" | "general" | "access" | "updates" | "services";
 const defaultSettings: GeneralSettings = {
   panel_name: "CrossPanel",
   panel_port: "8000",
-  target_os: "Linux (systemd)",
+  target_os: "auto",
+  detected_os: "Auto-detected Host OS",
   timezone: "UTC",
   terminal_enabled: true,
   two_factor_auth: false,
@@ -338,7 +339,10 @@ function Page() {
               {savedForm.panel_name || "CrossPanel"}
             </div>
             <div className="truncate text-[11px] text-muted-foreground">
-              {savedForm.timezone} · {savedForm.target_os.split(" ")[0]}
+              {savedForm.timezone} ·{" "}
+              {savedForm.target_os === "auto"
+                ? (savedForm.detected_os || "Auto").split(" ")[0]
+                : savedForm.target_os.split(" ")[0]}
             </div>
           </div>
         </button>
@@ -478,18 +482,33 @@ function Page() {
                   </label>
 
                   <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">
-                    <span className="flex items-center gap-1.5 text-foreground">
-                      <Cpu className="size-3.5 text-cyan" /> Target OS &amp; Service Manager
+                    <span className="flex items-center justify-between gap-2 text-foreground">
+                      <span className="flex items-center gap-1.5">
+                        <Cpu className="size-3.5 text-cyan" /> Target OS &amp; Service Manager
+                      </span>
+                      {form.detected_os && (
+                        <span className="rounded bg-cyan/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan">
+                          Host: {form.detected_os.split(" ")[0]}
+                        </span>
+                      )}
                     </span>
                     <select
                       className={inputCls}
                       value={form.target_os}
                       onChange={(e) => setForm({ ...form, target_os: e.target.value })}
                     >
-                      <option>Linux (systemd)</option>
-                      <option>macOS (brew services)</option>
-                      <option>Windows (Services)</option>
+                      <option value="auto">
+                        Auto-detect ({form.detected_os || "Real Host OS"})
+                      </option>
+                      <option value="Linux (systemd)">Linux (systemd)</option>
+                      <option value="macOS (brew services)">macOS (brew services)</option>
+                      <option value="Windows (Services)">Windows (Services)</option>
                     </select>
+                    {form.host_platform && (
+                      <span className="block font-mono text-[11px] text-muted-foreground">
+                        Detected kernel: {form.host_platform}
+                      </span>
+                    )}
                   </label>
 
                   <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">

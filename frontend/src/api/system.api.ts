@@ -8,8 +8,132 @@ import type {
   HardwareDiagnostics,
 } from "@/types/system.types";
 
+export interface MetricPoint {
+  timestamp: string;
+  cpu: number;
+  ram: number;
+  ram_used_gb: number;
+  disk: number;
+  disk_used_gb: number;
+  net_up_kbps: number;
+  net_down_kbps: number;
+  net_sent_gb: number;
+  net_recv_gb: number;
+  disk_read_mbps: number;
+  disk_write_mbps: number;
+  load_avg: number;
+}
+
+export interface MetricAggregate {
+  current: number;
+  avg: number;
+  min: number;
+  max: number;
+}
+
+export interface MetricsHistoryResponse {
+  range: string;
+  start: string;
+  end: string;
+  bucket_seconds: number;
+  raw_samples: number;
+  total_stored_samples?: number;
+  storage_bytes?: number;
+  storage_formatted?: string;
+  retention_days?: number;
+  retention_enabled?: boolean;
+  point_count: number;
+  host: {
+    hostname: string;
+    os: string;
+    uptime_hours: number;
+    cpu_cores: number;
+    ram_used_gb: number;
+    ram_total_gb: number;
+    disk_used_gb: number;
+    disk_total_gb: number;
+    disk_percent: number;
+  };
+  summary: {
+    cpu: MetricAggregate;
+    ram: MetricAggregate;
+    disk: MetricAggregate;
+    net_up_kbps: MetricAggregate;
+    net_down_kbps: MetricAggregate;
+    disk_read_mbps: MetricAggregate;
+    disk_write_mbps: MetricAggregate;
+    total_sent_gb: number;
+    total_recv_gb: number;
+  };
+  points: MetricPoint[];
+}
+
+export interface LogRetentionPolicy {
+  enabled: boolean;
+  retention_days: number;
+  metrics_retention_days: number;
+  include_project_logs: boolean;
+  last_cleanup_at?: string | null;
+  last_freed_bytes: number;
+  last_freed_formatted: string;
+}
+
+export interface LogCategoryStorage {
+  category: string;
+  bytes: number;
+  formatted: string;
+  cleanable_bytes: number;
+  cleanable_formatted: string;
+  file_count: number;
+  writable_files: number;
+  clearable: boolean;
+}
+
+export interface LogStorageResponse {
+  total_bytes: number;
+  total_formatted: string;
+  file_logs_bytes: number;
+  file_logs_formatted: string;
+  cleanable_bytes: number;
+  cleanable_formatted: string;
+  total_files: number;
+  metrics_samples_count: number;
+  metrics_bytes: number;
+  metrics_formatted: string;
+  by_category: LogCategoryStorage[];
+  retention: LogRetentionPolicy;
+}
+
+export interface LogCleanResponse {
+  success: boolean;
+  category: string;
+  older_than_days?: number | null;
+  cleared_files: string[];
+  deleted_metric_rows: number;
+  freed_bytes: number;
+  freed_formatted: string;
+  message: string;
+}
+
 export const systemApi = {
   getStatus: () => apiClient.get<SystemStatus>("/system/status"),
+
+  getMetricsHistory: (params: { range?: string; start_date?: string; end_date?: string } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.range) qs.set("range", params.range);
+    if (params.start_date) qs.set("start_date", params.start_date);
+    if (params.end_date) qs.set("end_date", params.end_date);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiClient.get<MetricsHistoryResponse>(`/system/metrics/history${suffix}`);
+  },
+
+  triggerMetricsSample: () =>
+    apiClient.post<{ success: boolean; recorded_at: string; cpu_percent: number; ram_percent: number; disk_percent: number }>(
+      "/system/metrics/sample"
+    ),
+
+  clearMetricsHistory: () =>
+    apiClient.delete<{ success: boolean; message: string }>("/system/metrics/history"),
 
   getFirewallStatus: () => apiClient.get<FirewallStatus>("/system/firewall/status"),
 
@@ -84,9 +208,25 @@ export const systemApi = {
     }>(`/system/logs?lines=${lines}&category=${encodeURIComponent(category)}`),
 
   clearLogs: (category: string) =>
-    apiClient.post<{ success: boolean; cleared: string[]; category: string }>(
+    apiClient.post<{ success: boolean; cleared: string[]; freed_bytes?: number; freed_formatted?: string; category: string; message?: string }>(
       `/system/logs/clear?category=${encodeURIComponent(category)}`,
     ),
+
+  getLogStorage: () => apiClient.get<LogStorageResponse>("/system/logs/storage"),
+
+  updateLogRetention: (payload: {
+    enabled?: boolean;
+    retention_days?: number;
+    metrics_retention_days?: number;
+    include_project_logs?: boolean;
+  }) =>
+    apiClient.put<{ success: boolean; retention: LogRetentionPolicy; message: string }>(
+      "/system/logs/retention",
+      payload,
+    ),
+
+  cleanLogs: (payload: { category?: string; older_than_days?: number | null; include_metrics?: boolean }) =>
+    apiClient.post<LogCleanResponse>("/system/logs/clean", payload),
 
   checkUpdates: () =>
     apiClient.get<{
