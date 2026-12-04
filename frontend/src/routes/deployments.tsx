@@ -36,6 +36,7 @@ import { toast } from "sonner";
 import { Btn, PageHeader, Panel, Pill, Table, inputCls } from "@/components/cp/ui";
 import { SkillIcon } from "@/components/cp/SkillIcon";
 import { GitProvidersPanel } from "@/components/cp/GitProvidersPanel";
+import { LiveBuildLogDialog } from "@/components/cp/LiveBuildLogDialog";
 import { meta } from "@/components/cp/meta";
 import {
   demoHistory,
@@ -151,6 +152,8 @@ function mapDeployedAppToProject(app: DeployedApp): DeployProject {
       ? new Date(app.created_at).toLocaleString()
       : "Active",
     ...(app.port ? { port: app.port } : {}),
+    ...(app.launch_path ? { launchPath: app.launch_path } : {}),
+    ...(app.active_task_id ? { activeTaskId: app.active_task_id } : {}),
     ...(app.mode ? { mode: app.mode } : {}),
     ...(app.last_commit ? { lastCommit: app.last_commit } : {}),
     ...(app.webhook_url ? { webhookUrl: app.webhook_url } : {}),
@@ -217,6 +220,7 @@ function Page() {
   const [hostRuntimes, setHostRuntimes] = useState<DeployRuntimesResponse | null>(null);
   const [preferredConnId, setPreferredConnId] = useState<number | null>(null);
   const [envTabAppId, setEnvTabAppId] = useState<number | null>(null);
+  const [liveBuild, setLiveBuild] = useState<{ taskId: string; projectName: string } | null>(null);
   const [loading, setLoading] = useState(false);
 
   const loadAll = async () => {
@@ -334,6 +338,7 @@ function Page() {
           liveApps={liveApps}
           dockerAvailable={isTestMode || Boolean(hostRuntimes?.docker_installed)}
           onRefresh={loadAll}
+          onOpenLiveBuild={(taskId, projectName) => setLiveBuild({ taskId, projectName })}
           onOpenEnv={(appId) => {
             setEnvTabAppId(appId);
             setTab("Environment");
@@ -347,9 +352,12 @@ function Page() {
           preferredConnId={preferredConnId}
           onOpenGitAccounts={() => setTab("Git Accounts")}
           onRefreshGit={loadAll}
-          onCreated={() => {
+          onCreated={(liveTask) => {
             loadAll();
             setTab("Projects");
+            if (liveTask) {
+              setLiveBuild(liveTask);
+            }
           }}
         />
       )}
@@ -372,6 +380,22 @@ function Page() {
       {tab === "History" && (
         <HistoryTab historyRecords={historyRecords} />
       )}
+
+      <LiveBuildLogDialog
+        taskId={liveBuild?.taskId ?? null}
+        projectName={liveBuild?.projectName ?? ""}
+        open={liveBuild !== null}
+        onClose={() => setLiveBuild(null)}
+        onCompleted={(status) => {
+          broadcastSync("deployment", status === "completed" ? "deployed" : "failed");
+          loadAll();
+          if (status === "completed") {
+            toast.success(`${liveBuild?.projectName || "Project"} deployed successfully`);
+          } else {
+            toast.error(`${liveBuild?.projectName || "Project"} build failed — review logs above`);
+          }
+        }}
+      />
     </>
   );
 }
@@ -381,12 +405,14 @@ function ProjectsTab({
   liveApps,
   dockerAvailable,
   onRefresh,
+  onOpenLiveBuild,
   onOpenEnv,
 }: {
   projectsList: DeployProject[];
   liveApps: DeployedApp[];
   dockerAvailable: boolean;
   onRefresh: () => void;
+  onOpenLiveBuild: (taskId: string, projectName: string) => void;
   onOpenEnv: (appId: number) => void;
 }) {
   const navigate = useNavigate();
@@ -415,8 +441,12 @@ function ProjectsTab({
     setBusyId(`${project.id}:${action}`);
     try {
       if (action === "redeploy") {
-        const res = await deployApi.redeployApp(project.id);
-        toast.success(res.message);
+        const res = await deployApi.redeployApp(project.id, true);
+        if (res.building && res.task_id) {
+          onOpenLiveBuild(res.task_id, project.name);
+        } else {
+          toast.success(res.message);
+        }
       } else {
         const res = await deployApi.controlApp(project.id, action);
         toast.success(res.message || `${project.name} ${action}ed`);
@@ -432,6 +462,10 @@ function ProjectsTab({
 
   async function handleOpenLogs(project: DeployProject) {
     if (isTestMode) return;
+    if (project.activeTaskId) {
+      onOpenLiveBuild(project.activeTaskId, project.name);
+      return;
+    }
     setBusyId(`${project.id}:logs`);
     try {
       const res = await deployApi.getAppLogs(project.id, 150);
@@ -518,9 +552,11 @@ function ProjectsTab({
             !p.domain.includes(":") &&
             isLocalHostDomain;
           const displayHost = needsPortInUrl ? `${p.domain}:${p.port}` : p.domain;
+          const launchSuffix = p.launchPath ? (p.launchPath.startsWith("/") ? p.launchPath : `/${p.launchPath}`) : "";
           const targetHref = p.domain.startsWith("http")
-            ? p.domain
-            : `http://${displayHost}`;
+            ? `${p.domain.replace(/\/$/, "")}${launchSuffix}`
+            : `http://${displayHost}${launchSuffix}`;
+          const displayLabel = `${displayHost}${launchSuffix}`;
 
           return (
             <article key={p.id} className="glass flex min-w-0 flex-col justify-between rounded-2xl p-5">
@@ -545,7 +581,7 @@ function ProjectsTab({
                       rel="noreferrer"
                     >
                       <Globe className="h-3 w-3" />
-                      {displayHost}
+                      {displayLabel}
                       <ExternalLink className="h-3 w-3" />
                     </a>
                   </div>
@@ -599,6 +635,17 @@ function ProjectsTab({
                   >
                     <Play className="h-3.5 w-3.5" />
                     Start
+                  </Btn>
+                )}
+
+                {p.activeTaskId && (
+                  <Btn
+                    variant="ghost"
+                    className="border border-warning/50 bg-warning/10 px-2.5 py-1.5 text-xs text-warning"
+                    onClick={() => onOpenLiveBuild(p.activeTaskId!, p.name)}
+                  >
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Live Build
                   </Btn>
                 )}
 
@@ -715,7 +762,7 @@ function NewDeploymentTab({
   preferredConnId: number | null;
   onOpenGitAccounts: () => void;
   onRefreshGit: () => void;
-  onCreated: () => void;
+  onCreated: (liveTask?: { taskId: string; projectName: string }) => void;
 }) {
   const [engineMode, setEngineMode] = useState<"native" | "docker">("native");
 
@@ -921,8 +968,14 @@ function NewDeploymentTab({
         fd.append("build_command", buildCommand.trim());
         fd.append("start_command", startCommand.trim());
         fd.append("output_directory", outputDirectory.trim());
+        fd.append("async_mode", "true");
         if (envText.trim()) fd.append("env_vars", envText.trim());
         const res = await deployApi.deployZip(fd);
+        if (res.building && res.task_id) {
+          broadcastSync("deployment", "building");
+          onCreated({ taskId: res.task_id, projectName: name.trim() });
+          return;
+        }
         if (res.success) toast.success(res.message);
         else toast.error(res.message);
         broadcastSync("deployment", "created");
@@ -948,6 +1001,7 @@ function NewDeploymentTab({
         runtime,
         runtime_version: version,
         deploy_method: method,
+        async_mode: true,
         ...(selectedConnId ? { git_connection_id: selectedConnId } : {}),
         ...(domain.trim() ? { domain: domain.trim() } : {}),
         ...(installCommand.trim() ? { install_command: installCommand.trim() } : {}),
@@ -956,6 +1010,11 @@ function NewDeploymentTab({
         ...(outputDirectory.trim() ? { output_directory: outputDirectory.trim() } : {}),
         ...(envText.trim() ? { env_text: envText.trim() } : {}),
       });
+      if (res.building && res.task_id) {
+        broadcastSync("deployment", "building");
+        onCreated({ taskId: res.task_id, projectName: name.trim() });
+        return;
+      }
       if (res.success) {
         toast.success(res.message || `Deployed ${name.trim()}`);
       } else {
@@ -1344,7 +1403,7 @@ function NewDeploymentTab({
                   setOutputDirectory(metaRt.output_directory);
                 }
                 if (/c#|\.net|dotnet/i.test(nextRuntime) && (port === "3000" || port === "8080")) {
-                  setPort("5000");
+                  setPort("5001");
                 } else if (/flutter|static/i.test(nextRuntime) && port === "3000") {
                   setPort("8080");
                 }
@@ -1375,30 +1434,38 @@ function NewDeploymentTab({
           </label>
 
           <label className="block space-y-1.5 text-sm">
-            <span className="text-muted-foreground">Install command (optional)</span>
+            <span className="text-muted-foreground">Install command (auto-detected if blank)</span>
             <input
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
                 /flutter|dart/i.test(runtime)
-                  ? "flutter pub get"
+                  ? "Auto: flutter pub get"
+                  : /python/i.test(runtime)
+                  ? "Auto: .venv + pip install -r requirements.txt"
+                  : /php/i.test(runtime)
+                  ? "Auto: composer install (Laravel / PHP)"
                   : /c#|\.net|dotnet/i.test(runtime)
-                  ? "dotnet restore"
-                  : "npm install or pip install -r requirements.txt"
+                  ? "Auto: dotnet restore"
+                  : "Auto: npm / pnpm / yarn / bun install"
               }
               value={installCommand}
               onChange={(e) => setInstallCommand(e.target.value)}
             />
           </label>
           <label className="block space-y-1.5 text-sm">
-            <span className="text-muted-foreground">Build command (optional)</span>
+            <span className="text-muted-foreground">Build command (auto-detected if blank)</span>
             <input
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
                 /flutter|dart/i.test(runtime)
-                  ? "flutter build web --release"
+                  ? "Auto: flutter build web --release"
+                  : /python/i.test(runtime)
+                  ? "Auto: Django migrate & collectstatic (if manage.py)"
+                  : /php/i.test(runtime)
+                  ? "Auto: Laravel key:generate, migrate & Vite build"
                   : /c#|\.net|dotnet/i.test(runtime)
-                  ? "dotnet publish -c Release -o ./out"
-                  : "npm run build"
+                  ? "Auto: dotnet publish -c Release -o ./out"
+                  : "Auto: Next.js / Nuxt / React / Vite build"
               }
               value={buildCommand}
               onChange={(e) => setBuildCommand(e.target.value)}
@@ -1410,10 +1477,14 @@ function NewDeploymentTab({
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
                 /flutter|dart/i.test(runtime)
-                  ? "Auto-served as SPA from build/web (index.html fallback)"
+                  ? "Auto: SPA server from build/web (index.html fallback)"
+                  : /python/i.test(runtime)
+                  ? "Auto: uvicorn (FastAPI) or gunicorn/runserver (Django)"
+                  : /php/i.test(runtime)
+                  ? "Auto: php artisan serve (Laravel) or php -S public/"
                   : /c#|\.net|dotnet/i.test(runtime)
-                  ? `dotnet ./out/App.dll --urls http://0.0.0.0:${port || "5000"}`
-                  : "npm start or python3 -m uvicorn main:app --host 0.0.0.0 --port 3000"
+                  ? `Auto: dotnet ./out/App.dll --urls http://0.0.0.0:${port || "5001"}`
+                  : "Auto: next start / Nuxt Nitro / React dist SPA / npm start"
               }
               value={startCommand}
               onChange={(e) => setStartCommand(e.target.value)}

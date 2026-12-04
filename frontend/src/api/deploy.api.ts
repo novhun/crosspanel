@@ -5,6 +5,7 @@ import type {
   DeploymentHistoryRecord,
   DeployProjectSettingsPayload,
   DeployRuntimesResponse,
+  DeployTaskLogSnapshot,
   DeployTemplate,
   DeployVariableItem,
   GitBranchItem,
@@ -32,6 +33,7 @@ export interface DeployInstallResponse {
 
 export interface DeployExecutionResponse {
   success: boolean;
+  building?: boolean;
   task_id?: string;
   message: string;
   log?: string;
@@ -121,10 +123,26 @@ export const deployApi = {
     return (await response.json()) as DeployExecutionResponse;
   },
 
-  redeployApp: (appId: number) =>
-    apiClient.post<DeployExecutionResponse>(`/deploy/apps/${appId}/redeploy`, undefined, {
-      timeoutMs: 300000,
-    }),
+  redeployApp: (appId: number, asyncMode = false) =>
+    apiClient.post<DeployExecutionResponse>(
+      `/deploy/apps/${appId}/redeploy${asyncMode ? "?async_mode=true" : ""}`,
+      undefined,
+      {
+        timeoutMs: 300000,
+      }
+    ),
+
+  getTaskLogs: (taskId: string, offset = 0) =>
+    apiClient.get<DeployTaskLogSnapshot>(
+      `/deploy/tasks/${encodeURIComponent(taskId)}/logs?offset=${offset}`
+    ),
+
+  getTaskStreamUrl: (taskId: string, offset = 0): string | null => {
+    if (typeof window === "undefined") return null;
+    const token = localStorage.getItem("cp_token");
+    if (!token) return null;
+    return `${BASE_URL}/deploy/tasks/${encodeURIComponent(taskId)}/stream?token=${encodeURIComponent(token)}&offset=${offset}`;
+  },
 
   rotateWebhook: (appId: number) =>
     apiClient.post<{ success: boolean; webhook_token: string; webhook_url: string }>(

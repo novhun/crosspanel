@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Btn, Pill, inputCls } from "./ui";
+import { LiveBuildLogDialog } from "./LiveBuildLogDialog";
 import { runtimes, versionsFor, statusTone, type DeployProject } from "./deploy-data";
 import { defaultProjectSettings, projectSettingsStore, validateProjectSettings, type ProjectSettings } from "./project-settings-data";
 import { deployApi } from "@/api/deploy.api";
@@ -87,6 +88,7 @@ export function ProjectSettingsWorkspace({
   const [saving, setSaving] = useState(false);
   const [redeploying, setRedeploying] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState(project.webhookUrl || "");
+  const [liveTaskId, setLiveTaskId] = useState<string | null>(null);
   const [installedRuntimes, setInstalledRuntimes] = useState<InstalledRuntimeItem[] | null>(null);
   const [portCheck, setPortCheck] = useState<PortCheckResult | null>(null);
 
@@ -212,9 +214,14 @@ export function ProjectSettingsWorkspace({
       toast.success(res.message);
       if (andRedeploy) {
         setRedeploying(true);
-        const rRes = await deployApi.redeployApp(project.id);
-        if (rRes.success) toast.success(rRes.message);
-        else toast.error(rRes.message);
+        const rRes = await deployApi.redeployApp(project.id, true);
+        if (rRes.building && rRes.task_id) {
+          setLiveTaskId(rRes.task_id);
+        } else if (rRes.success) {
+          toast.success(rRes.message);
+        } else {
+          toast.error(rRes.message);
+        }
       }
       broadcastSync("deployment", andRedeploy ? "redeployed" : "settings_updated");
       if (onReload) await onReload();
@@ -618,6 +625,24 @@ export function ProjectSettingsWorkspace({
           </footer>
         </div>
       </div>
+
+      <LiveBuildLogDialog
+        taskId={liveTaskId}
+        projectName={draft.name || project.name}
+        open={liveTaskId !== null}
+        onClose={() => setLiveTaskId(null)}
+        onCompleted={(status) => {
+          broadcastSync("deployment", status === "completed" ? "redeployed" : "failed");
+          if (status === "completed") {
+            toast.success(`${draft.name || project.name} redeployed successfully`);
+          } else {
+            toast.error(`${draft.name || project.name} redeploy failed — review logs above`);
+          }
+          if (onReload) {
+            void onReload();
+          }
+        }}
+      />
     </>
   );
 }

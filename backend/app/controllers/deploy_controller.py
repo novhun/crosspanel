@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.core.config import settings
-from app.db.database import get_db
+from app.db.database import AsyncSessionLocal, get_db
 from app.models.settings import CloudConnection, DeployedApp, DeploymentRecord, GitConnection, Website
 from app.models.user import User
 from app.services.auth_service import AuthService
@@ -51,6 +51,20 @@ from app.services.git_provider_service import (
     verify_provider_token,
 )
 from app.services.package_manager import PACKAGE_CATALOG, PackageManagerService, get_os_type
+from app.services.framework_detector import (
+    detect_launch_path,
+    detect_node_package_manager,
+    detect_project_framework,
+    find_django_wsgi_module,
+    find_fastapi_target,
+    find_flask_target,
+    find_host_python,
+    generate_framework_dockerfile,
+    get_venv_bins,
+    merge_laravel_env,
+    node_install_command,
+    node_run_command,
+)
 from app.services.task_queue import TaskQueueManager
 
 router = APIRouter(prefix="/deploy", tags=["Deployment & Applications"])
@@ -104,6 +118,7 @@ class GitDeployRequest(BaseModel):
     env_text: Optional[str] = None
     auto_deploy: Optional[bool] = True
     git_connection_id: Optional[int] = None
+    async_mode: Optional[bool] = False
 
 
 class GitProviderConnectRequest(BaseModel):
@@ -442,14 +457,44 @@ def _read_csproj_assembly_name(csproj_path: str) -> str:
     return stem
 
 
-def _build_runtime_env(env_map: Dict[str, str]) -> Dict[str, str]:
+def _build_runtime_env(env_map: Dict[str, str], work_dir: Optional[str] = None) -> Dict[str, str]:
     merged = {**os.environ, **env_map}
+    sep = ";" if os.name == "nt" else ":"
+    prefix_paths: List[str] = []
+    if work_dir:
+        venv_bin = os.path.join(work_dir, ".venv", "Scripts" if os.name == "nt" else "bin")
+        node_bin_dir = os.path.join(work_dir, "node_modules", ".bin")
+        for p in (venv_bin, node_bin_dir):
+            if os.path.isdir(p):
+                prefix_paths.append(p)
+
+    # Also include real parent dirs of discovered host toolchains (e.g. /opt/homebrew/opt/php@8.3/bin)
+    discovered_dirs: List[str] = []
+    for bins in (
+        ["node", "node.exe"],
+        ["php", "php.exe"],
+        ["composer", "composer.bat"],
+        ["python3", "python", "python.exe"],
+        ["go", "go.exe"],
+        ["dotnet", "dotnet.exe"],
+        ["flutter", "flutter.bat", "flutter.exe"],
+    ):
+        hit = PackageManagerService.find_binary(bins)
+        if hit:
+            d = os.path.dirname(hit)
+            if d and d not in discovered_dirs:
+                discovered_dirs.append(d)
+
     if os.name != "nt":
         extra_paths = [
+            *discovered_dirs,
+            "/opt/homebrew/bin",
+            "/opt/homebrew/opt/php@8.3/bin",
+            "/opt/homebrew/opt/php@8.2/bin",
+            "/opt/homebrew/opt/php/bin",
             "/usr/local/share/dotnet",
             "/usr/share/dotnet",
             os.path.expanduser("~/.dotnet"),
-            "/opt/homebrew/bin",
             "/opt/homebrew/share/flutter/bin",
             "/opt/flutter/bin",
             "/usr/local/flutter/bin",
@@ -459,22 +504,39 @@ def _build_runtime_env(env_map: Dict[str, str]) -> Dict[str, str]:
             os.path.expanduser("~/snap/flutter/common/flutter/bin"),
             os.path.expanduser("~/.local/bin"),
         ]
-        curr = merged.get("PATH", "")
-        additions = [p for p in extra_paths if p not in curr.split(":")]
-        if additions:
-            merged["PATH"] = ":".join([curr, *additions]) if curr else ":".join(additions)
     else:
         extra_paths = [
+            *discovered_dirs,
             os.path.expanduser(r"~\development\flutter\bin"),
             os.path.expanduser(r"~\flutter\bin"),
             os.path.expanduser(r"~\fvm\default\bin"),
             r"C:\src\flutter\bin",
             r"C:\flutter\bin",
         ]
-        curr = merged.get("PATH", "")
-        additions = [p for p in extra_paths if p.lower() not in [c.lower() for c in curr.split(";")]]
-        if additions:
-            merged["PATH"] = ";".join([curr, *additions]) if curr else ";".join(additions)
+
+    curr_parts = [p for p in merged.get("PATH", "").split(sep) if p]
+    seen_cmp = {p.lower() if os.name == "nt" else p for p in prefix_paths}
+    final_parts = list(prefix_paths)
+    for p in [*curr_parts, *extra_paths]:
+        key = p.lower() if os.name == "nt" else p
+        if key not in seen_cmp:
+            seen_cmp.add(key)
+            final_parts.append(p)
+    merged["PATH"] = sep.join(final_parts)
+
+    # Ensure .NET CLI always has a writable home & root (prevents macOS/daemon "home directory could not be determined" error)
+    dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"])
+    if dotnet_bin:
+        dotnet_home = os.path.join(settings.DATA_DIR, "dotnet_home")
+        try:
+            os.makedirs(dotnet_home, exist_ok=True)
+        except Exception:
+            pass
+        merged.setdefault("DOTNET_CLI_HOME", dotnet_home)
+        merged.setdefault("DOTNET_ROOT", os.path.dirname(os.path.realpath(dotnet_bin)))
+        merged.setdefault("DOTNET_NOLOGO", "1")
+        merged.setdefault("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+        merged.setdefault("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1")
     return merged
 
 
@@ -715,39 +777,183 @@ def _infer_start_command(
     explicit_start: str,
     output_dir: str = "./",
     app_dir: Optional[str] = None,
+    fw_info: Optional[Dict[str, Any]] = None,
 ) -> str:
     if explicit_start and explicit_start.strip():
         return explicit_start.strip()
-    if _is_flutter_runtime(runtime) or _is_prebuilt_flutter_web(work_dir, output_dir):
+
+    info = fw_info or detect_project_framework(work_dir)
+    fw = info.get("framework") or ""
+
+    # 1. Flutter Web
+    if fw == "flutter" or _is_flutter_runtime(runtime) or _is_prebuilt_flutter_web(work_dir, output_dir):
         flutter_web_dir = _find_flutter_web_dir(work_dir, output_dir)
         if flutter_web_dir:
             spa_script = _ensure_spa_server_script(app_dir or work_dir)
             return f'"{sys.executable}" "{spa_script}" --dir "{flutter_web_dir}" --port {port}'
+
+    # 2. Next.js (static export, standalone server, or `next start -H 0.0.0.0 -p PORT`)
+    if fw == "nextjs":
+        out_dir = os.path.join(work_dir, "out")
+        next_build_id = os.path.join(work_dir, ".next", "BUILD_ID")
+        if os.path.isfile(os.path.join(out_dir, "index.html")) and (info.get("is_static_spa") or not os.path.isfile(next_build_id)):
+            spa_script = _ensure_spa_server_script(app_dir or work_dir)
+            return f'"{sys.executable}" "{spa_script}" --dir "{out_dir}" --port {port}'
+        standalone_srv = os.path.join(work_dir, ".next", "standalone", "server.js")
+        node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        if os.path.isfile(standalone_srv):
+            # Copy static/public assets into standalone dir when missing
+            st_dir = os.path.dirname(standalone_srv)
+            for src_rel, dst_rel in ((os.path.join(".next", "static"), os.path.join(".next", "static")), ("public", "public")):
+                s_p = os.path.join(work_dir, src_rel)
+                d_p = os.path.join(st_dir, dst_rel)
+                if os.path.isdir(s_p) and not os.path.exists(d_p):
+                    try:
+                        shutil.copytree(s_p, d_p)
+                    except Exception:
+                        pass
+            return f'"{node_bin}" "{standalone_srv}"'
+        local_next = os.path.join(work_dir, "node_modules", ".bin", "next.cmd" if os.name == "nt" else "next")
+        if os.path.isfile(local_next):
+            return f'"{local_next}" start -H 0.0.0.0 -p {port}'
+        npx_bin = PackageManagerService.find_binary(["npx", "npx.cmd"]) or "npx"
+        return f'"{npx_bin}" next start -H 0.0.0.0 -p {port}'
+
+    # 3. Nuxt (Nitro SSR `.output/server/index.mjs` or static `.output/public`)
+    if fw == "nuxt":
+        node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        nitro_entry = os.path.join(work_dir, ".output", "server", "index.mjs")
+        if os.path.isfile(nitro_entry):
+            return f'"{node_bin}" "{nitro_entry}"'
+        for static_cand in (os.path.join(work_dir, ".output", "public"), os.path.join(work_dir, "dist")):
+            if os.path.isfile(os.path.join(static_cand, "index.html")):
+                spa_script = _ensure_spa_server_script(app_dir or work_dir)
+                return f'"{sys.executable}" "{spa_script}" --dir "{static_cand}" --port {port}'
+        pm_name, pm_bin = detect_node_package_manager(work_dir)
+        scripts = info.get("scripts") or {}
+        if pm_bin and "start" in scripts:
+            return node_run_command(pm_name, pm_bin, "start")
+
+    # 4. React (Vite / CRA), Vue, SvelteKit, Astro
+    if fw in ("react", "vue", "svelte", "astro"):
+        node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        if fw == "svelte" and os.path.isfile(os.path.join(work_dir, "build", "index.js")):
+            return f'"{node_bin}" "{os.path.join(work_dir, "build", "index.js")}"'
+        if fw == "astro" and os.path.isfile(os.path.join(work_dir, "dist", "server", "entry.mjs")):
+            return f'"{node_bin}" "{os.path.join(work_dir, "dist", "server", "entry.mjs")}"'
+        if info.get("is_static_spa"):
+            out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir not in ("./", ".") else ""
+            for cand in (
+                out_target,
+                os.path.join(work_dir, "dist"),
+                os.path.join(work_dir, "build"),
+                os.path.join(work_dir, "out"),
+                os.path.join(work_dir, ".output", "public"),
+            ):
+                if cand and os.path.isfile(os.path.join(cand, "index.html")):
+                    spa_script = _ensure_spa_server_script(app_dir or work_dir)
+                    return f'"{sys.executable}" "{spa_script}" --dir "{cand}" --port {port}'
+        pm_name, pm_bin = detect_node_package_manager(work_dir)
+        scripts = info.get("scripts") or {}
+        if pm_bin and "start" in scripts:
+            return node_run_command(pm_name, pm_bin, "start")
+
+    # 5. Laravel (artisan serve or PHP built-in server on public/)
+    if fw == "laravel":
+        php_bin = PackageManagerService.find_binary(["php", "php.exe"]) or "php"
+        if os.path.isfile(os.path.join(work_dir, "artisan")):
+            return f'"{php_bin}" artisan serve --host=0.0.0.0 --port={port}'
+        pub_dir = os.path.join(work_dir, "public")
+        doc_root = pub_dir if os.path.isdir(pub_dir) else work_dir
+        return f'"{php_bin}" -S 0.0.0.0:{port} -t "{doc_root}"'
+
+    # 6. Django (gunicorn WSGI on POSIX when installed, else manage.py runserver --noreload)
+    if fw == "django":
+        _, venv_py, _, venv_gunicorn = get_venv_bins(work_dir)
+        py_bin = venv_py if os.path.isfile(venv_py) else find_host_python()
+        wsgi_mod = info.get("entry_target") or find_django_wsgi_module(work_dir)
+        if os.name != "nt" and wsgi_mod and os.path.isfile(venv_gunicorn):
+            return f'"{venv_gunicorn}" {wsgi_mod}:application --bind 0.0.0.0:{port} --workers 2'
+        return f'"{py_bin}" manage.py runserver 0.0.0.0:{port} --noreload'
+
+    # 7. FastAPI (isolated .venv uvicorn with auto-detected ASGI module:var)
+    if fw == "fastapi":
+        _, venv_py, _, _ = get_venv_bins(work_dir)
+        py_bin = venv_py if os.path.isfile(venv_py) else find_host_python()
+        target = info.get("entry_target") or find_fastapi_target(work_dir) or "main:app"
+        return f'"{py_bin}" -m uvicorn {target} --host 0.0.0.0 --port {port}'
+
+    # 8. Flask
+    if fw == "flask":
+        _, venv_py, _, venv_gunicorn = get_venv_bins(work_dir)
+        py_bin = venv_py if os.path.isfile(venv_py) else find_host_python()
+        target = info.get("entry_target") or find_flask_target(work_dir) or "app:app"
+        if os.name != "nt" and os.path.isfile(venv_gunicorn):
+            return f'"{venv_gunicorn}" {target} --bind 0.0.0.0:{port} --workers 2'
+        mod_only = target.split(":", 1)[0]
+        return f'"{py_bin}" -m flask --app {mod_only} run --host 0.0.0.0 --port {port}'
+
+    # 9. Generic Node.js / Express / NestJS
     if os.path.isfile(os.path.join(work_dir, "package.json")):
+        node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        pm_name, pm_bin = detect_node_package_manager(work_dir)
         try:
             pkg = json.loads(open(os.path.join(work_dir, "package.json"), "r", encoding="utf-8").read())
             scripts = pkg.get("scripts") or {}
             if "start" in scripts:
-                return f"PORT={port} npm start" if os.name != "nt" else "npm start"
+                return node_run_command(pm_name, pm_bin, "start") if pm_bin else "npm start"
+            pkg_main = str(pkg.get("main") or "").strip()
+            if pkg_main and os.path.isfile(os.path.join(work_dir, pkg_main)):
+                return f'"{node_bin}" "{os.path.join(work_dir, pkg_main)}"'
         except Exception:
             pass
-        for fname in ("server.js", "index.js", "app.js"):
-            if os.path.isfile(os.path.join(work_dir, fname)):
-                return f"PORT={port} node {fname}" if os.name != "nt" else f"node {fname}"
+        for rel in ("dist/main.js", "dist/index.js", "dist/server.js", "server.js", "index.js", "app.js"):
+            cand = os.path.join(work_dir, rel)
+            if os.path.isfile(cand):
+                return f'"{node_bin}" "{cand}"'
+
+    # 10. Generic Python
+    _, venv_py, _, _ = get_venv_bins(work_dir)
+    py_bin = venv_py if os.path.isfile(venv_py) else find_host_python()
     if os.path.isfile(os.path.join(work_dir, "main.py")):
-        return f'"{sys.executable}" -m uvicorn main:app --host 0.0.0.0 --port {port}'
+        return f'"{py_bin}" -m uvicorn main:app --host 0.0.0.0 --port {port}'
     if os.path.isfile(os.path.join(work_dir, "app.py")):
-        return f'"{sys.executable}" app.py'
+        return f'"{py_bin}" app.py'
+
+    # 11. Generic PHP
+    if os.path.isfile(os.path.join(work_dir, "public", "index.php")):
+        php_bin = PackageManagerService.find_binary(["php", "php.exe"]) or "php"
+        return f'"{php_bin}" -S 0.0.0.0:{port} -t "{os.path.join(work_dir, "public")}"'
     if os.path.isfile(os.path.join(work_dir, "index.php")):
-        return f"php -S 0.0.0.0:{port}"
+        php_bin = PackageManagerService.find_binary(["php", "php.exe"]) or "php"
+        return f'"{php_bin}" -S 0.0.0.0:{port} -t "{work_dir}"'
+
+    # 12. Go
+    go_bin_out = os.path.join(work_dir, "app.exe" if os.name == "nt" else "app")
+    if os.path.isfile(go_bin_out):
+        return f'"{go_bin_out}"'
+
+    # 13. C# (.NET / ASP.NET Core / Blazor)
+    if fw == "dotnet" and info.get("is_static_spa"):
+        for cand in (
+            os.path.join(work_dir, ".crosspanel_dotnet_out", "wwwroot"),
+            os.path.join(work_dir, "out", "wwwroot"),
+            os.path.join(work_dir, "publish", "wwwroot"),
+            os.path.join(work_dir, "wwwroot"),
+        ):
+            if os.path.isfile(os.path.join(cand, "index.html")):
+                spa_script = _ensure_spa_server_script(app_dir or work_dir)
+                return f'"{sys.executable}" "{spa_script}" --dir "{cand}" --port {port}'
     dll_entry = _find_dotnet_entry_dll(work_dir, output_dir)
     if dll_entry:
         dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"]) or "dotnet"
         return f'"{dotnet_bin}" "{dll_entry}" --urls http://0.0.0.0:{port}'
     csproj_entry = _find_dotnet_csproj(work_dir)
-    if csproj_entry and _is_dotnet_runtime(runtime):
+    if csproj_entry and (_is_dotnet_runtime(runtime) or fw == "dotnet"):
         dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"]) or "dotnet"
         return f'"{dotnet_bin}" run --project "{csproj_entry}" --no-launch-profile --urls http://0.0.0.0:{port}'
+
+    # 14. Static site / SPA fallback
     out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir != "./" else work_dir
     for cand in (out_target, os.path.join(work_dir, "build", "web"), os.path.join(work_dir, "dist"), os.path.join(work_dir, "build"), work_dir):
         if os.path.isfile(os.path.join(cand, "index.html")):
@@ -802,7 +1008,7 @@ async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_line
     if not cmd or not cmd.strip():
         return True
     log_lines.append(f"[{label}] $ {cmd}")
-    proc_env = _build_runtime_env(env_vars)
+    proc_env = _build_runtime_env(env_vars, work_dir=cwd)
     proc_env.setdefault("CI", "true")
     proc_env.setdefault("FORCE_COLOR", "0")
     proc_env.setdefault("PYTHONUNBUFFERED", "1")
@@ -945,15 +1151,31 @@ async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]
                 if res["success"]:
                     running = res["stdout"].strip().lower() == "true"
 
-    status_out = "failed" if row.status == "failed" else ("running" if running else "stopped")
+    active_task_id = _active_task_for(row.id)
+    if active_task_id or row.status == "building":
+        status_out = "building"
+    elif row.status == "failed":
+        status_out = "failed"
+    else:
+        status_out = "running" if running else "stopped"
     runtime = row.runtime or _infer_runtime(row.template_name, mode)
     domain = (row.domain or "").strip() or (f"{row.name}.localhost" if row.name else f"localhost:{row.port or 3000}")
+    extra_settings = _parse_settings_json(row)
+    launch_path = str(extra_settings.get("launchPath") or "").strip()
+    if not launch_path and os.path.isdir(app_dir):
+        try:
+            wd = _safe_work_dir(app_dir, row.root_directory or "./")
+            fw_hint = "dotnet" if _is_dotnet_runtime(runtime) else ("fastapi" if runtime == "Python" else "")
+            launch_path = detect_launch_path(wd, fw_hint)
+        except Exception:
+            launch_path = ""
 
     return {
         "id": row.id,
         "name": row.name,
         "template_name": row.template_name,
         "status": status_out,
+        "active_task_id": active_task_id,
         "port": row.port or 3000,
         "mode": mode,
         "container_id": row.container_id,
@@ -961,6 +1183,7 @@ async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]
         "source_url": row.source_url,
         "branch": row.git_branch or "main",
         "domain": domain,
+        "launch_path": launch_path,
         "runtime": runtime,
         "runtime_version": row.runtime_version or ("latest" if mode == "docker" else "20"),
         "deploy_method": row.deploy_method or "Git push",
@@ -1072,7 +1295,12 @@ async def _execute_deployment_build(
 ) -> Dict[str, Any]:
     """Run build & startup pipeline (native or docker) and save a real DeploymentRecord."""
     t0 = time.monotonic()
-    log_lines: List[str] = [f"Starting {trigger_method} deployment for '{app_row.name}' ({app_row.runtime})..."]
+    if app_row.id:
+        _ACTIVE_DEPLOY_TASKS[int(app_row.id)] = task_id
+    log_lines: List[str] = _LiveLog(
+        task_id,
+        [f"Starting {trigger_method} deployment for '{app_row.name}' ({app_row.runtime})..."],
+    )
     work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
     os.makedirs(work_dir, exist_ok=True)
     port = int(app_row.port or 3000)
@@ -1083,18 +1311,76 @@ async def _execute_deployment_build(
     has_pubspec = _is_flutter_project(work_dir)
     prebuilt_flutter_dir = _is_prebuilt_flutter_web(work_dir, app_row.output_directory or "./")
     is_flutter = _is_flutter_runtime(app_row.runtime or "") or has_pubspec or bool(prebuilt_flutter_dir)
+
+    fw_info = detect_project_framework(work_dir)
+    fw = fw_info.get("framework") or "static"
+    pm_tag = f", pm: {fw_info['package_manager']}" if fw_info.get("package_manager") else ""
+    log_lines.append(
+        f"[detect] Framework: {fw_info.get('display_name', 'Auto')} "
+        f"(runtime: {fw_info.get('runtime') or app_row.runtime}{pm_tag})"
+    )
+
     if is_flutter and (not app_row.runtime or app_row.runtime == "Static site"):
         app_row.runtime = "Flutter Web"
+    elif (fw == "dotnet" or is_dotnet) and app_row.runtime != "Docker":
+        app_row.runtime = "C# (.NET)"
+    elif fw in ("laravel", "django", "fastapi", "flask", "nextjs", "nuxt", "react", "vue", "svelte", "astro") and app_row.runtime != "Docker":
+        detected_rt = fw_info.get("runtime")
+        if detected_rt and (not app_row.runtime or app_row.runtime in ("Static site", "Node.js", "Python", "PHP")):
+            app_row.runtime = detected_rt
+
     if is_flutter and (not app_row.output_directory or app_row.output_directory in ("./", ".")) and has_pubspec:
         app_row.output_directory = "build/web"
+    elif fw_info.get("output_directory") and (not app_row.output_directory or app_row.output_directory in ("./", ".")):
+        if fw in ("react", "vue", "svelte", "astro", "laravel"):
+            app_row.output_directory = fw_info["output_directory"]
 
-    env_map = _parse_env_dict(app_row)
+    # Load .env.example defaults first (user-configured CrossPanel env vars always take priority)
+    env_map: Dict[str, str] = {}
+    env_example_path = os.path.join(work_dir, ".env.example")
+    if os.path.isfile(env_example_path):
+        try:
+            example_vars = parse_env_text(open(env_example_path, "r", encoding="utf-8", errors="replace").read())
+            env_map.update(example_vars)
+            if example_vars:
+                log_lines.append(f"[env] Loaded {len(example_vars)} default variable(s) from .env.example")
+        except Exception:
+            pass
+    env_map.update(_parse_env_dict(app_row))
     env_map["PORT"] = str(port)
-    if is_dotnet:
-        env_map.setdefault("ASPNETCORE_URLS", f"http://0.0.0.0:{port}")
-        env_map.setdefault("DOTNET_URLS", f"http://0.0.0.0:{port}")
+    env_map.setdefault("HOST", "0.0.0.0")
+    env_map.setdefault("HOSTNAME", "0.0.0.0")
+    if fw == "nuxt":
+        env_map.setdefault("NITRO_HOST", "0.0.0.0")
+        env_map.setdefault("NITRO_PORT", str(port))
+        env_map.setdefault("NUXT_TELEMETRY_DISABLED", "1")
+    elif fw == "nextjs":
+        env_map.setdefault("NEXT_TELEMETRY_DISABLED", "1")
+    elif fw == "django":
+        env_map.setdefault("DJANGO_ALLOWED_HOSTS", "*")
+        env_map.setdefault("PYTHONUNBUFFERED", "1")
+    elif fw in ("fastapi", "flask", "python"):
+        env_map.setdefault("PYTHONUNBUFFERED", "1")
+    elif fw == "laravel":
+        env_map.setdefault("COMPOSER_ALLOW_SUPERUSER", "1")
+        env_map.setdefault("APP_URL", f"http://localhost:{port}")
+    if is_dotnet or fw == "dotnet":
+        env_map["ASPNETCORE_URLS"] = f"http://0.0.0.0:{port}"
+        env_map["DOTNET_URLS"] = f"http://0.0.0.0:{port}"
         env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
-    _sync_env_file(app_dir, work_dir, env_map)
+
+    detected_launch = detect_launch_path(work_dir, fw)
+    if detected_launch:
+        extra_s = _parse_settings_json(app_row)
+        if extra_s.get("launchPath") != detected_launch:
+            extra_s["launchPath"] = detected_launch
+            app_row.settings_json = json.dumps(extra_s)
+        log_lines.append(f"[detect] Launch URL path: {detected_launch}")
+
+    if fw == "laravel":
+        merge_laravel_env(work_dir, env_map, port)
+    else:
+        _sync_env_file(app_dir, work_dir, env_map)
 
     commit_sha = app_row.last_commit or ""
     commit_msg = f"{trigger_method} deployment"
@@ -1181,34 +1467,45 @@ async def _execute_deployment_build(
                             f"EXPOSE {port}\n"
                         )
                     log_lines.append(f"[docker] Generated Flutter Web ({ver_tag}) multi-stage Dockerfile with Nginx SPA fallback")
+            elif not os.path.isfile(compose_path) and not os.path.isfile(dockerfile_path):
+                auto_df = generate_framework_dockerfile(fw_info, work_dir, port)
+                if auto_df:
+                    df_content, df_note = auto_df
+                    with open(dockerfile_path, "w", encoding="utf-8") as df:
+                        df.write(df_content)
+                    log_lines.append(f"[docker] {df_note}")
 
             if os.path.isfile(compose_path):
-                dc_res = await DockerService.run_cmd(["docker", "compose", "up", "-d", "--build"], cwd=work_dir, timeout=240.0)
-                if dc_res.get("stdout"):
-                    log_lines.extend(dc_res["stdout"].splitlines()[-40:])
-                if dc_res.get("stderr"):
-                    log_lines.extend(dc_res["stderr"].splitlines()[-40:])
-                build_ok = bool(dc_res.get("success"))
+                build_ok = await _run_shell_step(
+                    "docker compose up -d --build",
+                    work_dir,
+                    env_map,
+                    log_lines,
+                    "docker compose",
+                    timeout=300.0,
+                )
             elif os.path.isfile(dockerfile_path):
                 cname = f"crosspanel_{app_row.name}"
                 img = f"crosspanel-app-{app_row.name.lower()}:latest"
                 await DockerService.run_cmd(["docker", "rm", "-f", cname], timeout=15.0)
-                b_res = await DockerService.run_cmd(["docker", "build", "-t", img, "."], cwd=work_dir, timeout=240.0)
-                if b_res.get("stdout"):
-                    log_lines.extend(b_res["stdout"].splitlines()[-40:])
-                if b_res.get("stderr"):
-                    log_lines.extend(b_res["stderr"].splitlines()[-40:])
-                if b_res.get("success"):
+                build_ok = await _run_shell_step(
+                    f'docker build --progress=plain -t "{img}" .',
+                    work_dir,
+                    env_map,
+                    log_lines,
+                    "docker build",
+                    timeout=300.0,
+                )
+                if build_ok:
                     docker_env_args = ["-e", f"PORT={port}"]
                     for ek, ev in env_map.items():
                         docker_env_args.extend(["-e", f"{ek}={ev}"])
+                    log_lines.append(f"[docker] Starting container {cname} on port {port}...")
                     r_res = await DockerService.run_cmd(["docker", "run", "-d", "--name", cname, "-p", f"{port}:{port}", *docker_env_args, img], cwd=work_dir, timeout=60.0)
                     build_ok = bool(r_res.get("success"))
                     if r_res.get("stderr"):
                         log_lines.append(r_res["stderr"])
                     app_row.container_id = cname
-                else:
-                    build_ok = False
             else:
                 log_lines.append("[docker] No Dockerfile or docker-compose.yml found; writing app manifest and checking compose...")
                 if app_row.compose_content:
@@ -1216,15 +1513,19 @@ async def _execute_deployment_build(
                     build_ok = bool(d_res.get("success"))
                     log_lines.append(d_res.get("message") or "")
         else:
-            if is_dotnet and csproj_path and not app_row.build_command and not app_row.start_command and not _find_dotnet_entry_dll(work_dir, app_row.output_directory or "./"):
+            if (is_dotnet or fw == "dotnet") and csproj_path and not app_row.build_command and not app_row.start_command:
                 dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"])
                 if not dotnet_bin:
-                    log_lines.append("[dotnet] FAILED: .NET SDK (dotnet) is not installed on this host. Install .NET 8/9 SDK or switch Deployment Target to Docker Container.")
+                    log_lines.append("[dotnet] FAILED: .NET SDK (dotnet) is not installed on this host. Install .NET 8/9/10 SDK or switch Deployment Target to Docker Container.")
                     build_ok = False
                 else:
                     pub_dir = os.path.join(work_dir, ".crosspanel_dotnet_out")
-                    if not await _run_shell_step(f'"{dotnet_bin}" publish "{csproj_path}" -c Release -o "{pub_dir}"', work_dir, env_map, log_lines, "dotnet publish", timeout=240.0):
-                        build_ok = False
+                    if not app_row.install_command:
+                        if not await _run_shell_step(f'"{dotnet_bin}" restore "{csproj_path}"', work_dir, env_map, log_lines, "dotnet restore", timeout=240.0):
+                            build_ok = False
+                    if build_ok:
+                        if not await _run_shell_step(f'"{dotnet_bin}" publish "{csproj_path}" -c Release -o "{pub_dir}" --no-restore', work_dir, env_map, log_lines, "dotnet publish", timeout=300.0):
+                            build_ok = False
 
             if build_ok and is_flutter:
                 if prebuilt_flutter_dir and not has_pubspec:
@@ -1245,6 +1546,202 @@ async def _execute_deployment_build(
                             if not await _run_shell_step(f'"{flutter_bin}" build web --release', work_dir, env_map, log_lines, "flutter build web", timeout=420.0):
                                 build_ok = False
 
+            # Auto-install & Auto-build for Next.js, Nuxt, React/Vite/Vue/Svelte/Astro, Node.js
+            if build_ok and fw in ("nextjs", "nuxt", "react", "vue", "svelte", "astro", "node"):
+                pm_name, pm_bin = detect_node_package_manager(work_dir)
+                scripts = fw_info.get("scripts") or {}
+                if not pm_bin:
+                    log_lines.append("[node] FAILED: Node.js / npm is not installed on this host. Install Node.js in Applications or use Docker mode.")
+                    build_ok = False
+                else:
+                    # Keep NODE_ENV unset/development during install so devDependencies (vite, typescript, next, nuxt) install properly
+                    install_env = {k: v for k, v in env_map.items() if k != "NODE_ENV"}
+                    if not app_row.install_command:
+                        inst_cmd = node_install_command(pm_name, pm_bin)
+                        ok_inst = await _run_shell_step(inst_cmd, work_dir, install_env, log_lines, f"{pm_name} install", timeout=360.0)
+                        if not ok_inst and pm_name == "npm":
+                            log_lines.append("[npm install] Retrying with --legacy-peer-deps for peer dependency compatibility...")
+                            ok_inst = await _run_shell_step(
+                                f'"{pm_bin}" install --legacy-peer-deps --no-audit --no-fund',
+                                work_dir,
+                                install_env,
+                                log_lines,
+                                "npm install (legacy)",
+                                timeout=360.0,
+                            )
+                        if not ok_inst:
+                            build_ok = False
+
+                    if build_ok and not app_row.build_command:
+                        if "build" in scripts:
+                            if not await _run_shell_step(
+                                node_run_command(pm_name, pm_bin, "build"),
+                                work_dir,
+                                install_env,
+                                log_lines,
+                                f"{fw_info.get('display_name', 'node')} build",
+                                timeout=420.0,
+                            ):
+                                build_ok = False
+                        elif fw == "nextjs":
+                            npx_bin = PackageManagerService.find_binary(["npx", "npx.cmd"]) or "npx"
+                            if not await _run_shell_step(f'"{npx_bin}" next build', work_dir, install_env, log_lines, "next build", timeout=420.0):
+                                build_ok = False
+                        elif fw == "nuxt":
+                            npx_bin = PackageManagerService.find_binary(["npx", "npx.cmd"]) or "npx"
+                            if not await _run_shell_step(f'"{npx_bin}" nuxi build', work_dir, install_env, log_lines, "nuxt build", timeout=420.0):
+                                build_ok = False
+
+            # Auto-install & Prep for FastAPI, Django, Flask, Python (isolated .venv)
+            if build_ok and fw in ("fastapi", "django", "flask", "python"):
+                venv_dir, venv_py, venv_pip, _ = get_venv_bins(work_dir)
+                host_py = find_host_python()
+                if not app_row.install_command:
+                    if not os.path.isfile(venv_py):
+                        log_lines.append(f"[python] Creating isolated virtual environment at {venv_dir}...")
+                        if not await _run_shell_step(f'"{host_py}" -m venv "{venv_dir}"', work_dir, env_map, log_lines, "python venv", timeout=120.0):
+                            build_ok = False
+                    if build_ok and os.path.isfile(os.path.join(work_dir, "requirements.txt")):
+                        if not await _run_shell_step(
+                            f'"{venv_pip}" install --disable-pip-version-check -r requirements.txt',
+                            work_dir,
+                            env_map,
+                            log_lines,
+                            "pip install",
+                            timeout=360.0,
+                        ):
+                            build_ok = False
+                    elif build_ok and os.path.isfile(os.path.join(work_dir, "pyproject.toml")):
+                        if not await _run_shell_step(
+                            f'"{venv_pip}" install --disable-pip-version-check .',
+                            work_dir,
+                            env_map,
+                            log_lines,
+                            "pip install",
+                            timeout=360.0,
+                        ):
+                            build_ok = False
+
+                    if build_ok and fw == "fastapi" and os.path.isfile(venv_py):
+                        chk = await PackageManagerService.run_exec([venv_py, "-c", "import uvicorn"], cwd=work_dir, timeout=10.0)
+                        if not chk.get("success"):
+                            log_lines.append("[fastapi] Installing uvicorn ASGI server into .venv...")
+                            await _run_shell_step(f'"{venv_pip}" install --disable-pip-version-check uvicorn', work_dir, env_map, log_lines, "pip uvicorn", timeout=180.0)
+                    elif build_ok and fw == "django" and os.path.isfile(venv_py):
+                        chk = await PackageManagerService.run_exec([venv_py, "-c", "import django"], cwd=work_dir, timeout=10.0)
+                        if not chk.get("success"):
+                            log_lines.append("[django] Installing Django into .venv...")
+                            await _run_shell_step(f'"{venv_pip}" install --disable-pip-version-check django', work_dir, env_map, log_lines, "pip django", timeout=180.0)
+                    elif build_ok and fw == "flask" and os.path.isfile(venv_py):
+                        chk = await PackageManagerService.run_exec([venv_py, "-c", "import flask"], cwd=work_dir, timeout=10.0)
+                        if not chk.get("success"):
+                            log_lines.append("[flask] Installing Flask into .venv...")
+                            await _run_shell_step(f'"{venv_pip}" install --disable-pip-version-check flask', work_dir, env_map, log_lines, "pip flask", timeout=180.0)
+
+                if build_ok and fw == "django" and os.path.isfile(os.path.join(work_dir, "manage.py")):
+                    py_exec = venv_py if os.path.isfile(venv_py) else host_py
+                    mig_ok = await _run_shell_step(f'"{py_exec}" manage.py migrate --noinput', work_dir, env_map, log_lines, "django migrate", timeout=120.0)
+                    if not mig_ok:
+                        log_lines.append("[django] Note: migrate skipped/failed (configure DB env vars in .env if using an external database).")
+                    cs_ok = await _run_shell_step(f'"{py_exec}" manage.py collectstatic --noinput', work_dir, env_map, log_lines, "django collectstatic", timeout=120.0)
+                    if not cs_ok:
+                        log_lines.append("[django] Note: collectstatic skipped (STATIC_ROOT may not be configured).")
+
+            # Auto-install & Prep for Laravel & PHP
+            if build_ok and fw in ("laravel", "php"):
+                php_bin = PackageManagerService.find_binary(["php", "php.exe"])
+                composer_bin = PackageManagerService.find_binary(["composer", "composer.bat", "composer.phar"])
+                if not php_bin:
+                    log_lines.append("[php] FAILED: PHP CLI is not installed on this host. Install PHP in Applications or use Docker mode.")
+                    build_ok = False
+                elif fw == "laravel":
+                    for rel_dir in (
+                        os.path.join("storage", "framework", "sessions"),
+                        os.path.join("storage", "framework", "views"),
+                        os.path.join("storage", "framework", "cache"),
+                        os.path.join("storage", "logs"),
+                        os.path.join("bootstrap", "cache"),
+                    ):
+                        os.makedirs(os.path.join(work_dir, rel_dir), exist_ok=True)
+
+                    if not app_row.install_command and os.path.isfile(os.path.join(work_dir, "composer.json")):
+                        if not composer_bin:
+                            log_lines.append("[laravel] FAILED: Composer is not installed on this host. Install Composer to deploy Laravel projects.")
+                            build_ok = False
+                        else:
+                            if not await _run_shell_step(
+                                f'"{composer_bin}" install --no-interaction --prefer-dist --optimize-autoloader',
+                                work_dir,
+                                env_map,
+                                log_lines,
+                                "composer install",
+                                timeout=360.0,
+                            ):
+                                build_ok = False
+
+                    if build_ok and os.path.isfile(os.path.join(work_dir, "artisan")):
+                        # Generate APP_KEY if blank in .env
+                        env_txt = ""
+                        env_file_p = os.path.join(work_dir, ".env")
+                        if os.path.isfile(env_file_p):
+                            env_txt = open(env_file_p, "r", encoding="utf-8", errors="ignore").read()
+                        if re.search(r"^APP_KEY=\s*$", env_txt, re.MULTILINE) or "APP_KEY=" not in env_txt:
+                            await _run_shell_step(
+                                f'"{php_bin}" artisan key:generate --force --no-interaction',
+                                work_dir,
+                                env_map,
+                                log_lines,
+                                "laravel key:generate",
+                                timeout=60.0,
+                            )
+                        # Create SQLite database file if configured for sqlite
+                        if "DB_CONNECTION=sqlite" in env_txt or "DB_CONNECTION=" not in env_txt:
+                            db_dir = os.path.join(work_dir, "database")
+                            os.makedirs(db_dir, exist_ok=True)
+                            sqlite_file = os.path.join(db_dir, "database.sqlite")
+                            if not os.path.isfile(sqlite_file):
+                                open(sqlite_file, "a", encoding="utf-8").close()
+                        mig_ok = await _run_shell_step(
+                            f'"{php_bin}" artisan migrate --force --no-interaction',
+                            work_dir,
+                            env_map,
+                            log_lines,
+                            "laravel migrate",
+                            timeout=90.0,
+                        )
+                        if not mig_ok:
+                            log_lines.append("[laravel] Note: artisan migrate skipped/failed (configure DB credentials in .env if needed).")
+
+                    # Build Vite/Mix frontend assets for Laravel when package.json has a build script
+                    laravel_scripts = fw_info.get("scripts") or {}
+                    if build_ok and not app_row.build_command and "build" in laravel_scripts:
+                        pm_name, pm_bin = detect_node_package_manager(work_dir)
+                        if pm_bin:
+                            install_env = {k: v for k, v in env_map.items() if k != "NODE_ENV"}
+                            if await _run_shell_step(node_install_command(pm_name, pm_bin), work_dir, install_env, log_lines, "laravel assets install", timeout=240.0):
+                                await _run_shell_step(node_run_command(pm_name, pm_bin, "build"), work_dir, install_env, log_lines, "laravel assets build", timeout=240.0)
+                elif not app_row.install_command and os.path.isfile(os.path.join(work_dir, "composer.json")) and composer_bin:
+                    if not await _run_shell_step(
+                        f'"{composer_bin}" install --no-interaction --prefer-dist',
+                        work_dir,
+                        env_map,
+                        log_lines,
+                        "composer install",
+                        timeout=300.0,
+                    ):
+                        build_ok = False
+
+            # Auto-build for Go
+            if build_ok and fw == "go" and not app_row.build_command and os.path.isfile(os.path.join(work_dir, "go.mod")):
+                go_bin = PackageManagerService.find_binary(["go", "go.exe"])
+                if not go_bin:
+                    log_lines.append("[go] FAILED: Go compiler (go) is not installed on this host.")
+                    build_ok = False
+                else:
+                    out_bin = "app.exe" if os.name == "nt" else "app"
+                    if not await _run_shell_step(f'"{go_bin}" build -o {out_bin} .', work_dir, env_map, log_lines, "go build", timeout=240.0):
+                        build_ok = False
+
             if build_ok:
                 start_cmd_str = _infer_start_command(
                     work_dir,
@@ -1253,6 +1750,7 @@ async def _execute_deployment_build(
                     app_row.start_command or "",
                     app_row.output_directory or "./",
                     app_dir=app_dir,
+                    fw_info=fw_info,
                 )
                 had_prev_pid = _read_pid(app_dir) is not None
                 _kill_pid(app_dir)
@@ -1265,6 +1763,7 @@ async def _execute_deployment_build(
                         {
                             "name": app_row.name,
                             "runtime": app_row.runtime,
+                            "framework": fw,
                             "port": port,
                             "work_dir": work_dir,
                             "start_cmd": shell_cmd if start_cmd_str else [],
@@ -1279,19 +1778,22 @@ async def _execute_deployment_build(
                         log_lines.append(f"[start] FAILED: {port_check['hint']}")
                         build_ok = False
                     else:
+                        run_env = dict(env_map)
+                        if fw in ("nextjs", "nuxt", "node"):
+                            run_env.setdefault("NODE_ENV", "production")
                         log_lines.append(f"[start] Launching {start_cmd_str} in {work_dir}")
                         out_fp = open(runtime_log_path, "wb")
                         proc = subprocess.Popen(
                             shell_cmd,
                             cwd=work_dir,
-                            env=_build_runtime_env(env_map),
+                            env=_build_runtime_env(run_env, work_dir=work_dir),
                             stdout=out_fp,
                             stderr=out_fp,
                             start_new_session=True,
                         )
                         with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
                             pf.write(str(proc.pid))
-                        await asyncio.sleep(0.45)
+                        await asyncio.sleep(0.85 if fw in ("nextjs", "nuxt", "django", "fastapi", "laravel", "dotnet") else 0.45)
                         exit_code = proc.poll()
                         if exit_code is not None:
                             _kill_pid(app_dir)
@@ -1334,8 +1836,6 @@ async def _execute_deployment_build(
     await db.refresh(app_row)
     await db.refresh(rec)
 
-    for ln in log_lines:
-        TaskQueueManager.append_log(task_id, ln)
     fail_reason = ""
     if not build_ok:
         for ln in reversed(log_lines):
@@ -1347,6 +1847,8 @@ async def _execute_deployment_build(
         if build_ok
         else (f"{app_row.name} failed: {fail_reason}" if fail_reason else f"Deployment failed for {app_row.name} ({duration_ms} ms)")
     )
+    if app_row.id and _ACTIVE_DEPLOY_TASKS.get(int(app_row.id)) == task_id:
+        _ACTIVE_DEPLOY_TASKS.pop(int(app_row.id), None)
     TaskQueueManager.complete_task(task_id, success=build_ok, message=summary)
     emit_sync_event("deployment", "deployed", project_name=app_row.name, domain=app_row.domain or "")
 
@@ -1568,7 +2070,7 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\Program Files\nodejs\node.exe"],
         "version_args": ["-v"],
         "versions": ["18", "20", "22"],
-        "note": "npm / pnpm / yarn builds",
+        "note": "Auto-detects Next.js, Nuxt, React/Vite, Vue, Astro, Express & NestJS",
         "default_port": 3000,
         "install_command": "npm install",
         "build_command": "npm run build",
@@ -1581,7 +2083,7 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\Program Files\Python*\python.exe", r"C:\Users\*\AppData\Local\Programs\Python\Python*\python.exe"],
         "version_args": ["--version"],
         "versions": ["3.10", "3.11", "3.12"],
-        "note": "FastAPI, Django, Flask & Gunicorn",
+        "note": "Auto-detects FastAPI, Django & Flask (isolated .venv)",
         "default_port": 8000,
         "install_command": "pip install -r requirements.txt",
         "build_command": "",
@@ -1594,7 +2096,7 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\laragon\bin\php\*\php.exe", r"C:\php\php.exe", r"C:\tools\php*\php.exe"],
         "version_args": ["-v"],
         "versions": ["8.1", "8.2", "8.3"],
-        "note": "Laravel, WordPress & Composer",
+        "note": "Auto-detects Laravel (Composer + artisan + Vite) & PHP",
         "default_port": 8000,
         "install_command": "composer install",
         "build_command": "",
@@ -1620,8 +2122,8 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\Program Files\dotnet\dotnet.exe"],
         "version_args": ["--version"],
         "versions": ["8.0", "9.0", "10.0"],
-        "note": "ASP.NET Core, Blazor & Minimal APIs",
-        "default_port": 5000,
+        "note": "Auto-detects ASP.NET Core, Minimal APIs, MVC, Razor Pages & Blazor",
+        "default_port": 5001,
         "install_command": "dotnet restore",
         "build_command": "dotnet publish -c Release -o ./out",
         "start_command": "",
@@ -1777,6 +2279,33 @@ async def _probe_single_runtime(spec: Dict[str, Any], docker_running: bool) -> D
             if res.get("success") and out:
                 detected_ver = _extract_version_number(out) or "stable"
                 is_valid = True
+    elif name == "C# (.NET)":
+        dotnet_home = os.path.join(settings.DATA_DIR, "dotnet_home")
+        try:
+            os.makedirs(dotnet_home, exist_ok=True)
+        except Exception:
+            pass
+        probe_env = {
+            **os.environ,
+            "DOTNET_CLI_HOME": dotnet_home,
+            "DOTNET_ROOT": os.path.dirname(os.path.realpath(binary)),
+            "DOTNET_NOLOGO": "1",
+            "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+            "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+        }
+        res = await PackageManagerService.run_exec([binary, "--version"], env=probe_env, timeout=8.0)
+        out = (res.get("stdout") or res.get("stderr") or "").strip()
+        if res.get("success") and out:
+            detected_ver = _extract_version_number(out)
+            is_valid = True
+        else:
+            # Fallback: inspect <dotnet_root>/sdk/ directory directly
+            sdk_dir = os.path.join(os.path.dirname(os.path.realpath(binary)), "sdk")
+            if os.path.isdir(sdk_dir):
+                sdks = sorted([d for d in os.listdir(sdk_dir) if re.match(r"^\d+\.\d+", d)], reverse=True)
+                if sdks:
+                    detected_ver = sdks[0]
+                    is_valid = True
     else:
         vargs = spec.get("version_args") or ["--version"]
         res = await PackageManagerService.run_exec([binary, *vargs], timeout=4.0)
@@ -2094,6 +2623,101 @@ async def deploy_custom_compose(req: CustomComposeRequest, db: AsyncSession = De
     return {"success": True, "message": result.get("message"), "app_id": new_app.id}
 
 
+def _spawn_background_build(
+    app_id: int,
+    app_dir: str,
+    trigger_method: str,
+    task_id: str,
+    do_git_sync: bool = False,
+    fresh_clone: bool = False,
+    explicit_runtime: Optional[str] = None,
+) -> None:
+    """Launch deployment clone/pull + build in the background so live logs stream immediately."""
+    _ACTIVE_DEPLOY_TASKS[int(app_id)] = task_id
+
+    async def _runner() -> None:
+        try:
+            async with AsyncSessionLocal() as bg_db:
+                app_row = await bg_db.get(DeployedApp, app_id)
+                if not app_row:
+                    TaskQueueManager.complete_task(task_id, success=False, message="Deployment app record not found.")
+                    return
+
+                if do_git_sync and app_row.source_url and ("://" in app_row.source_url or app_row.source_url.endswith(".git")):
+                    git_bin = PackageManagerService.find_binary(["git", "git.exe"])
+                    if not git_bin:
+                        TaskQueueManager.append_log(task_id, "[git] FAILED: git CLI is not installed on this host.")
+                        app_row.status = "failed"
+                        await bg_db.commit()
+                        TaskQueueManager.complete_task(task_id, success=False, message="git CLI is not installed on this host.")
+                        emit_sync_event("deployment", "deployed", project_name=app_row.name, domain=app_row.domain or "")
+                        return
+
+                    git_conn = await _resolve_git_connection(bg_db, app_row.git_connection_id, app_row.source_url)
+                    branch = app_row.git_branch or "main"
+                    if fresh_clone or not os.path.isdir(os.path.join(app_dir, ".git")):
+                        TaskQueueManager.append_log(task_id, f"[git] Cloning {app_row.source_url} (branch: {branch})...")
+                        if os.path.isdir(app_dir):
+                            _kill_pid(app_dir)
+                            shutil.rmtree(app_dir, ignore_errors=True)
+                        res = await run_git_with_connection(
+                            [git_bin, "clone", "--depth", "1", "-b", branch, app_row.source_url.strip(), app_dir],
+                            conn=git_conn,
+                            timeout=180.0,
+                        )
+                        if res.get("stdout"):
+                            TaskQueueManager.append_log(task_id, res["stdout"])
+                        if res.get("stderr"):
+                            TaskQueueManager.append_log(task_id, res["stderr"])
+                        if not res.get("success"):
+                            err_msg = res.get("stderr") or "Git clone failed"
+                            app_row.status = "failed"
+                            await bg_db.commit()
+                            TaskQueueManager.complete_task(task_id, success=False, message=f"Git clone failed: {err_msg}")
+                            emit_sync_event("deployment", "deployed", project_name=app_row.name, domain=app_row.domain or "")
+                            return
+                        TaskQueueManager.append_log(task_id, "[git] ✓ Repository cloned")
+                    else:
+                        TaskQueueManager.append_log(task_id, f"[git] Fetching latest from origin/{branch}...")
+                        f_res = await run_git_with_connection([git_bin, "fetch", "origin"], conn=git_conn, cwd=app_dir, timeout=90.0)
+                        if f_res.get("stderr"):
+                            TaskQueueManager.append_log(task_id, f_res["stderr"])
+                        r_res = await run_git_with_connection([git_bin, "reset", "--hard", f"origin/{branch}"], conn=git_conn, cwd=app_dir, timeout=60.0)
+                        if r_res.get("stdout"):
+                            TaskQueueManager.append_log(task_id, r_res["stdout"])
+                        if r_res.get("stderr"):
+                            TaskQueueManager.append_log(task_id, r_res["stderr"])
+                        TaskQueueManager.append_log(task_id, "[git] ✓ Repository synced")
+
+                    work_dir_check = _safe_work_dir(app_dir, app_row.root_directory or "./")
+                    if not explicit_runtime and (_is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check)):
+                        app_row.runtime = "Flutter Web"
+                        if not app_row.output_directory or app_row.output_directory in ("./", "."):
+                            app_row.output_directory = "build/web"
+                        await bg_db.commit()
+
+                await _execute_deployment_build(bg_db, app_row, app_dir, trigger_method, task_id)
+        except Exception as exc:
+            TaskQueueManager.append_log(task_id, f"[error] Unexpected build exception: {exc}")
+            try:
+                async with AsyncSessionLocal() as err_db:
+                    row = await err_db.get(DeployedApp, app_id)
+                    if row:
+                        row.status = "failed"
+                        await err_db.commit()
+            except Exception:
+                pass
+            TaskQueueManager.complete_task(task_id, success=False, message=f"Build crashed: {exc}")
+            emit_sync_event("deployment", "deployed", project_name=str(app_id), domain="")
+        finally:
+            if _ACTIVE_DEPLOY_TASKS.get(int(app_id)) == task_id:
+                _ACTIVE_DEPLOY_TASKS.pop(int(app_id), None)
+
+    bg_task = asyncio.create_task(_runner())
+    _BACKGROUND_BUILDS.add(bg_task)
+    bg_task.add_done_callback(_BACKGROUND_BUILDS.discard)
+
+
 @router.post("/git")
 async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_db)):
     clean_name = _sanitize_project_name(req.name)
@@ -2107,7 +2731,15 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
 
     git_conn = await _resolve_git_connection(db, req.git_connection_id, req.repo_url)
 
-    if req.repo_url and req.repo_url.strip():
+    if req.async_mode:
+        if req.repo_url and req.repo_url.strip():
+            git_bin = PackageManagerService.find_binary(["git", "git.exe"])
+            if not git_bin:
+                TaskQueueManager.complete_task(task_id, success=False, message="git CLI is not installed on this host.")
+                raise HTTPException(status_code=400, detail="git CLI is not installed on this host.")
+        else:
+            os.makedirs(app_dir, exist_ok=True)
+    elif req.repo_url and req.repo_url.strip():
         git_bin = PackageManagerService.find_binary(["git", "git.exe"])
         if not git_bin:
             TaskQueueManager.complete_task(task_id, success=False, message="git CLI is not installed on this host.")
@@ -2127,9 +2759,10 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
     else:
         os.makedirs(app_dir, exist_ok=True)
 
-    work_dir_check = _safe_work_dir(app_dir, req.root_directory or "./")
-    if not req.runtime and (_is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check)):
-        runtime = "Flutter Web"
+    if not req.async_mode:
+        work_dir_check = _safe_work_dir(app_dir, req.root_directory or "./")
+        if not req.runtime and (_is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check)):
+            runtime = "Flutter Web"
     out_dir_resolved = (req.output_directory or "").strip()
     if not out_dir_resolved or out_dir_resolved in ("./", "."):
         out_dir_resolved = "build/web" if _is_flutter_runtime(runtime) else "./"
@@ -2170,6 +2803,7 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
         await db.commit()
         await db.refresh(app_row)
     else:
+        app_row.status = "building"
         app_row.port = req.port
         app_row.source_url = req.repo_url.strip() if req.repo_url else app_row.source_url
         app_row.git_branch = req.branch.strip() or "main"
@@ -2188,16 +2822,39 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
             app_row.build_command = req.build_command.strip()
         if req.start_command is not None:
             app_row.start_command = req.start_command.strip()
+        if req.output_directory is not None:
+            app_row.output_directory = out_dir_resolved
         if initial_env:
             merged_env = _parse_env_dict(app_row)
             merged_env.update(initial_env)
             _apply_production_env(app_row, merged_env)
         await db.commit()
 
+    if req.async_mode:
+        _spawn_background_build(
+            app_id=app_row.id,
+            app_dir=app_dir,
+            trigger_method=method,
+            task_id=task_id,
+            do_git_sync=bool(req.repo_url and req.repo_url.strip()),
+            fresh_clone=True,
+            explicit_runtime=req.runtime,
+        )
+        emit_sync_event("deployment", "building", project_name=app_row.name, domain=app_row.domain or "")
+        is_docker = await DockerService.is_docker_running()
+        return {
+            "success": True,
+            "building": True,
+            "task_id": task_id,
+            "message": f"Build started for {app_row.name} — streaming live logs...",
+            "app": await _serialize_app(app_row, is_docker),
+        }
+
     build_res = await _execute_deployment_build(db, app_row, app_dir, method, task_id)
     is_docker = await DockerService.is_docker_running()
     return {
         "success": build_res["success"],
+        "building": False,
         "task_id": task_id,
         "message": build_res["message"],
         "log": build_res["logs"],
@@ -2220,6 +2877,7 @@ async def deploy_from_zip(
     start_command: str = Form(""),
     output_directory: str = Form(""),
     env_vars: str = Form("{}"),
+    async_mode: bool = Form(False),
     db: AsyncSession = Depends(get_db),
 ):
     clean_name = _sanitize_project_name(name)
@@ -2302,9 +2960,10 @@ async def deploy_from_zip(
         await db.commit()
         await db.refresh(app_row)
     else:
+        app_row.status = "building"
         app_row.port = port
         app_row.source_url = f"zip:{file.filename or 'bundle.zip'}"
-        app_row.runtime = runtime or app_row.runtime
+        app_row.runtime = resolved_runtime or app_row.runtime
         app_row.deploy_method = "Upload ZIP"
         if domain.strip():
             app_row.domain = domain.strip()
@@ -2314,16 +2973,37 @@ async def deploy_from_zip(
             app_row.build_command = build_command.strip()
         if start_command.strip():
             app_row.start_command = start_command.strip()
+        if resolved_output:
+            app_row.output_directory = resolved_output
         if parsed_env:
             merged_env = _parse_env_dict(app_row)
             merged_env.update(parsed_env)
             _apply_production_env(app_row, merged_env)
         await db.commit()
 
+    if async_mode:
+        _spawn_background_build(
+            app_id=app_row.id,
+            app_dir=app_dir,
+            trigger_method="Upload ZIP",
+            task_id=task_id,
+            do_git_sync=False,
+        )
+        emit_sync_event("deployment", "building", project_name=app_row.name, domain=app_row.domain or "")
+        is_docker = await DockerService.is_docker_running()
+        return {
+            "success": True,
+            "building": True,
+            "task_id": task_id,
+            "message": f"Build started for {app_row.name} — streaming live logs...",
+            "app": await _serialize_app(app_row, is_docker),
+        }
+
     build_res = await _execute_deployment_build(db, app_row, app_dir, "Upload ZIP", task_id)
     is_docker = await DockerService.is_docker_running()
     return {
         "success": build_res["success"],
+        "building": False,
         "task_id": task_id,
         "message": build_res["message"],
         "log": build_res["logs"],
@@ -2366,10 +3046,35 @@ async def _redeploy_app_internal(db: AsyncSession, app_row: DeployedApp, trigger
 
 
 @router.post("/apps/{app_id}/redeploy")
-async def redeploy_app(app_id: int, db: AsyncSession = Depends(get_db)):
+async def redeploy_app(app_id: int, async_mode: bool = Query(False), db: AsyncSession = Depends(get_db)):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="App not found")
+    if async_mode:
+        trigger_method = app_row.deploy_method or "Git push"
+        task_id = TaskQueueManager.create_task(f"Redeploy {app_row.name} ({trigger_method})", category="deploy")
+        app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
+        os.makedirs(app_dir, exist_ok=True)
+        app_row.status = "building"
+        await db.commit()
+        await db.refresh(app_row)
+        _spawn_background_build(
+            app_id=app_row.id,
+            app_dir=app_dir,
+            trigger_method=trigger_method,
+            task_id=task_id,
+            do_git_sync=bool(app_row.source_url and ("://" in app_row.source_url or app_row.source_url.endswith(".git"))),
+            fresh_clone=False,
+        )
+        emit_sync_event("deployment", "building", project_name=app_row.name, domain=app_row.domain or "")
+        is_docker = await DockerService.is_docker_running()
+        return {
+            "success": True,
+            "building": True,
+            "task_id": task_id,
+            "message": f"Redeploy started for {app_row.name} — streaming live logs...",
+            "app": await _serialize_app(app_row, is_docker),
+        }
     return await _redeploy_app_internal(db, app_row, app_row.deploy_method or "Git push")
 
 
@@ -2548,7 +3253,25 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                 work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
                 os.makedirs(work_dir, exist_ok=True)
                 p = int(app_row.port or 3000)
-                env_map = {**_parse_env_dict(app_row), "PORT": str(p)}
+                fw_info_ctrl = detect_project_framework(work_dir)
+                env_map: Dict[str, str] = {}
+                env_example_ctrl = os.path.join(work_dir, ".env.example")
+                if os.path.isfile(env_example_ctrl):
+                    try:
+                        env_map.update(parse_env_text(open(env_example_ctrl, "r", encoding="utf-8", errors="replace").read()))
+                    except Exception:
+                        pass
+                env_map.update({
+                    **_parse_env_dict(app_row),
+                    "PORT": str(p),
+                    "HOST": "0.0.0.0",
+                    "HOSTNAME": "0.0.0.0",
+                })
+                if fw_info_ctrl.get("framework") == "nuxt":
+                    env_map.setdefault("NITRO_HOST", "0.0.0.0")
+                    env_map.setdefault("NITRO_PORT", str(p))
+                elif fw_info_ctrl.get("framework") == "django":
+                    env_map.setdefault("DJANGO_ALLOWED_HOSTS", "*")
                 if _is_dotnet_runtime(app_row.runtime or "") or _find_dotnet_csproj(work_dir) or _find_dotnet_entry_dll(work_dir, app_row.output_directory or "./"):
                     env_map.setdefault("ASPNETCORE_URLS", f"http://0.0.0.0:{p}")
                     env_map.setdefault("DOTNET_URLS", f"http://0.0.0.0:{p}")
@@ -2572,6 +3295,7 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                         app_row.start_command or "",
                         app_row.output_directory or "./",
                         app_dir=app_dir,
+                        fw_info=fw_info_ctrl,
                     )
                     if inferred:
                         cmd = ["cmd", "/c", inferred] if os.name == "nt" else ["/bin/sh", "-c", inferred]
@@ -2580,6 +3304,7 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                                 {
                                     "name": app_row.name,
                                     "runtime": app_row.runtime,
+                                    "framework": fw_info_ctrl.get("framework", ""),
                                     "port": p,
                                     "work_dir": work_dir,
                                     "start_cmd": cmd,
@@ -2591,10 +3316,10 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                 if cmd:
                     runtime_log = os.path.join(app_dir, "runtime.log")
                     out_fp = open(runtime_log, "wb")
-                    proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map), stdout=out_fp, stderr=out_fp, start_new_session=True)
+                    proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map, work_dir=work_dir), stdout=out_fp, stderr=out_fp, start_new_session=True)
                     with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
                         f.write(str(proc.pid))
-                    await asyncio.sleep(0.45)
+                    await asyncio.sleep(0.7)
                     exit_code = proc.poll()
                     if exit_code is not None:
                         _kill_pid(app_dir)
@@ -2861,6 +3586,65 @@ async def get_git_repo_branches(conn_id: int, repo: str, db: AsyncSession = Depe
     if not conn:
         raise HTTPException(status_code=404, detail="Git account connection not found")
     return await list_repo_branches(conn, repo)
+
+
+@router.get("/tasks/{task_id}/logs")
+async def get_deploy_task_logs(task_id: str, offset: int = Query(0, ge=0)):
+    snap = TaskQueueManager.get_logs_since(task_id, offset=offset)
+    if not snap:
+        raise HTTPException(status_code=404, detail="Build task not found")
+    return snap
+
+
+@public_deploy_router.get("/tasks/{task_id}/stream")
+async def stream_deploy_task_logs(task_id: str, token: str = "", offset: int = Query(0, ge=0), db: AsyncSession = Depends(get_db)):
+    clean_tok = (token or "").strip()
+    payload = AuthService.decode_jwt_token(clean_tok) if clean_tok else None
+    user_id = None
+    if payload and "sub" in payload:
+        try:
+            user_id = int(payload["sub"])
+        except (TypeError, ValueError):
+            user_id = None
+    user = await db.get(User, user_id) if user_id is not None else None
+    if not user or user.status != "active":
+        raise HTTPException(status_code=401, detail="Valid authentication token required for live build log stream.")
+
+    initial = TaskQueueManager.get_logs_since(task_id, offset=offset)
+    if not initial:
+        raise HTTPException(status_code=404, detail="Build task not found")
+
+    async def event_generator():
+        cursor = offset
+        idle_ticks = 0
+        while True:
+            snap = TaskQueueManager.get_logs_since(task_id, offset=cursor)
+            if not snap:
+                yield f"event: done\ndata: {json.dumps({'status': 'failed', 'offset': cursor})}\n\n"
+                break
+            if snap["lines"]:
+                cursor = snap["offset"]
+                idle_ticks = 0
+                yield f"event: log\ndata: {json.dumps(snap)}\n\n"
+            if snap["status"] in ("completed", "failed", "canceled"):
+                # Flush any final lines appended concurrently
+                final_snap = TaskQueueManager.get_logs_since(task_id, offset=cursor)
+                if final_snap and final_snap["lines"]:
+                    cursor = final_snap["offset"]
+                    yield f"event: log\ndata: {json.dumps(final_snap)}\n\n"
+                yield f"event: done\ndata: {json.dumps({'id': task_id, 'status': snap['status'], 'offset': cursor, 'finished_at': snap.get('finished_at')})}\n\n"
+                break
+            idle_ticks += 1
+            if idle_ticks >= 100:
+                idle_ticks = 0
+                yield ": keepalive\n\n"
+            await asyncio.sleep(0.15)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/sync/version")

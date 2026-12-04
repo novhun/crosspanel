@@ -64,7 +64,8 @@ export interface DeployedApp {
   id: number;
   name: string;
   template_name: string;
-  status: "running" | "stopped" | "failed" | string;
+  status: "running" | "stopped" | "failed" | "building" | string;
+  active_task_id?: string | null;
   port: number;
   mode?: "native" | "docker";
   container_id?: string;
@@ -72,6 +73,7 @@ export interface DeployedApp {
   source_url?: string;
   branch?: string;
   domain?: string;
+  launch_path?: string;
   runtime?: string;
   runtime_version?: string;
   deploy_method?: string;
@@ -179,6 +181,18 @@ export interface GitDeployPayload {
   env_text?: string;
   auto_deploy?: boolean;
   git_connection_id?: number;
+  async_mode?: boolean;
+}
+
+export interface DeployTaskLogSnapshot {
+  id: string;
+  title: string;
+  status: "running" | "queued" | "completed" | "failed" | "canceled" | string;
+  started_at: string | null;
+  finished_at: string | null;
+  lines: string[];
+  offset: number;
+  truncated: boolean;
 }
 
 export interface InstalledRuntimeItem {
