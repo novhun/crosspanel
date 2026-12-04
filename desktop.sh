@@ -22,10 +22,23 @@ find_python() {
     [ -n "$fallback" ] && echo "$fallback"
 }
 
+resolve_venv_python() {
+    local vdir="$1"
+    if [ -f "$vdir/bin/python" ] && [ -f "$vdir/bin/pip" ]; then
+        echo "$vdir/bin/python"
+    elif [ -f "$vdir/Scripts/python.exe" ] && [ -f "$vdir/Scripts/pip.exe" ]; then
+        echo "$vdir/Scripts/python.exe"
+    elif [ -f "$vdir/Scripts/python" ] && [ -f "$vdir/Scripts/pip" ]; then
+        echo "$vdir/Scripts/python"
+    fi
+}
+
+VENV_PYTHON="$(resolve_venv_python "$ROOT_DIR/backend/venv")"
+
 # Locate Python executable (prefer valid backend venv)
-if [ -f "$ROOT_DIR/backend/venv/bin/python" ] && [ -f "$ROOT_DIR/backend/venv/bin/pip" ]; then
-    PYTHON="$ROOT_DIR/backend/venv/bin/python"
-    if [ ! -f "$ROOT_DIR/backend/venv/bin/uvicorn" ] || ! "$PYTHON" -c "import fastapi, webview" >/dev/null 2>&1; then
+if [ -n "$VENV_PYTHON" ]; then
+    PYTHON="$VENV_PYTHON"
+    if { [ ! -f "$ROOT_DIR/backend/venv/bin/uvicorn" ] && [ ! -f "$ROOT_DIR/backend/venv/Scripts/uvicorn.exe" ]; } || ! "$PYTHON" -c "import fastapi, webview" >/dev/null 2>&1; then
         echo "[INFO] Installing missing backend & desktop dependencies from backend/requirements.txt..."
         "$PYTHON" -m pip install -r "$ROOT_DIR/backend/requirements.txt"
     fi
@@ -39,7 +52,7 @@ else
 fi
 
 # Bootstrap backend/venv if pywebview is not yet available
-if [ "$PYTHON" != "$ROOT_DIR/backend/venv/bin/python" ] && ! "$PYTHON" -c "import webview" >/dev/null 2>&1; then
+if [ "$PYTHON" != "$VENV_PYTHON" ] && ! "$PYTHON" -c "import webview" >/dev/null 2>&1; then
     if "$PYTHON" -m ensurepip --version >/dev/null 2>&1 || "$PYTHON" -m pip --version >/dev/null 2>&1; then
         echo "[INFO] Setting up backend virtual environment for CrossPanel Desktop using $PYTHON..."
         rm -rf "$ROOT_DIR/backend/venv"
@@ -52,9 +65,10 @@ if [ "$PYTHON" != "$ROOT_DIR/backend/venv/bin/python" ] && ! "$PYTHON" -c "impor
             fi
         fi
         "$PYTHON" -m venv $VENV_ARGS "$ROOT_DIR/backend/venv"
-        "$ROOT_DIR/backend/venv/bin/python" -m pip install --upgrade pip
-        "$ROOT_DIR/backend/venv/bin/python" -m pip install -r "$ROOT_DIR/backend/requirements.txt"
-        PYTHON="$ROOT_DIR/backend/venv/bin/python"
+        VENV_PYTHON="$(resolve_venv_python "$ROOT_DIR/backend/venv")"
+        "$VENV_PYTHON" -m pip install --upgrade pip
+        "$VENV_PYTHON" -m pip install -r "$ROOT_DIR/backend/requirements.txt"
+        PYTHON="$VENV_PYTHON"
     else
         echo "[ERROR] 'pywebview' is not installed, and neither 'pip' nor 'venv' (ensurepip) is available for $PYTHON."
         if command -v apt-get >/dev/null 2>&1; then

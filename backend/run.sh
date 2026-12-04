@@ -23,8 +23,21 @@ find_python() {
     [ -n "$fallback" ] && echo "$fallback"
 }
 
+resolve_venv_python() {
+    local vdir="${1:-venv}"
+    if [ -f "$vdir/bin/python" ] && [ -f "$vdir/bin/pip" ]; then
+        echo "$vdir/bin/python"
+    elif [ -f "$vdir/Scripts/python.exe" ] && [ -f "$vdir/Scripts/pip.exe" ]; then
+        echo "$vdir/Scripts/python.exe"
+    elif [ -f "$vdir/Scripts/python" ] && [ -f "$vdir/Scripts/pip" ]; then
+        echo "$vdir/Scripts/python"
+    fi
+}
+
+VENV_PY="$(resolve_venv_python "./venv")"
+
 # Check for valid Python and pip in venv
-if [ ! -f "venv/bin/python" ] || [ ! -f "venv/bin/pip" ]; then
+if [ -z "$VENV_PY" ]; then
     echo "[INFO] Valid virtual environment not found in ./venv. Checking for Python..."
     rm -rf venv
 
@@ -46,17 +59,23 @@ if [ ! -f "venv/bin/python" ] || [ ! -f "venv/bin/pip" ]; then
     fi
     "$PY_CMD" -m venv $VENV_ARGS venv
 
+    VENV_PY="$(resolve_venv_python "./venv")"
+    if [ -z "$VENV_PY" ]; then
+        echo "[ERROR] Virtual environment creation succeeded, but python/pip binary was not found in ./venv."
+        exit 1
+    fi
+
     echo "[INFO] Upgrading pip..."
-    ./venv/bin/python -m pip install --upgrade pip
+    "$VENV_PY" -m pip install --upgrade pip
 
     echo "[INFO] Installing requirements from requirements.txt..."
-    ./venv/bin/python -m pip install -r requirements.txt
+    "$VENV_PY" -m pip install -r requirements.txt
 fi
 
 # Ensure uvicorn and required dependencies are installed in venv
-if [ ! -f "venv/bin/uvicorn" ] || ! ./venv/bin/python -c "import fastapi, uvicorn, paramiko, pyftpdlib" >/dev/null 2>&1; then
+if { [ ! -f "venv/bin/uvicorn" ] && [ ! -f "venv/Scripts/uvicorn.exe" ]; } || ! "$VENV_PY" -c "import fastapi, uvicorn, paramiko, pyftpdlib" >/dev/null 2>&1; then
     echo "[INFO] Installing / syncing dependencies from requirements.txt..."
-    ./venv/bin/python -m pip install -r requirements.txt
+    "$VENV_PY" -m pip install -r requirements.txt
 fi
 
 # Host and Port configuration
@@ -67,7 +86,7 @@ PORT="${PORT:-8000}"
 export PYTHONPATH="."
 
 # Auto-install CrossPanel CLI (`csp`)
-./venv/bin/python -m app.services.CLI.installer >/dev/null 2>&1 || true
+"$VENV_PY" -m app.services.CLI.installer >/dev/null 2>&1 || true
 
 echo "[INFO] Starting FastAPI server..."
 echo "[INFO] Host: ${HOST}"
@@ -80,4 +99,4 @@ echo "Press Ctrl+C to stop the server."
 echo "==================================================="
 echo ""
 
-exec ./venv/bin/python -m uvicorn app.main:app --host "${HOST}" --port "${PORT}" --reload --reload-dir app --reload-exclude "data/*" "$@"
+exec "$VENV_PY" -m uvicorn app.main:app --host "${HOST}" --port "${PORT}" --reload --reload-dir app --reload-exclude data "$@"

@@ -1160,7 +1160,7 @@ class PackageManagerService:
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp, open(part_path, "wb") as out_f:
                 while True:
-                    chunk = resp.read(65536)
+                    chunk = resp.read(1024 * 1024)
                     if not chunk:
                         break
                     out_f.write(chunk)
@@ -1201,7 +1201,7 @@ class PackageManagerService:
                     raise ValueError(f"Unsafe ZIP entry path: {member.filename}")
                 os.makedirs(os.path.dirname(target_path), exist_ok=True)
                 with zf.open(member, "r") as src, open(target_path, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
 
     @classmethod
     def _resolve_win_portable_sources(cls, key: str, version: Optional[str] = None) -> Tuple[List[str], str]:
@@ -1468,6 +1468,24 @@ class PackageManagerService:
         for url in urls:
             filename = os.path.basename(url.split("?")[0]) or f"{key}-{resolved_ver or 'latest'}.zip"
             dest = os.path.join(dl_dir, filename)
+            # Reuse valid cached archive if size matches remote Content-Length (or zipfile integrity passes when HEAD unavailable)
+            if os.path.isfile(dest) and zipfile.is_zipfile(dest):
+                local_size = os.path.getsize(dest)
+                if local_size > 1024 * 10:
+                    try:
+                        head_req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0 CrossPanel/1.0"})
+                        with urllib.request.urlopen(head_req, timeout=6.0) as hresp:
+                            clen = hresp.headers.get("Content-Length")
+                            if not clen or int(clen) == local_size:
+                                return {
+                                    "success": True,
+                                    "path": dest,
+                                    "used_url": url,
+                                    "version": resolved_ver,
+                                    "size_bytes": local_size,
+                                }
+                    except Exception:
+                        pass
             try:
                 size_bytes = cls._download_url_to_file(url, dest, timeout=20.0)
                 return {

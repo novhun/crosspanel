@@ -37,7 +37,8 @@ DB_ENGINE_SPECS = [
         "canonical_name": "mariadb",
         "category": "SQL Relational",
         "default_port": 3306,
-        "default_version": "10.11",
+        "default_version": "11.4",
+        "available_versions": ["11.4.3", "10.11.10"],
         "description": "High-performance MySQL-compatible relational database server",
         "docker_supported": True,
     },
@@ -46,7 +47,8 @@ DB_ENGINE_SPECS = [
         "canonical_name": "postgresql",
         "category": "SQL Relational",
         "default_port": 5432,
-        "default_version": "16",
+        "default_version": "17",
+        "available_versions": ["17.4", "16.8"],
         "description": "Advanced enterprise object-relational database system",
         "docker_supported": True,
     },
@@ -56,6 +58,7 @@ DB_ENGINE_SPECS = [
         "category": "NoSQL Document",
         "default_port": 27017,
         "default_version": "7",
+        "available_versions": ["8", "7"],
         "description": "Flexible JSON document-oriented NoSQL engine",
         "docker_supported": True,
     },
@@ -64,7 +67,8 @@ DB_ENGINE_SPECS = [
         "canonical_name": "redis",
         "category": "Cache / Key-Value",
         "default_port": 6379,
-        "default_version": "7",
+        "default_version": "5.0",
+        "available_versions": ["5.0.14.1", "7.4"],
         "description": "Ultra-fast in-memory key-value data store and broker",
         "docker_supported": True,
     },
@@ -74,6 +78,7 @@ DB_ENGINE_SPECS = [
         "category": "Embedded SQL",
         "default_port": 0,
         "default_version": sqlite3.sqlite_version,
+        "available_versions": [sqlite3.sqlite_version],
         "description": "Zero-configuration embedded relational database",
         "docker_supported": False,
     },
@@ -438,6 +443,41 @@ async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
 
 # ── Live DB Engine Execution Helpers ───────────────────────────────────────────
 
+def _find_pg_bin(names: List[str]) -> Optional[str]:
+    hit = PackageManagerService.find_binary(names, service_key="postgresql")
+    if hit:
+        return hit
+    if os.name == "nt":
+        try:
+            import psutil
+
+            if hasattr(psutil, "win_service_get"):
+                from app.services.package_manager import PACKAGE_CATALOG
+
+                for svc in PACKAGE_CATALOG.get("postgresql", {}).get("service_names", []):
+                    try:
+                        bp = str(psutil.win_service_get(svc).as_dict().get("binpath") or "").strip()
+                        exe_m = re.match(r'^"([^"]+)"|^(\S+)', bp)
+                        exe_path = (exe_m.group(1) or exe_m.group(2)) if exe_m else ""
+                        if exe_path and os.path.isfile(exe_path):
+                            bdir = os.path.dirname(exe_path)
+                            for n in names:
+                                cand = os.path.join(bdir, n)
+                                if os.path.isfile(cand):
+                                    return cand
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+    return None
+
+
+def _find_maria_bin(names: List[str]) -> Optional[str]:
+    return PackageManagerService.find_binary(names, service_key="mariadb") or PackageManagerService.find_binary(
+        names, service_key="mysql"
+    )
+
+
 async def _run_mariadb_sql(
     sql: str,
     host: str = "127.0.0.1",
@@ -450,7 +490,7 @@ async def _run_mariadb_sql(
     d_mysql = await DockerService.get_service_container_info("mysql")
     container = d_maria["container_name"] if d_maria.get("is_active") else (d_mysql["container_name"] if d_mysql.get("is_active") else None)
 
-    cli = PackageManagerService.find_binary(["mariadb", "mysql", "mariadb.exe", "mysql.exe"])
+    cli = _find_maria_bin(["mariadb", "mysql", "mariadb.exe", "mysql.exe"])
     if cli and check_port(host, port, timeout=1.0):
         cmd = [cli, f"-h{host}", f"-P{port}", f"-u{username}", "--batch", "--raw"]
         env = dict(os.environ)
@@ -465,7 +505,14 @@ async def _run_mariadb_sql(
             stderr=asyncio.subprocess.PIPE,
             env=env,
         )
-        out, err = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=15.0)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=12.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return {"success": False, "stdout": "", "stderr": "MariaDB/MySQL query timed out."}
         return {
             "success": proc.returncode == 0,
             "stdout": out.decode("utf-8", errors="replace").strip(),
@@ -486,7 +533,14 @@ async def _run_mariadb_sql(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, err = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=15.0)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=12.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return {"success": False, "stdout": "", "stderr": "MariaDB Docker query timed out."}
         return {
             "success": proc.returncode == 0,
             "stdout": out.decode("utf-8", errors="replace").strip(),
@@ -503,25 +557,45 @@ async def _run_postgres_sql(
     username: str = "postgres",
     password: str = "",
     database: str = "postgres",
+    tuples_only: bool = False,
 ) -> Dict[str, Any]:
     d_pg = await DockerService.get_service_container_info("postgresql")
     container = d_pg["container_name"] if d_pg.get("is_active") else None
 
     if container:
-        cmd = ["docker", "exec", "-i", "-e", f"PGPASSWORD={password or 'crosspanel'}", container, "psql", "-U", username or "postgres", "-d", database or "postgres", "-t", "-A", "-F", "\t", "-c", sql]
-        res = await PackageManagerService.run_exec(cmd, timeout=15.0)
+        cmd = ["docker", "exec", "-i", "-e", f"PGPASSWORD={password or 'crosspanel'}", container, "psql", "-w", "-U", username or "postgres", "-d", database or "postgres"]
+        if tuples_only:
+            cmd.append("-t")
+        cmd.extend(["-A", "-F", "\t", "-c", sql])
+        res = await PackageManagerService.run_exec(cmd, timeout=12.0)
         return res
 
-    psql = PackageManagerService.find_binary(["psql", "psql.exe"])
+    psql = _find_pg_bin(["psql", "psql.exe"])
     if psql and check_port(host, port, timeout=1.0):
         env = dict(os.environ)
         if password:
             env["PGPASSWORD"] = password
-        cmd = [psql, "-h", host, "-p", str(port), "-U", username or "postgres", "-d", database or "postgres", "-A", "-F", "\t", "-c", sql]
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env)
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        cmd = [psql, "-w", "-h", host, "-p", str(port), "-U", username or "postgres", "-d", database or "postgres"]
+        if tuples_only:
+            cmd.append("-t")
+        cmd.extend(["-A", "-F", "\t", "-c", sql])
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=12.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return {"success": False, "stdout": "", "stderr": "PostgreSQL query timed out."}
         if proc.returncode != 0 and get_os_type() == "linux" and not password and (username in ("postgres", "")):
-            rc2, out2, err2 = await PackageManagerService.run_shell(f"sudo -n -u postgres psql -d {database or 'postgres'} -A -F $'\\t' -c {json.dumps(sql)}", timeout=10.0)
+            rc2, out2, err2 = await PackageManagerService.run_shell(f"sudo -n -u postgres psql -w -d {database or 'postgres'} -A -F $'\\t' -c {json.dumps(sql)}", timeout=10.0)
             if rc2 == 0:
                 return {"success": True, "stdout": out2, "stderr": err2}
         return {
@@ -570,11 +644,12 @@ async def list_database_engines():
         port_open = check_port("127.0.0.1", port, timeout=0.4) if port > 0 else False
 
         is_running = native_running or docker_running or port_open
+        installed = native_installed or docker_installed or (port_open and canon != "sqlite")
         if canon == "sqlite":
             native_installed = True
+            installed = True
             is_running = True
 
-        installed = native_installed or docker_installed
         active_mode = "docker" if (docker_installed and not native_installed) else "native"
         if docker_running and not native_running:
             active_mode = "docker"
@@ -583,6 +658,7 @@ async def list_database_engines():
             "name": spec["name"],
             "canonical_name": canon,
             "version": native_info.get("version") or (spec["default_version"] if installed else ""),
+            "available_versions": spec.get("available_versions") or [spec["default_version"]],
             "category": spec["category"],
             "description": spec["description"],
             "installed": installed,
@@ -859,8 +935,11 @@ async def control_database_tool(tool_id: str, action: str, req: ToolModeRequest 
 async def get_live_inventory(_admin: User = Depends(require_admin)):
     inventory: List[Dict[str, Any]] = []
     users_list: List[Dict[str, Any]] = []
+    reachable_engines: List[str] = []
+    auth_warnings: List[Dict[str, Any]] = []
 
     sqlite_dir = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs")
+    reachable_engines.append("SQLite")
     if os.path.isdir(sqlite_dir):
         for fname in sorted(os.listdir(sqlite_dir)):
             if fname.endswith(".db"):
@@ -892,64 +971,86 @@ async def get_live_inventory(_admin: User = Depends(require_admin)):
         "FROM information_schema.SCHEMATA s LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME "
         "WHERE s.SCHEMA_NAME NOT IN ('information_schema','performance_schema','mysql','sys') GROUP BY s.SCHEMA_NAME;"
     )
-    if m_res["success"] and m_res["stdout"]:
-        for ln in m_res["stdout"].splitlines()[1:]:
-            parts = ln.split("\t")
-            dclean = parts[0].strip() if parts else ""
-            if dclean:
-                tbls = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-                mb = float(parts[2]) if len(parts) > 2 else 0.0
-                inventory.append({
-                    "name": dclean,
-                    "engine": "MariaDB",
-                    "user": "root",
-                    "password": "",
-                    "host": "127.0.0.1",
-                    "port": 3306,
-                    "size_mb": mb,
-                    "tables_count": tbls,
-                    "connection_string": build_connection_string("MariaDB", dclean, "root", "", "127.0.0.1", 3306),
-                })
+    if m_res["success"]:
+        reachable_engines.append("MariaDB")
+        if m_res["stdout"]:
+            for ln in m_res["stdout"].splitlines()[1:]:
+                parts = ln.split("\t")
+                dclean = parts[0].strip() if parts else ""
+                if dclean:
+                    tbls = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                    mb = float(parts[2]) if len(parts) > 2 else 0.0
+                    inventory.append({
+                        "name": dclean,
+                        "engine": "MariaDB",
+                        "user": "root",
+                        "password": "",
+                        "host": "127.0.0.1",
+                        "port": 3306,
+                        "size_mb": mb,
+                        "tables_count": tbls,
+                        "connection_string": build_connection_string("MariaDB", dclean, "root", "", "127.0.0.1", 3306),
+                    })
         u_res = await _run_mariadb_sql("SELECT User, Host FROM mysql.user;")
         if u_res["success"] and u_res["stdout"]:
             for ln in u_res["stdout"].splitlines()[1:]:
                 parts = ln.split("\t")
                 if parts[0]:
                     users_list.append({"username": parts[0], "host": parts[1] if len(parts) > 1 else "localhost", "engine": "MariaDB"})
+    elif check_port("127.0.0.1", 3306, timeout=0.5):
+        auth_warnings.append({
+            "engine": "MariaDB",
+            "port": 3306,
+            "message": m_res["stderr"] or "MariaDB is listening on 127.0.0.1:3306; authenticate in Login / SQL Console if a root password is required.",
+        })
 
     # PostgreSQL real databases, sizes, and users
     pg_res = await _run_postgres_sql(
         "SELECT d.datname, pg_catalog.pg_get_userbyid(d.datdba), ROUND(pg_database_size(d.datname)/1048576.0, 3) "
-        "FROM pg_database d WHERE d.datistemplate = false;"
+        "FROM pg_database d WHERE d.datistemplate = false;",
+        tuples_only=True,
     )
-    if pg_res["success"] and pg_res["stdout"]:
-        for ln in pg_res["stdout"].splitlines():
-            clean = ln.strip()
-            if not clean or clean.startswith("("):
-                continue
-            parts = clean.split("\t")
-            dname = parts[0].strip()
-            owner = parts[1].strip() if len(parts) > 1 else "postgres"
-            mb = float(parts[2]) if len(parts) > 2 else 0.0
-            inventory.append({
-                "name": dname,
-                "engine": "PostgreSQL",
-                "user": owner,
-                "password": "",
-                "host": "127.0.0.1",
-                "port": 5432,
-                "size_mb": mb,
-                "tables_count": 0,
-                "connection_string": build_connection_string("PostgreSQL", dname, owner, "", "127.0.0.1", 5432),
-            })
-        pgu = await _run_postgres_sql("SELECT usename FROM pg_user;")
+    if pg_res["success"]:
+        reachable_engines.append("PostgreSQL")
+        if pg_res["stdout"]:
+            for ln in pg_res["stdout"].splitlines():
+                clean = ln.strip()
+                if not clean or clean.startswith("("):
+                    continue
+                parts = clean.split("\t")
+                dname = parts[0].strip()
+                owner = parts[1].strip() if len(parts) > 1 else "postgres"
+                mb = float(parts[2]) if len(parts) > 2 else 0.0
+                inventory.append({
+                    "name": dname,
+                    "engine": "PostgreSQL",
+                    "user": owner,
+                    "password": "",
+                    "host": "127.0.0.1",
+                    "port": 5432,
+                    "size_mb": mb,
+                    "tables_count": 0,
+                    "connection_string": build_connection_string("PostgreSQL", dname, owner, "", "127.0.0.1", 5432),
+                })
+        pgu = await _run_postgres_sql("SELECT usename FROM pg_user;", tuples_only=True)
         if pgu["success"] and pgu["stdout"]:
             for ln in pgu["stdout"].splitlines():
                 uclean = ln.strip()
                 if uclean and not uclean.startswith("("):
                     users_list.append({"username": uclean, "host": "127.0.0.1", "engine": "PostgreSQL"})
+    elif check_port("127.0.0.1", 5432, timeout=0.5):
+        auth_warnings.append({
+            "engine": "PostgreSQL",
+            "port": 5432,
+            "message": pg_res["stderr"] or "PostgreSQL is listening on 127.0.0.1:5432; authenticate via Login / SQL Console to browse databases.",
+        })
 
-    return {"databases": inventory, "users": users_list}
+    return {
+        "databases": inventory,
+        "users": users_list,
+        "reachable_engines": reachable_engines,
+        "auth_warnings": auth_warnings,
+    }
 
 
 @router.get("/list")
@@ -961,16 +1062,24 @@ async def list_databases(
     dbs = result.scalars().all()
     live = await get_live_inventory()
     live_by_key = {(ld["name"], ld["engine"]): ld for ld in live["databases"]}
+    reachable = set(live.get("reachable_engines", []))
 
     items = []
     seen = set()
     for d in dbs:
-        live_match = live_by_key.get((d.name, d.engine))
+        eng_canon = "MariaDB" if "maria" in d.engine.lower() or "mysql" in d.engine.lower() else (
+            "PostgreSQL" if "postgres" in d.engine.lower() else (
+                "SQLite" if "sqlite" in d.engine.lower() else d.engine
+            )
+        )
+        live_match = live_by_key.get((d.name, eng_canon))
+        if eng_canon in reachable and not live_match:
+            continue
         pw = d.db_password or ""
         conn_str = d.connection_string or build_connection_string(d.engine, d.name, d.user, pw, d.host, d.port)
         size_mb = live_match["size_mb"] if live_match else (d.size_mb or 0)
         tables_count = live_match["tables_count"] if live_match else (d.tables_count or 0)
-        seen.add((d.name, d.engine))
+        seen.add((d.name, eng_canon))
         items.append({
             "id": d.id,
             "name": d.name,
@@ -1234,7 +1343,7 @@ async def login_database_session(req: DbLoginRequest):
 
     if "postgres" in low:
         port = req.port or 5432
-        res = await _run_postgres_sql("SELECT datname FROM pg_database WHERE datistemplate = false;", host=req.host, port=port, username=req.username, password=req.password, database=req.database or "postgres")
+        res = await _run_postgres_sql("SELECT datname FROM pg_database WHERE datistemplate = false;", host=req.host, port=port, username=req.username, password=req.password, database=req.database or "postgres", tuples_only=True)
         if not res["success"]:
             raise HTTPException(status_code=401, detail=res["stderr"] or "PostgreSQL authentication failed.")
         db_list = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip() and not ln.strip().startswith("(")]
@@ -1361,15 +1470,15 @@ async def create_database_backup(
             dump_text = "\n".join(conn.iterdump())
             conn.close()
     elif "maria" in eng_low or "mysql" in eng_low:
-        dump_bin = PackageManagerService.find_binary(["mariadb-dump", "mysqldump"])
+        dump_bin = _find_maria_bin(["mariadb-dump", "mysqldump", "mariadb-dump.exe", "mysqldump.exe"])
         if dump_bin and check_port("127.0.0.1", 3306, timeout=1.0):
             res = await PackageManagerService.run_exec([dump_bin, "-h127.0.0.1", "-uroot", db_name], timeout=60.0)
             if res["success"]:
                 dump_text = res["stdout"]
     elif "postgres" in eng_low:
-        pg_dump = PackageManagerService.find_binary(["pg_dump"])
+        pg_dump = _find_pg_bin(["pg_dump", "pg_dump.exe"])
         if pg_dump and check_port("127.0.0.1", 5432, timeout=1.0):
-            res = await PackageManagerService.run_exec([pg_dump, "-h", "127.0.0.1", "-U", "postgres", db_name], timeout=60.0)
+            res = await PackageManagerService.run_exec([pg_dump, "-w", "-h", "127.0.0.1", "-U", "postgres", db_name], timeout=60.0)
             if res["success"]:
                 dump_text = res["stdout"]
 

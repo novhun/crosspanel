@@ -36,6 +36,7 @@ import { XTermTerminal } from "./XTermTerminal";
 import { DemoEditor, type DemoRow } from "./DemoEditor";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { databaseEngineDefaults, databaseRows, validateDatabaseEngine, validateDatabaseRecord, type DatabaseEngine } from "./database-data";
+import { serviceApi } from "@/api/service.api";
 import {
   databaseApi,
   type DatabaseAdminTool,
@@ -63,10 +64,13 @@ export function DatabasesWorkspace() {
   const [toolModes, setToolModes] = useState<Record<string, "native" | "docker">>({});
   const [liveDbs, setLiveDbs] = useState<ManagedDatabaseRecord[]>([]);
   const [dbUsers, setDbUsers] = useState<Array<{ username: string; host: string; engine: string }>>([]);
+  const [authWarnings, setAuthWarnings] = useState<Array<{ engine: string; port: number; message: string }>>([]);
   const [rows, setRows] = useState<DemoRow[]>(isTestMode ? databaseRows : []);
   const [tab, setTab] = useState("configuration");
   const [searchDb, setSearchDb] = useState("");
   const [draft, setDraft] = useState<DatabaseEngine>();
+  const [draftConfigPath, setDraftConfigPath] = useState("");
+  const [draftOriginalConfig, setDraftOriginalConfig] = useState("");
   const [error, setError] = useState("");
   const [details, setDetails] = useState<DemoRow>();
   const [liveDetails, setLiveDetails] = useState<ManagedDatabaseRecord | null>(null);
@@ -156,22 +160,21 @@ export function DatabasesWorkspace() {
         setLiveMeta(metaMap);
 
         setEngines(() =>
-          liveEngines.map((le) => {
-            const def = databaseEngineDefaults.find((d) => d.name.toLowerCase() === le.name.toLowerCase());
-            return {
-              name: le.name,
-              versions: def?.versions ?? (le.name === "Redis" ? ["7.4", "7.2"] : [le.version || "latest"]),
-              version: le.version || "",
-              installed: le.installed,
-              port: String(le.port ?? 0),
-              bind: le.bind || "127.0.0.1",
-              auto: le.status === "running",
-              connections: def?.connections ?? "100",
-              memory: def?.memory ?? "128",
-              description: le.description || le.category,
-              config: def?.config ?? `# ${le.name} configuration\nbind = ${le.bind || "127.0.0.1"}\nport = ${le.port || 0}`,
-            };
-          })
+          liveEngines.map((le) => ({
+            name: le.name,
+            versions: le.available_versions && le.available_versions.length > 0
+              ? le.available_versions
+              : [le.version || "latest"],
+            version: le.version || "",
+            installed: le.installed,
+            port: String(le.port ?? 0),
+            bind: le.bind || "127.0.0.1",
+            auto: le.status === "running",
+            connections: "100",
+            memory: "256",
+            description: le.description || le.category,
+            config: `# Loading ${le.name} configuration from host...`,
+          }))
         );
       }
 
@@ -186,8 +189,11 @@ export function DatabasesWorkspace() {
         });
       }
 
-      if (invRes.status === "fulfilled" && invRes.value?.users) {
-        setDbUsers(invRes.value.users);
+      if (invRes.status === "fulfilled") {
+        if (invRes.value?.users) {
+          setDbUsers(invRes.value.users);
+        }
+        setAuthWarnings(invRes.value?.auth_warnings || []);
       }
 
       if (listRes.status === "fulfilled" && Array.isArray(listRes.value)) {
@@ -548,7 +554,24 @@ export function DatabasesWorkspace() {
   };
 
   const connection = engines.find((engine) => engine.name === details?.values['engine']);
-  function configure(engine: DatabaseEngine) { setDraft({ ...engine }); setError(""); }
+  async function configure(engine: DatabaseEngine) {
+    setDraft({ ...engine });
+    setDraftConfigPath("");
+    setDraftOriginalConfig(engine.config);
+    setError("");
+    if (!isTestMode) {
+      const canon = liveMeta[engine.name.toLowerCase()]?.canonical_name || engine.name.toLowerCase();
+      try {
+        const cfg = await serviceApi.getConfig(canon);
+        const content = cfg.content || (cfg.exists ? "" : `# Config file not found at ${cfg.config_path}`);
+        setDraftConfigPath(cfg.config_path || "");
+        setDraftOriginalConfig(content);
+        setDraft((prev) => (prev && prev.name === engine.name ? { ...prev, config: content } : prev));
+      } catch {
+        // Keep current draft on network error
+      }
+    }
+  }
   const firstOs = Object.values(liveMeta)[0]?.os_type;
   const osBadge = firstOs ? ` · ${firstOs.toUpperCase()}` : "";
 
@@ -966,6 +989,33 @@ export function DatabasesWorkspace() {
               </div>
 
               <div className="space-y-3">
+                {authWarnings.map((w) => (
+                  <div
+                    key={`${w.engine}:${w.port}`}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/5 px-4 py-3 text-xs"
+                  >
+                    <span className="text-muted-foreground">
+                      <strong className="text-foreground">{w.engine}</strong> (:{w.port}): {w.message}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setLoginForm({
+                          engine: w.engine,
+                          host: "127.0.0.1",
+                          port: String(w.port),
+                          username: w.engine === "PostgreSQL" ? "postgres" : "root",
+                          password: "",
+                          database: "",
+                        });
+                        setLoginModalOpen(true);
+                      }}
+                    >
+                      <KeyRound className="size-3.5 mr-1" />Authenticate
+                    </Button>
+                  </div>
+                ))}
                 {filteredLiveDbs.map((db) => {
                   const key = `${db.engine}:${db.name}`;
                   const revealed = Boolean(revealedDbs[key]);
@@ -1318,25 +1368,58 @@ export function DatabasesWorkspace() {
                 ))}
               </TabsContent>
               <TabsContent value="config">
+                {!isTestMode && draftConfigPath && (
+                  <p className="mb-2 break-all font-mono text-xs text-muted-foreground">{draftConfigPath}</p>
+                )}
                 <label className="block space-y-2 text-sm">
                   <span>Configuration draft</span>
                   <textarea aria-label="Configuration draft" spellCheck={false} className="min-h-52 w-full rounded-lg border border-input bg-secondary/60 p-3 font-mono text-xs leading-6 outline-none focus:ring-2 focus:ring-ring" value={draft.config} onChange={(e) => setDraft({ ...draft, config: e.target.value })} />
                 </label>
-                <Button variant="outline" size="sm" className="mt-3" onClick={() => { const original = databaseEngineDefaults.find((engine) => engine.name === draft.name); if (original) setDraft({ ...draft, config: original.config }); }}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="mt-3"
+                  onClick={() => {
+                    if (isTestMode) {
+                      const original = databaseEngineDefaults.find((engine) => engine.name === draft.name);
+                      if (original) setDraft({ ...draft, config: original.config });
+                    } else {
+                      setDraft({ ...draft, config: draftOriginalConfig });
+                    }
+                  }}
+                >
                   <RotateCw />{isTestMode ? "Reset sample" : "Reset defaults"}
                 </Button>
               </TabsContent>
               {error && <p role="alert" className="mt-4 text-sm text-destructive">{error}</p>}
               <div className="mt-6 flex justify-end gap-2 border-t border-border pt-4">
                 <Button variant="outline" onClick={() => setDraft(undefined)}>Cancel</Button>
-                <Button onClick={() => {
-                  const issue = validateDatabaseEngine(draft);
-                  if (issue) { setError(issue); return; }
-                  setEngines((current) => current.map((engine) => engine.name === draft.name ? { ...draft } : engine));
-                  setDraft(undefined);
-                  if (isTestMode) preview("Engine settings saved");
-                  else toast.success("Engine settings updated");
-                }}>Save Configuration</Button>
+                <Button
+                  onClick={async () => {
+                    const issue = validateDatabaseEngine(draft);
+                    if (issue) { setError(issue); return; }
+                    if (isTestMode) {
+                      setEngines((current) => current.map((engine) => engine.name === draft.name ? { ...draft } : engine));
+                      setDraft(undefined);
+                      preview("Engine settings saved");
+                      return;
+                    }
+                    const canon = liveMeta[draft.name.toLowerCase()]?.canonical_name || draft.name.toLowerCase();
+                    const parsedPort = Number(draft.port);
+                    try {
+                      const res = await serviceApi.saveConfig(canon, {
+                        ...(Number.isFinite(parsedPort) && parsedPort > 0 ? { default_port: parsedPort } : {}),
+                        content: draft.config,
+                      });
+                      toast.success(res.message || "Engine settings updated");
+                      setEngines((current) => current.map((engine) => engine.name === draft.name ? { ...draft } : engine));
+                      setDraft(undefined);
+                      await loadLiveDatabaseData();
+                    } catch (e: any) {
+                      setError((e?.detail as any)?.detail || e?.message || "Failed to save engine settings");
+                    }
+                  }}
+                >Save Configuration</Button>
               </div>
             </Tabs>
           )}

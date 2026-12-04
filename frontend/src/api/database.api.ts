@@ -31,6 +31,7 @@ export interface LiveDatabaseEngine {
   name: string;
   canonical_name: string;
   version: string;
+  available_versions?: string[];
   category: string;
   description: string;
   installed: boolean;
@@ -113,6 +114,8 @@ export const databaseApi = {
     apiClient.get<{
       databases: ManagedDatabaseRecord[];
       users: Array<{ username: string; host: string; engine: string }>;
+      reachable_engines?: string[];
+      auth_warnings?: Array<{ engine: string; port: number; message: string }>;
     }>("/database/live-inventory"),
 
   list: () => apiClient.get<ManagedDatabaseRecord[]>("/database/list"),

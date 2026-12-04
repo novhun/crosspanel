@@ -81,6 +81,17 @@ find_python() {
     [ -n "$fallback" ] && echo "$fallback"
 }
 
+resolve_venv_python() {
+    local vdir="${1:-venv}"
+    if [ -f "$vdir/bin/python" ] && [ -f "$vdir/bin/pip" ]; then
+        echo "$vdir/bin/python"
+    elif [ -f "$vdir/Scripts/python.exe" ] && [ -f "$vdir/Scripts/pip.exe" ]; then
+        echo "$vdir/Scripts/python.exe"
+    elif [ -f "$vdir/Scripts/python" ] && [ -f "$vdir/Scripts/pip" ]; then
+        echo "$vdir/Scripts/python"
+    fi
+}
+
 build_backend() {
     log_info "Configuring Backend environment..."
     cd "$ROOT_DIR/backend"
@@ -91,7 +102,8 @@ build_backend() {
         exit 1
     fi
 
-    if [ ! -f "venv/bin/python" ] || [ ! -f "venv/bin/pip" ]; then
+    VENV_PY="$(resolve_venv_python "./venv")"
+    if [ -z "$VENV_PY" ]; then
         rm -rf venv
         log_info "Creating Python virtual environment using $PY_CMD..."
         VENV_ARGS=""
@@ -103,11 +115,12 @@ build_backend() {
             fi
         fi
         "$PY_CMD" -m venv $VENV_ARGS venv
+        VENV_PY="$(resolve_venv_python "./venv")"
     fi
 
     log_info "Upgrading pip and installing requirements from requirements.txt..."
-    ./venv/bin/python -m pip install --upgrade pip
-    ./venv/bin/python -m pip install -r requirements.txt
+    "$VENV_PY" -m pip install --upgrade pip
+    "$VENV_PY" -m pip install -r requirements.txt
 
     log_success "Backend environment configured successfully."
     cd "$ROOT_DIR"
@@ -127,16 +140,18 @@ build_docker() {
 build_desktop() {
     log_info "Configuring desktop dependencies (pywebview)..."
     cd "$ROOT_DIR/backend"
-    if [ ! -f "venv/bin/python" ] || [ ! -f "venv/bin/pip" ]; then
+    VENV_PY="$(resolve_venv_python "./venv")"
+    if [ -z "$VENV_PY" ]; then
         log_warn "Backend venv not found. Running backend setup first..."
         build_backend
+        VENV_PY="$(resolve_venv_python "./venv")"
     fi
-    ./venv/bin/python -m pip install pywebview
+    "$VENV_PY" -m pip install pywebview
     if [ "$(uname -s)" = "Linux" ]; then
-        if ! ./venv/bin/python -c "import gi; gi.require_version('WebKit2', '4.0')" >/dev/null 2>&1 \
-           && ! ./venv/bin/python -c "import qtpy; from qtpy import QtWebEngineWidgets" >/dev/null 2>&1; then
+        if ! "$VENV_PY" -c "import gi; gi.require_version('WebKit2', '4.0')" >/dev/null 2>&1 \
+           && ! "$VENV_PY" -c "import qtpy; from qtpy import QtWebEngineWidgets" >/dev/null 2>&1; then
             log_info "Installing Qt WebEngine backend for Linux desktop..."
-            ./venv/bin/python -m pip install PyQt6 PyQt6-WebEngine qtpy
+            "$VENV_PY" -m pip install PyQt6 PyQt6-WebEngine qtpy
         fi
     fi
     log_success "Desktop pywebview package installed."
