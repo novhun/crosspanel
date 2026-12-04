@@ -48,6 +48,7 @@ import {
   type CloudProviderPreset,
   type CloudResourceItem,
   type CloudWebhookItem,
+  type GoogleDriveOAuthConfig,
 } from "@/api/cloud.api";
 import { tasksApi, type QueueTask } from "@/api/tasks.api";
 import { websiteApi, type WebsiteItem } from "@/api/website.api";
@@ -67,6 +68,7 @@ type Tab = (typeof tabs)[number];
 
 const categoryMeta: Record<string, { label: string }> = {
   all: { label: "All Providers" },
+  storage: { label: "Backup Storage" },
   panel: { label: "Panels & Self-Hosted" },
   compute: { label: "Compute & VMs" },
   dns: { label: "DNS & Edge" },
@@ -170,6 +172,61 @@ const defaultPresets: CloudProviderPreset[] = [
     auth_header: "Authorization",
     token_hint: "GitHub Personal Access Token",
     sample_endpoints: [{ label: "My Repositories", method: "GET", path: "/user/repos?per_page=20" }],
+  },
+  {
+    id: "ftp_storage",
+    name: "FTP / FTPS / SFTP Backup",
+    category: "storage",
+    description: "Connect any remote FTP, FTPS (TLS), or SFTP server to store automated CrossPanel backups.",
+    default_base_url: "ftp://backup.example.com:21",
+    auth_type: "basic",
+    auth_header: "Authorization",
+    token_hint: "FTP / SFTP account password",
+    sample_endpoints: [],
+  },
+  {
+    id: "s3_r2",
+    name: "AWS S3 / Cloudflare R2 / MinIO",
+    category: "storage",
+    description: "Connect AWS S3, Cloudflare R2, MinIO, Wasabi, or Backblaze B2 object storage for off-site backups.",
+    default_base_url: "https://<account_id>.r2.cloudflarestorage.com",
+    auth_type: "api_key",
+    auth_header: "Authorization",
+    token_hint: "S3 / R2 Secret Access Key",
+    sample_endpoints: [],
+  },
+  {
+    id: "google_drive",
+    name: "Google Drive",
+    category: "storage",
+    description: "Connect Google Drive (OAuth Access Token or Refresh Token) to store and restore CrossPanel backups.",
+    default_base_url: "https://www.googleapis.com/drive/v3",
+    auth_type: "bearer",
+    auth_header: "Authorization",
+    token_hint: "Google OAuth Access Token (or Refresh Token with Client ID & Secret)",
+    sample_endpoints: [{ label: "Drive Quota & Account", method: "GET", path: "/about?fields=user,storageQuota" }],
+  },
+  {
+    id: "onedrive",
+    name: "Microsoft OneDrive",
+    category: "storage",
+    description: "Connect Microsoft OneDrive via Microsoft Graph API for automated off-site backups.",
+    default_base_url: "https://graph.microsoft.com/v1.0",
+    auth_type: "bearer",
+    auth_header: "Authorization",
+    token_hint: "Microsoft Graph OAuth Access Token (or Refresh Token)",
+    sample_endpoints: [{ label: "Drive Info", method: "GET", path: "/me/drive" }],
+  },
+  {
+    id: "nextcloud",
+    name: "Nextcloud (WebDAV)",
+    category: "storage",
+    description: "Connect self-hosted Nextcloud via WebDAV using your username and an App Password.",
+    default_base_url: "https://cloud.example.com",
+    auth_type: "basic",
+    auth_header: "Authorization",
+    token_hint: "Nextcloud App Password",
+    sample_endpoints: [],
   },
   {
     id: "custom",
@@ -384,16 +441,26 @@ export function CloudWorkspace() {
   const [creatingHook, setCreatingHook] = useState(false);
   const [snippetLang, setSnippetLang] = useState<"curl" | "fetch" | "python">("curl");
 
+  // Google Drive OAuth 2.0 state
+  const [gdriveOAuth, setGdriveOAuth] = useState<GoogleDriveOAuthConfig>({
+    configured: false,
+    client_id: "",
+    has_secret: false,
+    callback_path: "/api/cloud/storage/oauth/callback/google_drive",
+  });
+  const [gdriveLoginBusy, setGdriveLoginBusy] = useState(false);
+
   const loadAll = async () => {
     if (isTestMode) return;
     try {
-      const [provRes, capRes, connRes, taskRes, hookRes, sitesRes] = await Promise.allSettled([
+      const [provRes, capRes, connRes, taskRes, hookRes, sitesRes, gdOAuthRes] = await Promise.allSettled([
         cloudApi.getProviders(),
         cloudApi.getCapabilities(),
         cloudApi.listConnections(),
         tasksApi.list(),
         cloudApi.listWebhooks(),
         websiteApi.list(),
+        cloudApi.getGoogleDriveOAuthConfig(),
       ]);
       if (provRes.status === "fulfilled" && Array.isArray(provRes.value)) {
         setProviders(provRes.value);
@@ -424,6 +491,9 @@ export function CloudWorkspace() {
       if (sitesRes.status === "fulfilled" && Array.isArray(sitesRes.value)) {
         setLocalSites(sitesRes.value);
       }
+      if (gdOAuthRes.status === "fulfilled" && gdOAuthRes.value) {
+        setGdriveOAuth(gdOAuthRes.value);
+      }
     } finally {
       setLoading(false);
     }
@@ -432,6 +502,69 @@ export function CloudWorkspace() {
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || isTestMode) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string;
+        provider?: string;
+        success?: boolean;
+        email?: string;
+        display_name?: string;
+        error?: string;
+      } | null;
+      if (!data || data.type !== "crosspanel-cloud-oauth") return;
+      if (data.success) {
+        toast.success(`Signed in to Google Drive${data.email ? ` as ${data.email}` : ""}`);
+        setModalOpen(false);
+        broadcastSync("cloud", "google_drive_oauth");
+        void loadAll();
+      } else {
+        toast.error(data.error || "Google Drive sign-in failed");
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  const handleGoogleDriveSignIn = async (opts?: { connId?: number | null }) => {
+    if (isTestMode) {
+      toast.info("Google Drive OAuth login");
+      return;
+    }
+    const clientId = String(form.meta?.["client_id"] || gdriveOAuth.client_id || "").trim();
+    const clientSecret = String(form.meta?.["client_secret"] || "").trim();
+    if (!clientId || (!clientSecret && !gdriveOAuth.has_secret)) {
+      toast.error("Enter your Google OAuth Client ID and Client Secret first.");
+      return;
+    }
+    setGdriveLoginBusy(true);
+    try {
+      const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:5173";
+      const res = await cloudApi.startGoogleDriveOAuth({
+        redirect_origin: origin,
+        client_id: clientId,
+        ...(clientSecret ? { client_secret: clientSecret } : {}),
+        connection_name: form.name.trim(),
+        folder_id: String(form.meta?.["folder_id"] || "").trim(),
+        folder_name: String(form.meta?.["folder_name"] || "CrossPanelBackups").trim() || "CrossPanelBackups",
+        conn_id: opts?.connId ?? editingId ?? null,
+      });
+      const popup = window.open(
+        res.authorize_url,
+        "crosspanel_google_drive_oauth",
+        "width=560,height=720,menubar=no,toolbar=no"
+      );
+      if (!popup) {
+        toast.error("Popup blocked by browser. Please allow popups for Google Drive sign-in.");
+      }
+    } catch (err: any) {
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to start Google Drive OAuth");
+    } finally {
+      setGdriveLoginBusy(false);
+    }
+  };
 
   useCrossPanelSync(() => {
     loadAll();
@@ -1898,6 +2031,280 @@ export function CloudWorkspace() {
                   }
                 />
               </label>
+            )}
+
+            {form.provider === "ftp_storage" && (
+              <div className="grid gap-3 rounded-xl border border-border bg-secondary/20 p-3.5 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm">
+                  <span>Protocol</span>
+                  <select
+                    className={inputCls}
+                    value={String(form.meta?.["protocol"] || "ftp")}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        meta: { ...(form.meta || {}), protocol: e.target.value, port: e.target.value === "sftp" ? 22 : 21 },
+                      })
+                    }
+                  >
+                    <option value="ftp">FTP (Port 21)</option>
+                    <option value="ftps">FTPS / TLS (Port 21)</option>
+                    <option value="sftp">SFTP / SSH (Port 22)</option>
+                  </select>
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Port</span>
+                  <input
+                    type="number"
+                    className={`${inputCls} font-mono`}
+                    placeholder="21 or 22"
+                    value={String(form.meta?.["port"] || (form.meta?.["protocol"] === "sftp" ? "22" : "21"))}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), port: Number(e.target.value) || 21 } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>FTP / SFTP Username</span>
+                  <input
+                    required
+                    className={inputCls}
+                    placeholder="backup_user"
+                    value={String(form.meta?.["username"] || "")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), username: e.target.value } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Remote Backup Directory</span>
+                  <input
+                    className={`${inputCls} font-mono`}
+                    placeholder="/backups"
+                    value={String(form.meta?.["remote_path"] || "/backups")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), remote_path: e.target.value } })}
+                  />
+                </label>
+              </div>
+            )}
+
+            {form.provider === "s3_r2" && (
+              <div className="grid gap-3 rounded-xl border border-border bg-secondary/20 p-3.5 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm">
+                  <span>Bucket Name</span>
+                  <input
+                    required
+                    className={`${inputCls} font-mono`}
+                    placeholder="my-crosspanel-backups"
+                    value={String(form.meta?.["bucket"] || "")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), bucket: e.target.value } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Access Key ID</span>
+                  <input
+                    required
+                    className={`${inputCls} font-mono`}
+                    placeholder="AKIA... or R2 Access Key ID"
+                    value={String(form.meta?.["access_key_id"] || "")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), access_key_id: e.target.value } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm sm:col-span-2">
+                  <span>Prefix / Folder Path (optional)</span>
+                  <input
+                    className={`${inputCls} font-mono`}
+                    placeholder="crosspanel-backups"
+                    value={String(form.meta?.["remote_path"] || "crosspanel-backups")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), remote_path: e.target.value } })}
+                  />
+                </label>
+                <p className="text-[11px] text-muted-foreground sm:col-span-2">
+                  Tip: For Cloudflare R2 set Region to <code className="font-mono">auto</code> and Endpoint URL to{" "}
+                  <code className="font-mono">https://&lt;account_id&gt;.r2.cloudflarestorage.com</code>. Put Secret Access Key in the Secret field below.
+                </p>
+              </div>
+            )}
+
+            {form.provider === "google_drive" && (
+              <div className="space-y-3 rounded-xl border border-primary/30 bg-secondary/25 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold">Sign in with Google Account (OAuth 2.0)</p>
+                    <p className="text-xs text-muted-foreground">
+                      Recommended — automatically obtains a long-lived refresh token and creates your backup folder in Google Drive.
+                    </p>
+                  </div>
+                  <a
+                    href="https://console.cloud.google.com/apis/credentials"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-xs text-cyan hover:underline"
+                  >
+                    Google Cloud Console →
+                  </a>
+                </div>
+
+                <div className="rounded-lg border border-border bg-background/60 p-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">Authorized Redirect URI (add in Google OAuth Client):</span>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 font-medium text-cyan hover:underline"
+                      onClick={() => {
+                        const uri = `${typeof window !== "undefined" ? window.location.origin : "http://localhost:5173"}${gdriveOAuth.callback_path}`;
+                        void navigator.clipboard?.writeText(uri);
+                        toast.success("Redirect URI copied");
+                      }}
+                    >
+                      <Copy className="h-3 w-3" />
+                      Copy URI
+                    </button>
+                  </div>
+                  <code className="mt-1 block break-all font-mono text-[11px] text-foreground">
+                    {`${typeof window !== "undefined" ? window.location.origin : "http://localhost:5173"}${gdriveOAuth.callback_path}`}
+                  </code>
+                  <p className="mt-1.5 text-[11px] text-muted-foreground">
+                    If Google shows <span className="font-mono">Error 403: access_denied</span>, add your Gmail under{" "}
+                    <a
+                      href="https://console.cloud.google.com/auth/audience"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-cyan hover:underline"
+                    >
+                      Google Auth Platform → Audience → Test users
+                    </a>{" "}
+                    (and enable the Google Drive API).
+                  </p>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Google OAuth Client ID</span>
+                    <input
+                      className={`${inputCls} font-mono text-xs`}
+                      placeholder="xxxx.apps.googleusercontent.com"
+                      value={String(form.meta?.["client_id"] ?? gdriveOAuth.client_id ?? "")}
+                      onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), client_id: e.target.value } })}
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-sm">
+                    <span>
+                      Google OAuth Client Secret{" "}
+                      {gdriveOAuth.has_secret && <span className="text-xs text-success">(Saved ✓)</span>}
+                    </span>
+                    <input
+                      type="password"
+                      className={`${inputCls} font-mono text-xs`}
+                      placeholder={gdriveOAuth.has_secret ? "Leave blank to keep saved secret" : "GOCSPX-..."}
+                      value={String(form.meta?.["client_secret"] || "")}
+                      onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), client_secret: e.target.value } })}
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Backup Folder Name (auto-created)</span>
+                    <input
+                      className={inputCls}
+                      placeholder="CrossPanelBackups"
+                      value={String(form.meta?.["folder_name"] || "CrossPanelBackups")}
+                      onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), folder_name: e.target.value } })}
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Existing Folder ID (optional)</span>
+                    <input
+                      className={`${inputCls} font-mono text-xs`}
+                      placeholder="Leave blank to auto-create folder"
+                      value={String(form.meta?.["folder_id"] || "")}
+                      onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), folder_id: e.target.value } })}
+                    />
+                  </label>
+                </div>
+
+                {Boolean(form.meta?.["account_email"]) && (
+                  <p className="text-xs text-success">
+                    Signed in as <span className="font-semibold">{String(form.meta?.["account_email"])}</span>
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Btn
+                    type="button"
+                    disabled={gdriveLoginBusy}
+                    onClick={() => void handleGoogleDriveSignIn()}
+                    className="w-full sm:w-auto"
+                  >
+                    {gdriveLoginBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                    {form.meta?.["account_email"] ? "Re-authenticate with Google" : "Sign in with Google"}
+                  </Btn>
+                  <span className="text-[11px] text-muted-foreground">
+                    Or paste a manual OAuth Access Token in the Secret field below and click Save.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {form.provider === "onedrive" && (
+              <div className="grid gap-3 rounded-xl border border-border bg-secondary/20 p-3.5 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm">
+                  <span>OneDrive Backup Folder</span>
+                  <input
+                    className={`${inputCls} font-mono`}
+                    placeholder="CrossPanelBackups"
+                    value={String(form.meta?.["remote_path"] || "CrossPanelBackups")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), remote_path: e.target.value } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Tenant ID (optional)</span>
+                  <input
+                    className={`${inputCls} font-mono`}
+                    placeholder="common"
+                    value={String(form.meta?.["tenant_id"] || "common")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), tenant_id: e.target.value } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Azure App Client ID (optional)</span>
+                  <input
+                    className={`${inputCls} font-mono text-xs`}
+                    value={String(form.meta?.["client_id"] || "")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), client_id: e.target.value } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Azure App Client Secret (optional)</span>
+                  <input
+                    type="password"
+                    className={`${inputCls} font-mono text-xs`}
+                    value={String(form.meta?.["client_secret"] || "")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), client_secret: e.target.value } })}
+                  />
+                </label>
+              </div>
+            )}
+
+            {form.provider === "nextcloud" && (
+              <div className="grid gap-3 rounded-xl border border-border bg-secondary/20 p-3.5 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm">
+                  <span>Nextcloud Username</span>
+                  <input
+                    required
+                    className={inputCls}
+                    placeholder="admin"
+                    value={String(form.meta?.["username"] || "")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), username: e.target.value } })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Remote Backup Folder</span>
+                  <input
+                    className={`${inputCls} font-mono`}
+                    placeholder="CrossPanelBackups"
+                    value={String(form.meta?.["remote_path"] || "CrossPanelBackups")}
+                    onChange={(e) => setForm({ ...form, meta: { ...(form.meta || {}), remote_path: e.target.value } })}
+                  />
+                </label>
+                <p className="text-[11px] text-muted-foreground sm:col-span-2">
+                  Enter your Nextcloud App Password in the Secret field below (Nextcloud → Settings → Security → Create new app password).
+                </p>
+              </div>
             )}
 
             {form.auth_type !== "none" && (

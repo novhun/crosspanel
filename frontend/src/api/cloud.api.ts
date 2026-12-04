@@ -10,7 +10,7 @@ export interface CloudSampleEndpoint {
 export interface CloudProviderPreset {
   id: string;
   name: string;
-  category?: "panel" | "compute" | "dns" | "paas" | "git" | "notify" | "custom" | string;
+  category?: "panel" | "compute" | "dns" | "paas" | "git" | "notify" | "storage" | "custom" | string;
   description: string;
   default_base_url: string;
   auth_type: "bearer" | "api_key" | "header" | "basic" | "none";
@@ -87,6 +87,22 @@ export interface CloudCapabilityFeature {
   requires_target: boolean;
   target_label: string;
   targets: CloudCapabilityTarget[];
+}
+
+export interface CloudStorageFileItem {
+  id: string;
+  name: string;
+  path: string;
+  size: number;
+  size_label: string;
+  modified: string;
+}
+
+export interface GoogleDriveOAuthConfig {
+  configured: boolean;
+  client_id: string;
+  has_secret: boolean;
+  callback_path: string;
 }
 
 export const cloudApi = {
@@ -190,4 +206,44 @@ export const cloudApi = {
       data?: unknown;
       webhook: CloudWebhookItem;
     }>(`/cloud/webhooks/${id}/test`),
+  listStorageDestinations: () => apiClient.get<CloudConnectionItem[]>("/cloud/storage/destinations"),
+  listStorageFiles: (connId: number, remoteSubpath = "") =>
+    apiClient.get<{ connection: CloudConnectionItem; files: CloudStorageFileItem[] }>(
+      `/cloud/storage/${connId}/files${remoteSubpath ? `?remote_subpath=${encodeURIComponent(remoteSubpath)}` : ""}`
+    ),
+  uploadBackupToStorage: (connId: number, payload: { filename: string; remote_subpath?: string }) =>
+    apiClient.post<{
+      success: boolean;
+      provider: string;
+      connection_name: string;
+      remote_path?: string;
+      size_bytes?: number;
+      latency_ms?: number;
+      message: string;
+    }>(`/cloud/storage/${connId}/upload-backup`, payload, { timeoutMs: 180000 }),
+  pullBackupFromStorage: (connId: number, payload: { remote_id_or_path: string; filename?: string }) =>
+    apiClient.post<{ success: boolean; filename: string; size_bytes: number; message: string }>(
+      `/cloud/storage/${connId}/pull-backup`,
+      payload,
+      { timeoutMs: 180000 }
+    ),
+  getGoogleDriveOAuthConfig: () => apiClient.get<GoogleDriveOAuthConfig>("/cloud/storage/oauth/google_drive/config"),
+  saveGoogleDriveOAuthConfig: (payload: { client_id: string; client_secret?: string }) =>
+    apiClient.put<{ success: boolean; message: string; config: GoogleDriveOAuthConfig }>(
+      "/cloud/storage/oauth/google_drive/config",
+      payload
+    ),
+  startGoogleDriveOAuth: (payload: {
+    redirect_origin: string;
+    client_id?: string;
+    client_secret?: string;
+    connection_name?: string;
+    folder_id?: string;
+    folder_name?: string;
+    conn_id?: number | null;
+  }) =>
+    apiClient.post<{ authorize_url: string; redirect_uri: string; state: string }>(
+      "/cloud/storage/oauth/google_drive/start",
+      payload
+    ),
 };

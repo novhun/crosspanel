@@ -26,6 +26,7 @@ from app.controllers import (
     dns_controller,
     waf_controller,
     ai_controller,
+    cron_controller,
 )
 
 @asynccontextmanager
@@ -46,8 +47,18 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(TunnelService.auto_start_tunnels())
     except Exception:
         pass
+    try:
+        from app.services.cron_service import CronService
+        CronService.start_scheduler()
+    except Exception:
+        pass
     yield
-    # Shutdown logic if any
+    # Shutdown logic
+    try:
+        from app.services.cron_service import CronService
+        await CronService.stop_scheduler()
+    except Exception:
+        pass
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
@@ -131,6 +142,7 @@ app.include_router(cloud_controller.public_cloud_router, prefix=settings.API_PRE
 app.include_router(dns_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(waf_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(ai_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(cron_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 
 @app.get("/")
 async def root():

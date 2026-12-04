@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -19,6 +20,7 @@ from app.models.settings import (
     AnsiblePlaybook,
     CloudConnection,
     CloudWebhook,
+    DatabaseBackup,
     DeployedApp,
     FirewallRule,
     JenkinsConfig,
@@ -28,6 +30,19 @@ from app.models.settings import (
     Website,
 )
 from app.models.user import User
+from app.services.cloud_storage_service import (
+    CloudStorageService,
+    STORAGE_PROVIDER_IDS,
+    STORAGE_PROVIDER_PRESETS,
+    _resolve_google_access_token,
+    _resolve_onedrive_access_token,
+    complete_google_drive_oauth_callback,
+    get_google_drive_oauth_config,
+    is_storage_provider,
+    render_google_oauth_callback_html,
+    save_google_drive_oauth_config,
+    start_google_drive_oauth,
+)
 from app.services.docker_service import DockerService
 from app.services.os_manager.factory import os_manager_factory
 from app.services.task_queue import TaskQueueManager
@@ -461,6 +476,13 @@ def _serialize_conn(row: CloudConnection) -> Dict[str, Any]:
         meta = json.loads(row.meta_json or "{}")
     except Exception:
         meta = {}
+    safe_meta: Dict[str, Any] = {}
+    if isinstance(meta, dict):
+        for k, v in meta.items():
+            if k in ("client_secret", "refresh_token", "access_token") and v:
+                safe_meta[f"has_{k}"] = True
+                continue
+            safe_meta[k] = v
     return {
         "id": row.id,
         "name": row.name,
@@ -474,7 +496,7 @@ def _serialize_conn(row: CloudConnection) -> Dict[str, Any]:
         "status": row.status or "pending",
         "last_message": row.last_message or "",
         "last_checked": row.last_checked.isoformat() if row.last_checked else None,
-        "meta": meta if isinstance(meta, dict) else {},
+        "meta": safe_meta,
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -498,7 +520,14 @@ def _serialize_hook(row: CloudWebhook) -> Dict[str, Any]:
 
 
 def _validate_base_url(url: str, provider: str = "") -> str:
-    cleaned = url.strip().rstrip("/")
+    cleaned = (url or "").strip().rstrip("/")
+    if provider == "ftp_storage":
+        if "://" not in cleaned and cleaned:
+            cleaned = f"ftp://{cleaned}"
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("ftp", "ftps", "sftp", "http", "https") or not parsed.hostname:
+            raise HTTPException(status_code=400, detail="Enter a valid FTP/FTPS/SFTP URL or hostname (e.g. ftp://host:21 or sftp://host:22).")
+        return cleaned
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise HTTPException(status_code=400, detail="Enter a valid HTTP or HTTPS Base URL.")
@@ -566,6 +595,26 @@ async def _cloud_http(
 ) -> Dict[str, Any]:
     url = _join_url(conn.base_url, path)
     headers = _build_headers(conn, extra_headers)
+    prov = (conn.provider or "").strip().lower()
+    if prov in ("google_drive", "onedrive"):
+        try:
+            meta = _parse_conn_meta(conn)
+            fresh_token = (
+                await _resolve_google_access_token(conn, meta)
+                if prov == "google_drive"
+                else await _resolve_onedrive_access_token(conn, meta)
+            )
+            if fresh_token:
+                headers["Authorization"] = f"Bearer {fresh_token}"
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status_code": 401,
+                "latency_ms": 0.0,
+                "url": url,
+                "data": None,
+                "error": str(exc),
+            }
     t0 = time.monotonic()
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
@@ -969,7 +1018,7 @@ async def _execute_local_panel_feature(
 
 @router.get("/providers")
 async def list_cloud_providers() -> List[Dict[str, Any]]:
-    return PROVIDER_PRESETS
+    return [*PROVIDER_PRESETS, *STORAGE_PROVIDER_PRESETS]
 
 
 @router.get("/capabilities")
@@ -1204,7 +1253,10 @@ async def update_cloud_connection(
         row.region = payload.region.strip()
     if payload.meta is not None:
         existing_meta = _parse_conn_meta(row)
-        existing_meta.update(payload.meta)
+        for mk, mv in payload.meta.items():
+            if mk in ("client_secret", "refresh_token", "access_token") and not mv:
+                continue
+            existing_meta[mk] = mv
         row.meta_json = json.dumps(existing_meta)
 
     await db.commit()
@@ -1274,6 +1326,33 @@ async def test_cloud_connection(conn_id: int, db: AsyncSession = Depends(get_db)
     res: Dict[str, Any] = {"ok": False, "status_code": 0, "latency_ms": 0.0, "data": None}
     used_path = ""
     scoped_note = ""
+
+    if is_storage_provider(prov):
+        TaskQueueManager.append_log(task_id, f"Testing backup storage provider '{prov}' ({row.base_url}) ...")
+        res = await CloudStorageService.test_connection(row)
+        row.last_checked = datetime.utcnow()
+        if res.get("ok"):
+            row.status = "connected"
+            row.last_message = str(res.get("message") or f"Connected ({res.get('latency_ms', 0)} ms)")[:250]
+            TaskQueueManager.append_log(task_id, f"Connected successfully: {row.last_message}")
+            TaskQueueManager.complete_task(task_id, success=True, message=row.last_message)
+        else:
+            err_text = str(res.get("error") or res.get("message") or "Storage verification failed")
+            row.status = "error"
+            row.last_message = err_text[:250]
+            TaskQueueManager.append_log(task_id, f"Verification failed: {row.last_message}")
+            TaskQueueManager.complete_task(task_id, success=False, message=row.last_message)
+        await db.commit()
+        await db.refresh(row)
+        return {
+            "success": bool(res.get("ok")),
+            "task_id": task_id,
+            "status_code": int(res.get("status_code") or (200 if res.get("ok") else 500)),
+            "latency_ms": res.get("latency_ms", 0.0),
+            "error": None if res.get("ok") else row.last_message,
+            "preview": res.get("data"),
+            "connection": _serialize_conn(row),
+        }
 
     if prov == "railway":
         res = await _cloud_http(row, "POST", "/", json_body={"query": "{ me { id email } }"})
@@ -1355,6 +1434,21 @@ async def fetch_cloud_resources(conn_id: int, db: AsyncSession = Depends(get_db)
     prov = (row.provider or "custom").lower()
     items: List[Dict[str, Any]] = []
     extra: Dict[str, Any] = {}
+
+    if is_storage_provider(prov):
+        listing = await CloudStorageService.list_files(row)
+        if not listing.get("success"):
+            raise HTTPException(status_code=502, detail=listing.get("message") or "Failed to list remote backup files")
+        for f in listing.get("files", []):
+            items.append({
+                "id": str(f.get("id") or f.get("path") or f.get("name")),
+                "name": str(f.get("name") or "backup"),
+                "kind": f"{prov.replace('_', ' ').upper()} Backup",
+                "status": "stored",
+                "detail": f"{f.get('size_label', '')} · {f.get('modified') or f.get('path', '')}".strip(" ·"),
+                "actions": [],
+            })
+        return {"connection": _serialize_conn(row), "items": items, "extra": {"files": listing.get("files", [])}}
 
     if prov == "crosspanel":
         st_res = await _cloud_http(row, "GET", "/system/status")
@@ -2090,3 +2184,215 @@ async def trigger_cloud_webhook_public(
     except Exception:
         payload = None
     return await _dispatch_webhook(row, db, trigger_meta=payload)
+
+
+# ==============================================================================
+# Cloud Backup Storage Routes (FTP / S3 / R2 / Google Drive / OneDrive / Nextcloud)
+# ==============================================================================
+
+class StorageUploadBackupPayload(BaseModel):
+    filename: str
+    remote_subpath: str = ""
+
+
+class StoragePullBackupPayload(BaseModel):
+    remote_id_or_path: str
+    filename: str = ""
+
+
+@router.get("/storage/destinations")
+async def list_storage_destinations(db: AsyncSession = Depends(get_db)) -> List[Dict[str, Any]]:
+    rows = (
+        await db.execute(
+            select(CloudConnection)
+            .where(CloudConnection.provider.in_(STORAGE_PROVIDER_IDS))
+            .order_by(CloudConnection.id.desc())
+        )
+    ).scalars().all()
+    return [_serialize_conn(r) for r in rows]
+
+
+@router.get("/storage/{conn_id}/files")
+async def list_storage_backup_files(
+    conn_id: int,
+    remote_subpath: str = Query(""),
+    db: AsyncSession = Depends(get_db),
+):
+    row = await db.get(CloudConnection, conn_id)
+    if not row or not is_storage_provider(row.provider):
+        raise HTTPException(status_code=404, detail="Backup storage connection not found")
+    res = await CloudStorageService.list_files(row, remote_subpath=remote_subpath)
+    if not res.get("success"):
+        raise HTTPException(status_code=502, detail=res.get("message") or "Failed to list remote backup files")
+    return {"connection": _serialize_conn(row), "files": res.get("files", [])}
+
+
+@router.post("/storage/{conn_id}/upload-backup")
+async def upload_local_backup_to_storage(
+    conn_id: int,
+    payload: StorageUploadBackupPayload,
+    db: AsyncSession = Depends(get_db),
+):
+    import os
+    from pathlib import Path
+    from app.core.config import settings
+
+    row = await db.get(CloudConnection, conn_id)
+    if not row or not is_storage_provider(row.provider):
+        raise HTTPException(status_code=404, detail="Backup storage connection not found")
+
+    safe_name = os.path.basename((payload.filename or "").strip())
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Backup filename is required")
+
+    candidates = [
+        Path(settings.PROJECTS_DIR) / "backups" / safe_name,
+        Path(settings.DATA_DIR) / "cron" / "backups" / safe_name,
+    ]
+    rec = (await db.execute(select(DatabaseBackup).where(DatabaseBackup.filename == safe_name))).scalar_one_or_none()
+    if rec and rec.file_path:
+        candidates.insert(0, Path(rec.file_path))
+
+    local_file = next((p for p in candidates if p.is_file()), None)
+    if not local_file:
+        raise HTTPException(status_code=404, detail=f"Local backup snapshot '{safe_name}' not found")
+
+    res = await CloudStorageService.upload_file(row, local_file, remote_subpath=payload.remote_subpath)
+    if not res.get("success"):
+        raise HTTPException(status_code=502, detail=res.get("message") or "Cloud backup upload failed")
+
+    if rec:
+        note_tag = f"Uploaded to {row.name} ({res.get('remote_path', '')})"
+        rec.notes = f"{rec.notes} · {note_tag}"[:255] if rec.notes else note_tag[:255]
+        await db.commit()
+
+    return res
+
+
+@router.post("/storage/{conn_id}/pull-backup")
+async def pull_remote_backup_to_local(
+    conn_id: int,
+    payload: StoragePullBackupPayload,
+    db: AsyncSession = Depends(get_db),
+):
+    import os
+    from pathlib import Path
+    from app.core.config import settings
+
+    row = await db.get(CloudConnection, conn_id)
+    if not row or not is_storage_provider(row.provider):
+        raise HTTPException(status_code=404, detail="Backup storage connection not found")
+
+    remote_ref = (payload.remote_id_or_path or "").strip()
+    if not remote_ref:
+        raise HTTPException(status_code=400, detail="Remote file ID or path is required")
+
+    safe_name = os.path.basename((payload.filename or remote_ref).strip()) or f"cloud_backup_{int(time.time())}.sql"
+    backup_dir = Path(settings.PROJECTS_DIR) / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    local_dest = backup_dir / safe_name
+
+    res = await CloudStorageService.download_file(row, remote_ref, local_dest)
+    if not res.get("success") or not local_dest.is_file():
+        raise HTTPException(status_code=502, detail=res.get("message") or "Failed to download remote backup")
+
+    size_bytes = local_dest.stat().st_size
+    db_type = "sqlite" if safe_name.endswith((".db", ".sqlite", ".sqlite3")) else ("archive" if safe_name.endswith((".tar.gz", ".zip")) else "sql")
+    db_name = safe_name.split("-")[0].split("_")[0] or "cloud"
+    existing = (await db.execute(select(DatabaseBackup).where(DatabaseBackup.filename == safe_name))).scalar_one_or_none()
+    if existing:
+        existing.file_size = size_bytes
+        existing.file_path = str(local_dest)
+        existing.notes = f"Pulled from {row.name} ({row.provider})"
+    else:
+        db.add(
+            DatabaseBackup(
+                filename=safe_name,
+                database_type=db_type,
+                database_name=db_name,
+                file_size=size_bytes,
+                file_path=str(local_dest),
+                notes=f"Pulled from {row.name} ({row.provider})",
+            )
+        )
+    await db.commit()
+    return {
+        "success": True,
+        "filename": safe_name,
+        "size_bytes": size_bytes,
+        "message": f"Pulled '{safe_name}' from {row.name} into local /backups.",
+    }
+
+
+# ==============================================================================
+# Google Drive OAuth 2.0 Interactive Login Routes
+# ==============================================================================
+
+class GoogleDriveOAuthConfigPayload(BaseModel):
+    client_id: str
+    client_secret: str = ""
+
+
+class GoogleDriveOAuthStartPayload(BaseModel):
+    redirect_origin: str = "http://localhost:5173"
+    client_id: str = ""
+    client_secret: str = ""
+    connection_name: str = ""
+    folder_id: str = ""
+    folder_name: str = "CrossPanelBackups"
+    conn_id: Optional[int] = None
+
+
+@router.get("/storage/oauth/google_drive/config")
+async def get_google_oauth_settings(db: AsyncSession = Depends(get_db)):
+    return await get_google_drive_oauth_config(db, include_secret=False)
+
+
+@router.put("/storage/oauth/google_drive/config")
+async def update_google_oauth_settings(
+    payload: GoogleDriveOAuthConfigPayload,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    if not payload.client_id.strip():
+        raise HTTPException(status_code=400, detail="Google OAuth Client ID is required.")
+    cfg = await save_google_drive_oauth_config(db, payload.client_id, payload.client_secret)
+    return {"success": True, "message": "Saved Google Drive OAuth credentials.", "config": cfg}
+
+
+@router.post("/storage/oauth/google_drive/start")
+async def start_google_oauth_login(
+    payload: GoogleDriveOAuthStartPayload,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await start_google_drive_oauth(
+            db,
+            redirect_origin=payload.redirect_origin,
+            client_id=payload.client_id,
+            client_secret=payload.client_secret,
+            connection_name=payload.connection_name,
+            folder_id=payload.folder_id,
+            folder_name=payload.folder_name,
+            conn_id=payload.conn_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@public_cloud_router.get("/storage/oauth/callback/google_drive", response_class=HTMLResponse)
+async def google_drive_oauth_callback(
+    state: str = Query(""),
+    code: str = Query(""),
+    error: Optional[str] = Query(None),
+    error_description: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await complete_google_drive_oauth_callback(
+        db,
+        state=state,
+        code=code,
+        oauth_error=error_description or error if error else None,
+    )
+    return HTMLResponse(render_google_oauth_callback_html(result))

@@ -120,8 +120,18 @@ export const databaseApi = {
   delete: (name: string) =>
     apiClient.delete<{ success: boolean; message: string }>(`/database/${encodeURIComponent(name)}`),
 
-  backup: (name: string) =>
-    apiClient.post<{ success: boolean; message: string; backup?: any }>(`/database/${encodeURIComponent(name)}/backup`),
+  backup: (name: string, options?: { storage_connection_id?: number; remote_path?: string }) => {
+    const qs = new URLSearchParams();
+    if (options?.storage_connection_id) qs.set("storage_connection_id", String(options.storage_connection_id));
+    if (options?.remote_path) qs.set("remote_path", options.remote_path);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiClient.post<{
+      success: boolean;
+      message: string;
+      backup?: any;
+      cloud_upload?: { success: boolean; message: string; remote_path?: string } | null;
+    }>(`/database/${encodeURIComponent(name)}/backup${suffix}`, undefined, { timeoutMs: 180000 });
+  },
 
   getBackups: () => apiClient.get<DatabaseBackupRecord[]>("/database/backups"),
 

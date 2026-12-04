@@ -139,6 +139,13 @@ export const apiClient = {
       ...options,
     }),
 
+  patch: <T>(endpoint: string, body?: unknown, options?: RequestOptions) =>
+    request<T>(endpoint, {
+      method: "PATCH",
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...options,
+    }),
+
   delete: <T>(endpoint: string, options?: RequestOptions) =>
     request<T>(endpoint, { method: "DELETE", ...options }),
 };

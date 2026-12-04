@@ -124,6 +124,11 @@ const CLOUD_BRAND_MAP: Record<string, { slug: string; color: string; domain: str
   ghost: { slug: "ghost", color: "15171A", domain: "ghost.org" },
   supervisor: { slug: "supervisord", color: "38BDF8", domain: "supervisord.org" },
   helm: { slug: "helm", color: "277A9F", domain: "helm.sh" },
+  ftp_storage: { slug: "filezilla", color: "BF0000", domain: "filezilla-project.org" },
+  s3_r2: { slug: "amazons3", color: "569A31", domain: "aws.amazon.com" },
+  google_drive: { slug: "googledrive", color: "4285F4", domain: "drive.google.com" },
+  onedrive: { slug: "microsoftonedrive", color: "0078D4", domain: "onedrive.live.com" },
+  nextcloud: { slug: "nextcloud", color: "0082C9", domain: "nextcloud.com" },
 };
 
 interface SkillIconProps {

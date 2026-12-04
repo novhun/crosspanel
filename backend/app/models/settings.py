@@ -182,15 +182,85 @@ class CronTask(Base):
     __tablename__ = "cron_tasks"
 
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(100), nullable=False)
-    schedule = Column(String(50), nullable=False) # e.g. "*/5 * * * *", "daily", "hourly"
+    name = Column(String(120), nullable=False)
+    schedule = Column(String(120), nullable=False) # e.g. "*/5 * * * *", "30 1 * * *"
     command = Column(Text, nullable=False)
-    category = Column(String(50), default="maintenance") # backup, maintenance, cleanup, custom
+    category = Column(String(50), default="maintenance") # backup, maintenance, cleanup, webhook, custom
     enabled = Column(Boolean, default=True)
     last_run = Column(DateTime, nullable=True)
-    last_status = Column(String(50), default="READY") # READY, SUCCESS, FAILED
+    last_status = Column(String(50), default="READY") # READY, RUNNING, SUCCESS, FAILED, TIMEOUT
     last_output = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Extended cross-OS scheduling & execution metadata
+    task_type = Column(String(50), default="Shell Script") # Shell Script, URL Request, Backup Directory, Backup Database, Log Cleanup, Custom Cron
+    cycle = Column(String(30), default="Daily") # Every Minute, Hourly, Daily, Weekly, Monthly, Custom
+    times_json = Column(Text, default='["01:30"]')
+    day = Column(String(20), default="1")
+    cron_expression = Column(String(255), default="")
+    exec_user = Column(String(100), default="")
+    timezone = Column(String(80), default="UTC")
+    shell = Column(String(40), default="auto") # auto, sh, bash, zsh, powershell, cmd, python
+    working_dir = Column(String(255), default="")
+    timeout_seconds = Column(Integer, default=300)
+    max_retries = Column(Integer, default=0)
+    sync_os = Column(Boolean, default=False)
+    os_sync_backend = Column(String(40), default="") # crontab, launchd, schtasks, ""
+    os_sync_ref = Column(String(255), default="")
+    os_sync_status = Column(String(40), default="panel_only") # panel_only, synced, error
+    os_sync_error = Column(Text, default="")
+    target_url = Column(String(500), default="")
+    http_method = Column(String(16), default="GET")
+    http_headers_json = Column(Text, default="{}")
+    http_body = Column(Text, default="")
+    target_path = Column(String(500), default="")
+    backup_dest = Column(String(500), default="")
+    backup_storage_id = Column(Integer, nullable=True)
+    backup_remote_path = Column(String(255), default="")
+    retention_count = Column(Integer, default=7)
+    run_count = Column(Integer, default=0)
+    last_duration_ms = Column(Integer, default=0)
+    last_exit_code = Column(Integer, nullable=True)
+    next_run = Column(DateTime, nullable=True)
+    notify_chatops = Column(Boolean, default=False)
+    notify_on = Column(String(30), default="failure") # never, failure, success, always
+    notify_channels_json = Column(Text, default="[]") # JSON list of ChatOps channel IDs ([] = all enabled)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class CronExecutionLog(Base):
+    __tablename__ = "cron_execution_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(Integer, index=True, nullable=False)
+    task_name = Column(String(120), nullable=False)
+    trigger = Column(String(30), default="manual") # manual, scheduler, os_native
+    status = Column(String(30), default="SUCCESS") # RUNNING, SUCCESS, FAILED, TIMEOUT
+    exit_code = Column(Integer, nullable=True)
+    duration_ms = Column(Integer, default=0)
+    os_platform = Column(String(30), default="")
+    shell_used = Column(String(40), default="")
+    command_preview = Column(Text, default="")
+    output = Column(Text, default="")
+    chatops_sent = Column(Boolean, default=False)
+    chatops_result = Column(String(255), default="")
+    started_at = Column(DateTime, default=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)
+
+
+class CronScript(Base):
+    __tablename__ = "cron_scripts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(120), nullable=False)
+    description = Column(String(255), default="")
+    content = Column(Text, nullable=False)
+    shell = Column(String(40), default="auto")
+    os_compat = Column(String(40), default="all") # all, unix, linux, mac, windows
+    category = Column(String(50), default="maintenance")
+    enabled = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 class SSLCertificate(Base):
     __tablename__ = "ssl_certificates"

@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1331,7 +1331,16 @@ async def test_database_connection(req: TestConnectionRequest):
 
 
 @router.post("/{db_name}/backup")
-async def create_database_backup(db_name: str, db: AsyncSession = Depends(get_db)):
+async def create_database_backup(
+    db_name: str,
+    storage_connection_id: Optional[int] = Query(None),
+    remote_path: str = Query(""),
+    db: AsyncSession = Depends(get_db),
+):
+    from pathlib import Path
+    from app.models.settings import CloudConnection
+    from app.services.cloud_storage_service import CloudStorageService, is_storage_provider
+
     result = await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == db_name))
     target = result.scalar_one_or_none()
     engine = target.engine if target else "MariaDB"
@@ -1372,20 +1381,36 @@ async def create_database_backup(db_name: str, db: AsyncSession = Depends(get_db
 
     file_bytes = os.path.getsize(filepath)
     size_kb = max(1.0, round(file_bytes / 1024.0, 2))
+    notes = "Real database dump" if dump_text else "Metadata snapshot"
+    cloud_upload: Optional[Dict[str, Any]] = None
+
+    if storage_connection_id is not None:
+        conn_row = await db.get(CloudConnection, storage_connection_id)
+        if conn_row and is_storage_provider(conn_row.provider):
+            cloud_upload = await CloudStorageService.upload_file(conn_row, Path(filepath), remote_subpath=remote_path)
+            if cloud_upload.get("success"):
+                notes = f"{notes} · Uploaded to {conn_row.name} ({cloud_upload.get('remote_path', '')})"[:255]
+            else:
+                notes = f"{notes} · Cloud upload error: {cloud_upload.get('message', '')}"[:255]
+
     backup_rec = DatabaseBackup(
         database_name=db_name,
         filename=filename,
         database_type=engine.lower(),
         file_size=file_bytes,
         file_path=filepath,
-        notes="Real database dump" if dump_text else "Metadata snapshot",
+        notes=notes,
     )
     db.add(backup_rec)
     await db.commit()
+    msg = f"Snapshot '{filename}' created ({size_kb} KB)."
+    if cloud_upload:
+        msg += f" {cloud_upload.get('message', '')}"
     return {
         "success": True,
-        "message": f"Snapshot '{filename}' created ({size_kb} KB).",
-        "backup": {"filename": filename, "engine": engine, "size": f"{size_kb} KB", "time": ts},
+        "message": msg,
+        "backup": {"filename": filename, "engine": engine, "size": f"{size_kb} KB", "time": ts, "notes": notes},
+        "cloud_upload": cloud_upload,
     }
 
 
