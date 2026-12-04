@@ -28,7 +28,7 @@ class TaskQueueManager:
     _tasks: Dict[str, Dict[str, Any]] = {}
     _executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="crosspanel-queue")
     _max_tasks = 150
-    _max_logs_per_task = 500
+    _max_logs_per_task = 3000
 
     @classmethod
     def resolve_queue(cls, category: str, queue: Optional[str] = None) -> str:
@@ -67,6 +67,7 @@ class TaskQueueManager:
                 "started_at": now,
                 "finished_at": None,
                 "logs": [f"[{ts}] [{q_name}] {initial_status.capitalize()}: {title}"],
+                "log_total": 1,
             }
         return task_id
 
@@ -142,8 +143,31 @@ class TaskQueueManager:
                 clean = part.rstrip()
                 if clean:
                     task["logs"].append(f"[{ts}] {clean}")
+                    task["log_total"] = int(task.get("log_total", len(task["logs"]) - 1)) + 1
             if len(task["logs"]) > cls._max_logs_per_task:
                 task["logs"] = task["logs"][-cls._max_logs_per_task:]
+
+    @classmethod
+    def get_logs_since(cls, task_id: str, offset: int = 0) -> Optional[Dict[str, Any]]:
+        """Return log lines appended after `offset` (monotonic line counter), for live streaming."""
+        with cls._lock:
+            task = cls._tasks.get(task_id)
+            if not task:
+                return None
+            logs = task["logs"]
+            total = int(task.get("log_total", len(logs)))
+            base = total - len(logs)
+            start = max(int(offset or 0) - base, 0)
+            return {
+                "id": task_id,
+                "title": task.get("title", ""),
+                "status": task.get("status", "running"),
+                "started_at": task.get("started_at"),
+                "finished_at": task.get("finished_at"),
+                "lines": list(logs[start:]),
+                "offset": total,
+                "truncated": int(offset or 0) < base,
+            }
 
     @classmethod
     def set_progress(cls, task_id: str, progress: Optional[int]) -> None:
@@ -166,6 +190,7 @@ class TaskQueueManager:
                 task["progress"] = 100
             if message:
                 task["logs"].append(f"[{ts}] {'[DONE]' if success else '[FAILED]'} {message}")
+                task["log_total"] = int(task.get("log_total", len(task["logs"]) - 1)) + 1
 
     @classmethod
     def list_tasks(cls, queue: Optional[str] = None) -> Dict[str, Any]:

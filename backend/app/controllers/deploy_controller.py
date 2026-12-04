@@ -758,23 +758,105 @@ def _infer_start_command(
     return ""
 
 
+class _LiveLog(list):
+    """List of build log lines that mirrors every appended line into the task queue in real time."""
+
+    def __init__(self, task_id: str, initial: Optional[List[str]] = None):
+        super().__init__()
+        self.task_id = task_id
+        for ln in initial or []:
+            self.append(ln)
+
+    def append(self, line: Any) -> None:  # type: ignore[override]
+        text = str(line if line is not None else "")
+        super().append(text)
+        if self.task_id and text.strip():
+            TaskQueueManager.append_log(self.task_id, text)
+
+    def extend(self, lines: Any) -> None:  # type: ignore[override]
+        for ln in lines:
+            self.append(ln)
+
+
+# app_id -> task_id of the deployment currently building (for live log re-attach in the UI)
+_ACTIVE_DEPLOY_TASKS: Dict[int, str] = {}
+# Strong references so background build coroutines are not garbage-collected mid-flight
+_BACKGROUND_BUILDS: set = set()
+
+
+def _active_task_for(app_id: Optional[int]) -> Optional[str]:
+    if not app_id:
+        return None
+    tid = _ACTIVE_DEPLOY_TASKS.get(int(app_id))
+    if not tid:
+        return None
+    task = TaskQueueManager.get_logs_since(tid, 10 ** 9)
+    if not task or task["status"] not in ("running", "queued"):
+        _ACTIVE_DEPLOY_TASKS.pop(int(app_id), None)
+        return None
+    return tid
+
+
 async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_lines: List[str], label: str, timeout: float = 180.0) -> bool:
+    """Run a build step and stream stdout/stderr line-by-line into the live build log."""
     if not cmd or not cmd.strip():
         return True
     log_lines.append(f"[{label}] $ {cmd}")
     proc_env = _build_runtime_env(env_vars)
+    proc_env.setdefault("CI", "true")
+    proc_env.setdefault("FORCE_COLOR", "0")
+    proc_env.setdefault("PYTHONUNBUFFERED", "1")
     shell_cmd = ["cmd", "/c", cmd] if os.name == "nt" else ["/bin/sh", "-c", cmd]
     try:
-        res = await PackageManagerService.run_exec(shell_cmd, cwd=cwd, env=proc_env, timeout=timeout)
-    except TypeError:
-        res = await PackageManagerService.run_exec(shell_cmd, cwd=cwd, timeout=timeout)
-    if res.get("stdout"):
-        log_lines.extend(res["stdout"].splitlines()[-60:])
-    if res.get("stderr"):
-        log_lines.extend(res["stderr"].splitlines()[-60:])
-    if not res.get("success"):
-        log_lines.append(f"[{label}] FAILED (exit error)")
+        proc = await asyncio.create_subprocess_exec(
+            *shell_cmd,
+            cwd=cwd,
+            env=proc_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except FileNotFoundError as exc:
+        log_lines.append(f"[{label}] FAILED: command not found ({exc})")
         return False
+    except Exception as exc:
+        log_lines.append(f"[{label}] FAILED: {exc}")
+        return False
+
+    ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+    async def _pump() -> None:
+        assert proc.stdout is not None
+        pending = b""
+        while True:
+            chunk = await proc.stdout.read(4096)
+            if not chunk:
+                break
+            pending += chunk
+            # Treat both \n and \r (progress bars) as line breaks
+            parts = re.split(rb"\r\n|\n|\r", pending)
+            pending = parts.pop() if parts else b""
+            for raw in parts:
+                txt = ansi_re.sub("", raw.decode("utf-8", errors="replace")).rstrip()
+                if txt:
+                    log_lines.append(txt)
+        if pending.strip():
+            log_lines.append(ansi_re.sub("", pending.decode("utf-8", errors="replace")).rstrip())
+
+    try:
+        await asyncio.wait_for(_pump(), timeout=timeout)
+        rc = await asyncio.wait_for(proc.wait(), timeout=10.0)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        log_lines.append(f"[{label}] FAILED: timed out after {int(timeout)}s")
+        return False
+
+    if rc != 0:
+        log_lines.append(f"[{label}] FAILED (exit code {rc})")
+        return False
+    log_lines.append(f"[{label}] ✓ completed")
     return True
 
 
