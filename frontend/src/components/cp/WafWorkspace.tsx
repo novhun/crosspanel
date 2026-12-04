@@ -1,64 +1,1193 @@
-import { useState } from "react";
-import { ShieldCheck, Globe, Activity, Download, Settings2, Server, Crosshair } from "lucide-react";
-import { LineChart, Line, ResponsiveContainer, CartesianGrid, XAxis, YAxis } from "recharts";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  Ban,
+  Code2,
+  Copy,
+  Download,
+  FlaskConical,
+  Globe,
+  Plus,
+  RefreshCw,
+  ScanSearch,
+  Search,
+  Server,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { toast } from "sonner";
+import {
+  wafApi,
+  type WafConfig,
+  type WafCustomRule,
+  type WafEventItem,
+  type WafIpRule,
+  type WafNginxStatus,
+  type WafOverviewResponse,
+  type WafTestResult,
+} from "@/api/waf.api";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { PageHeader, Pill, Table, inputCls } from "@/components/cp/ui";
-import { DemoEditor } from "@/components/cp/DemoEditor";
-import { attacks, supportsWaf, traffic, wafSites, wafTabs } from "@/components/cp/waf-data";
+import { PageHeader, Panel, Pill, Table, inputCls } from "@/components/cp/ui";
+import { WafAttackMap } from "@/components/cp/WafAttackMap";
+import { supportsWaf, wafTabs } from "@/components/cp/waf-data";
+import { useCrossPanelSync } from "@/lib/sync";
 
-const isTestMode = import.meta.env.MODE === "test";
+const PROTECTIONS = [
+  "Defend against CC attacks",
+  "Keyword blocking",
+  "Block malicious scans",
+  "SQL injection protection",
+  "XSS protection",
+];
 
-function TrafficChart() {
-  return <div className="h-64 min-w-0" role="img" aria-label="Allowed and blocked requests by hour"><ResponsiveContainer width="100%" height="100%"><LineChart data={isTestMode ? traffic : []}><CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="hour" tick={{ fill: "var(--muted-foreground)", fontSize: 10 }} minTickGap={32} /><YAxis tick={{ fill: "var(--muted-foreground)", fontSize: 10 }} width={40} /><Line dataKey="allowed" stroke="var(--chart-1)" dot={false} strokeWidth={2} isAnimationActive={false} /><Line dataKey="blocked" stroke="var(--chart-5)" dot={false} strokeWidth={2} isAnimationActive={false} /></LineChart></ResponsiveContainer></div>;
+const REGION_OPTIONS = [
+  "North America",
+  "Europe",
+  "Asia-Pacific",
+  "Local Network",
+  "Other",
+];
+
+const DEFAULT_CONFIG: WafConfig = {
+  enabled: true,
+  mode: "Block",
+  cc_limit: 120,
+  block_duration: 600,
+  features: Object.fromEntries(PROTECTIONS.map((name) => [name, true])),
+  blocked_regions: [],
+  site_states: {},
+};
+
+function TrafficChart({ data }: { data: Array<{ hour: string; allowed: number; blocked: number }> }) {
+  return (
+    <div className="h-64 min-w-0" role="img" aria-label="Allowed and blocked requests by hour">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={data}>
+          <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+          <XAxis dataKey="hour" tick={{ fill: "var(--muted-foreground)", fontSize: 10 }} minTickGap={24} />
+          <YAxis tick={{ fill: "var(--muted-foreground)", fontSize: 10 }} width={44} />
+          <Tooltip
+            contentStyle={{
+              backgroundColor: "var(--card)",
+              borderColor: "var(--border)",
+              borderRadius: "8px",
+              fontSize: "12px",
+            }}
+          />
+          <Line dataKey="allowed" name="Allowed" stroke="var(--chart-1)" dot={false} strokeWidth={2} isAnimationActive={false} />
+          <Line dataKey="blocked" name="Blocked" stroke="var(--chart-5)" dot={false} strokeWidth={2} isAnimationActive={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
 }
-const protections = ["Defend against CC attacks", "Keyword blocking", "Block malicious scans", "SQL injection protection", "XSS protection"];
-const regions = [{ name: "United States", count: 340 }, { name: "Germany", count: 218 }, { name: "Singapore", count: 156 }, { name: "Other", count: 84 }];
 
 export function WafWorkspace() {
-  const [tab, setTab] = useState<typeof wafTabs[number]>("Overview");
-  const [intro, setIntro] = useState(false);
-  const [enabled, setEnabled] = useState(true);
-  const [siteStates, setSiteStates] = useState<Record<string, boolean>>({ "app.crosspanel.dev": true, "blog.crosspanel.dev": true });
-  const [features, setFeatures] = useState<Record<string, boolean>>(Object.fromEntries(protections.map(name => [name, true])));
-  const [blockedRegions, setBlockedRegions] = useState<string[]>([]);
-  const [eventType, setEventType] = useState("All");
-  const [mode, setMode] = useState("Block");
-  const [limit, setLimit] = useState("120");
-  const [duration, setDuration] = useState("600");
-  const [range, setRange] = useState("Today");
-  const [event, setEvent] = useState<typeof attacks[number]>();
-  const activeAttacks = isTestMode ? attacks : [];
-  const activeSites = isTestMode ? wafSites : [];
-  const activeRegions = isTestMode ? regions : [];
-  const preview = () => toast("WAF settings saved");
-  const eventRows = activeAttacks.filter(item => eventType === "All" || item.type === eventType).map(item => [item.time, <span className="font-mono">{item.ip}</span>, <span className="break-all">{item.site}</span>, item.type, <Pill tone="danger">{item.action}</Pill>, <Button variant="ghost" size="sm" onClick={() => setEvent(item)}>Details</Button>]);
-  function exportReport() {
-    const url = URL.createObjectURL(new Blob([activeAttacks.map(item => `${item.time} ${item.ip} ${item.site} ${item.type} ${item.action}`).join("\n")], { type: "text/plain" }));
-    const anchor = document.createElement("a"); anchor.href = url; anchor.download = "crosspanel-waf-report.txt"; anchor.click(); URL.revokeObjectURL(url);
-  }
-  return <>
-    <PageHeader title="WAF" desc="Web Application Firewall · Nginx only" action={<Button variant="outline" onClick={() => setIntro(true)}>Function Introduction</Button>} />
-    <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-y border-border py-4"><div className="flex items-center gap-3"><ShieldCheck className="h-5 w-5 text-success" /><span className="text-sm font-semibold">Protection status</span><Pill tone={enabled ? "success" : "muted"}>{enabled ? "Enabled" : "Disabled"}</Pill></div><Switch aria-label="Enable WAF" checked={enabled} onCheckedChange={setEnabled} /></div>
-    <div className="mb-6 flex flex-wrap gap-2" role="tablist" aria-label="WAF views">{wafTabs.map(name => <Button key={name} role="tab" aria-selected={tab === name} variant={tab === name ? "default" : "outline"} size="sm" onClick={() => setTab(name)}>{name}</Button>)}</div>
+  const [tab, setTab] = useState<(typeof wafTabs)[number]>("Overview");
+  const [overview, setOverview] = useState<WafOverviewResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const [saving, setSaving] = useState(false);
 
-    {tab === "Overview" && <>
-      <div className="mb-6 grid grid-cols-2 gap-4 xl:grid-cols-4">{[{ label: "Requests today", value: isTestMode ? "30,780" : "0", color: "text-cyan" }, { label: "Blocked requests", value: isTestMode ? "798" : "0", color: "text-destructive" }, { label: "Nginx websites", value: String(activeSites.length), color: "text-success" }, { label: "Block rate", value: isTestMode ? "2.59%" : "0%", color: "text-warning" }].map(item => <article key={item.label} className="rounded-lg border border-border bg-card p-4"><p className="mb-2 text-xs text-muted-foreground">{item.label}</p><p className={`font-mono text-2xl font-semibold ${item.color}`}>{item.value}</p></article>)}</div>
-      <div className="grid gap-6 xl:grid-cols-[2fr_1fr]"><section className="min-w-0"><h2 className="mb-4 flex items-center gap-2 text-base font-semibold"><Activity className="h-4 w-4 text-cyan" />Request Traffic</h2><TrafficChart /><div className="mt-2 flex gap-4 text-xs"><span className="text-chart-1">● Allowed</span><span className="text-chart-5">● Blocked</span></div></section><section><h2 className="mb-4 text-base font-semibold">Protection Modules</h2><div className="divide-y divide-border">{protections.map(name => <div key={name} className="flex items-center justify-between gap-3 py-3"><span className="text-sm">{name}</span><Switch aria-label={name} checked={features[name] ?? false} onCheckedChange={value => setFeatures(current => ({ ...current, [name]: value }))} /></div>)}</div></section></div>
-      <h2 className="mb-3 mt-7 text-base font-semibold">Recent Attacks</h2>{eventRows.length > 0 ? <Table head={["Time", "IP", "Website", "Type", "Action", ""]} rows={eventRows} /> : <p className="py-8 text-center text-sm text-muted-foreground">No attack events recorded.</p>}
-    </>}
-    {tab === "Website" && <div className="space-y-3">{activeSites.map(site => <article key={site.name} className="rounded-lg border border-border bg-card p-5"><div className="flex flex-wrap items-center gap-3"><Globe className="h-5 w-5 text-cyan" /><h2 className="min-w-0 flex-1 break-all text-sm font-semibold">{site.name}</h2><Pill tone={supportsWaf(site.server) ? "primary" : "warning"}>{site.server}</Pill><Switch aria-label={`Protect ${site.name}`} disabled={!supportsWaf(site.server)} checked={!!siteStates[site.name]} onCheckedChange={value => setSiteStates(current => ({ ...current, [site.name]: value }))} /></div><div className="mt-4 flex flex-wrap gap-5 text-xs text-muted-foreground"><span>{site.requests.toLocaleString()} requests</span><span>{site.blocked} blocks</span><span>{supportsWaf(site.server) ? (siteStates[site.name] ? "Protection enabled" : "Protection disabled") : "Unsupported · Only supports Nginx"}</span></div></article>)}{activeSites.length === 0 && <p className="py-12 text-center text-sm text-muted-foreground">No Nginx websites configured for WAF.</p>}</div>}
-    {tab === "Blockade" && <><div className="mb-4 flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">Blocked Requests</h2><select aria-label="Attack type" className={`${inputCls} w-auto`} value={eventType} onChange={e => setEventType(e.target.value)}>{["All", ...attacks.map(item => item.type)].map(type => <option key={type}>{type}</option>)}</select></div><Table head={["Time", "IP", "Website", "Type", "Action", ""]} rows={eventRows} /></>}
-    <div hidden={tab !== "Black/White List"}><DemoEditor title="Black/White List" description="IP and network access entries" singular="Entry" fields={[{ key: "address", label: "IP / CIDR", placeholder: "203.0.113.0/24" }, { key: "list", label: "List", options: ["Blacklist", "Whitelist"] }, { key: "note", label: "Note" }]} initialRows={[{ id: 1, enabled: true, values: { address: "203.0.113.24", list: "Blacklist", note: "Repeated sample CC requests" } }, { id: 2, enabled: true, values: { address: "192.0.2.10", list: "Whitelist", note: "Sample office IP" } }]} details={row => <><div className="flex flex-wrap gap-2"><strong className="break-all font-mono text-sm">{row.values["address"]}</strong><Pill tone={row.values["list"] === "Whitelist" ? "success" : "danger"}>{row.values["list"]}</Pill></div><p className="mt-2 break-words text-xs text-muted-foreground">{row.values["note"]}</p></>} /></div>
-    {tab === "Region" && <><PageHeader title="Region" desc="Geographic access · Preview policy" /><div className="divide-y divide-border">{["United States", "Germany", "Singapore", "Cambodia", "China", "United Kingdom", "France", "Australia"].map(region => <div key={region} className="flex items-center justify-between py-4"><span className="text-sm">{region}</span><label className="flex items-center gap-3 text-xs text-muted-foreground">Block<Switch aria-label={`Block ${region}`} checked={blockedRegions.includes(region)} onCheckedChange={value => setBlockedRegions(current => value ? [...current, region] : current.filter(name => name !== region))} /></label></div>)}</div><Button className="mt-4" onClick={preview}>Save Region Preview</Button></>}
-    {tab === "Traffic" && <><PageHeader title="Traffic" desc="Sample request volume · 24 hours" /><TrafficChart /><div className="mt-4 flex flex-wrap gap-5 text-sm"><span className="text-cyan">Allowed: 29,982</span><span className="text-destructive">Blocked: 798</span><span className="text-muted-foreground">Total: 30,780 requests</span></div></>}
-    <div hidden={tab !== "Custom Rules"}><DemoEditor title="Custom Rules" description="Request matching & keyword blocking" singular="Rule" fields={[{ key: "name", label: "Rule name" }, { key: "field", label: "Request field", options: ["URL", "User-Agent", "Body", "Header"] }, { key: "operator", label: "Match", options: ["Contains", "Equals", "Regex"] }, { key: "value", label: "Keyword / pattern" }, { key: "action", label: "Action", options: ["Block", "Challenge", "Log only"] }]} initialRows={[{ id: 1, enabled: true, values: { name: "Sensitive files", field: "URL", operator: "Contains", value: ".env", action: "Block" } }, { id: 2, enabled: true, values: { name: "Scanner keyword", field: "User-Agent", operator: "Contains", value: "sqlmap", action: "Block" } }]} details={row => <><h3 className="break-words text-sm font-semibold">{row.values["name"]}</h3><p className="mt-2 break-all font-mono text-xs text-muted-foreground">{row.values["field"]} {row.values["operator"]} {row.values["value"]} → {row.values["action"]}</p></>} /></div>
-    {tab === "Attack Map" && <><PageHeader title="Attack Map" desc="Sample attack origins · Not live geolocation" /><div className="grid gap-6 lg:grid-cols-2"><div className="relative flex min-h-72 flex-col items-center justify-center gap-4 border-y border-border"><Globe className="h-40 w-40 text-cyan" strokeWidth={0.7} /><Crosshair className="absolute h-56 w-56 text-destructive/60" strokeWidth={0.5} /><span className="text-sm font-semibold">798 sample blocked requests</span><Pill tone="muted">Global origins · Demo</Pill></div><div><h2 className="mb-3 text-base font-semibold">Attack Origins</h2>{regions.map(region => <div key={region.name} className="border-b border-border py-4"><div className="mb-2 flex justify-between text-sm"><span>{region.name}</span><span className="font-mono text-destructive">{region.count}</span></div><progress className="h-1.5 w-full [&::-webkit-progress-bar]:bg-secondary [&::-webkit-progress-value]:bg-destructive [&::-moz-progress-bar]:bg-destructive" value={region.count} max={798} aria-label={`${region.name} attack share`} /></div>)}</div></div></>}
-    {tab === "Report" && <><PageHeader title="Report" desc="Sample security summary" action={<Button variant="outline" onClick={exportReport}><Download />Export Demo Report</Button>} /><label className="mb-5 block max-w-xs space-y-2 text-sm"><span>Period</span><select className={inputCls} value={range} onChange={e => setRange(e.target.value)}>{["Today", "Last 7 days", "Last 30 days"].map(value => <option key={value}>{value}</option>)}</select></label><p className="mb-5 text-sm text-muted-foreground">{range} · Demo summary · {range === "Today" ? "798" : range === "Last 7 days" ? "5,586" : "23,940"} sample blocks</p><Table head={["Attack type", "Today", "Action"]} rows={[["CC attacks", "312", "Rate limited"], ["Malicious scans", "218", "Blocked"], ["SQL injection", "156", "Blocked"], ["Keyword matches", "112", "Blocked"]]} /></>}
-    {tab === "Global" && <><PageHeader title="Global" desc="Nginx protection defaults · Demo configuration" /><form className="max-w-xl space-y-5" onSubmit={e => { e.preventDefault(); preview(); }}><label className="block space-y-2 text-sm"><span>Protection mode</span><select className={inputCls} value={mode} onChange={e => setMode(e.target.value)}>{["Block", "Monitor only", "Challenge"].map(value => <option key={value}>{value}</option>)}</select></label><label className="block space-y-2 text-sm"><span>CC requests per minute / IP</span><input className={inputCls} type="number" min="1" required value={limit} onChange={e => setLimit(e.target.value)} /></label><label className="block space-y-2 text-sm"><span>Block duration (seconds)</span><input className={inputCls} type="number" min="1" required value={duration} onChange={e => setDuration(e.target.value)} /></label>{protections.map(name => <label key={name} className="flex items-center justify-between gap-3 text-sm">{name}<Switch checked={features[name] ?? false} onCheckedChange={value => setFeatures(current => ({ ...current, [name]: value }))} /></label>)}<Button type="submit"><Settings2 />Save Global Preview</Button></form></>}
-    <Dialog open={intro} onOpenChange={setIntro}><DialogContent className="max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>WAF Function Introduction</DialogTitle><DialogDescription>Only supports Nginx · Demo UI, not active protection</DialogDescription></DialogHeader><div className="flex items-center gap-2 text-sm"><Server className="h-4 w-4 text-cyan" />Nginx Web Application Firewall</div><ul className="space-y-3 text-sm">{[...protections, "Black/white lists", "Region blocking", "Custom rules & attack reports"].map(name => <li key={name} className="flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-success" />{name}</li>)}</ul><p className="text-xs text-muted-foreground">Real protection requires connected APIs and Nginx integration. No firewall can guarantee stopping every attacker.</p></DialogContent></Dialog>
-    <Dialog open={event !== undefined} onOpenChange={value => { if (!value) setEvent(undefined); }}><DialogContent><DialogHeader><DialogTitle>Sample Attack Event</DialogTitle><DialogDescription>No real traffic was inspected or blocked</DialogDescription></DialogHeader>{event && <dl className="space-y-3 text-sm">{Object.entries(event).filter(([key]) => key !== "id").map(([key, value]) => <div key={key} className="flex flex-wrap justify-between gap-2"><dt className="capitalize text-muted-foreground">{key}</dt><dd className="break-all font-mono text-xs">{value}</dd></div>)}</dl>}</DialogContent></Dialog>
-  </>;
+  // Filters & modals
+  const [eventType, setEventType] = useState("All");
+  const [eventQuery, setEventQuery] = useState("");
+  const [selectedEvent, setSelectedEvent] = useState<WafEventItem | undefined>();
+  const [introOpen, setIntroOpen] = useState(false);
+  const [testerOpen, setTesterOpen] = useState(false);
+  const [nginxModalOpen, setNginxModalOpen] = useState(false);
+  const [nginxConfigData, setNginxConfigData] = useState<{ path: string; content: string; nginx: WafNginxStatus } | null>(null);
+  const [reportRange, setReportRange] = useState("Today");
+
+  // Global form drafts
+  const [modeDraft, setModeDraft] = useState<WafConfig["mode"]>("Block");
+  const [limitDraft, setLimitDraft] = useState("120");
+  const [durationDraft, setDurationDraft] = useState("600");
+
+  // IP Rule form
+  const [newIpAddr, setNewIpAddr] = useState("");
+  const [newIpList, setNewIpList] = useState<"Blacklist" | "Whitelist">("Blacklist");
+  const [newIpNote, setNewIpNote] = useState("");
+
+  // Custom Rule form
+  const [newRuleName, setNewRuleName] = useState("");
+  const [newRuleField, setNewRuleField] = useState<WafCustomRule["field"]>("URL");
+  const [newRuleOp, setNewRuleOp] = useState<WafCustomRule["operator"]>("Contains");
+  const [newRuleValue, setNewRuleValue] = useState("");
+  const [newRuleAction, setNewRuleAction] = useState<WafCustomRule["action"]>("Block");
+
+  // Live Payload Tester state
+  const [testIp, setTestIp] = useState("203.0.113.24");
+  const [testSite, setTestSite] = useState("panel");
+  const [testPath, setTestPath] = useState("/.env");
+  const [testUa, setTestUa] = useState("sqlmap/1.7");
+  const [testBody, setTestBody] = useState("");
+  const [testRecord, setTestRecord] = useState(true);
+  const [testResult, setTestResult] = useState<WafTestResult | null>(null);
+  const [testing, setTesting] = useState(false);
+
+  const loadOverview = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const res = await wafApi.getOverview();
+      setOverview(res);
+      setModeDraft(res.config.mode);
+      setLimitDraft(String(res.config.cc_limit));
+      setDurationDraft(String(res.config.block_duration));
+    } catch {
+      if (!silent) toast.error("Failed to load WAF data from backend");
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  useCrossPanelSync(() => {
+    void loadOverview(true);
+  });
+
+  const config = overview?.config ?? DEFAULT_CONFIG;
+  const summary = overview?.summary;
+  const nginx = overview?.nginx;
+  const sites = overview?.sites ?? [];
+  const traffic = overview?.traffic ?? [];
+  const events = overview?.events ?? [];
+  const ipRules = overview?.ip_rules ?? [];
+  const customRules = overview?.custom_rules ?? [];
+  const regions = overview?.regions ?? [];
+  const topIps = overview?.top_ips ?? [];
+  const attackBreakdown = overview?.attack_breakdown ?? [];
+
+  const updateConfig = async (patch: Partial<WafConfig>, successMsg = "WAF settings saved") => {
+    setSaving(true);
+    try {
+      await wafApi.updateConfig(patch);
+      toast.success(successMsg);
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to update WAF settings");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleScanLogs = async () => {
+    setScanning(true);
+    try {
+      const res = await wafApi.scanLogs();
+      toast.success(
+        `Scanned ${res.lines_scanned.toLocaleString()} lines across ${res.files_scanned.length} log files · ${res.new_threats} new threat(s) detected`,
+      );
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to scan server logs");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleClearEvents = async () => {
+    try {
+      await wafApi.clearEvents();
+      toast.success("Cleared WAF security events");
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to clear WAF events");
+    }
+  };
+
+  const handleQuickBlockIp = async (ip: string, reason = "Blocked from WAF event") => {
+    try {
+      await wafApi.createIpRule({ address: ip, list: "Blacklist", note: reason, enabled: true });
+      toast.success(`Added ${ip} to Blacklist & updated Nginx WAF config`);
+      await loadOverview(true);
+    } catch {
+      toast.error(`Could not block ${ip}`);
+    }
+  };
+
+  const handleAddIpRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newIpAddr.trim()) {
+      toast.error("Enter an IP address or CIDR");
+      return;
+    }
+    try {
+      await wafApi.createIpRule({
+        address: newIpAddr.trim(),
+        list: newIpList,
+        note: newIpNote.trim(),
+        enabled: true,
+      });
+      setNewIpAddr("");
+      setNewIpNote("");
+      toast.success(`Saved ${newIpList} entry`);
+      await loadOverview(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Invalid IP / CIDR");
+    }
+  };
+
+  const handleToggleIpRule = async (rule: WafIpRule, enabled: boolean) => {
+    try {
+      await wafApi.updateIpRule(rule.id, { enabled });
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to update IP rule");
+    }
+  };
+
+  const handleDeleteIpRule = async (ruleId: number) => {
+    try {
+      await wafApi.deleteIpRule(ruleId);
+      toast.success("Deleted IP rule");
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to delete IP rule");
+    }
+  };
+
+  const handleAddCustomRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newRuleName.trim() || !newRuleValue.trim()) {
+      toast.error("Rule name and match pattern are required");
+      return;
+    }
+    try {
+      await wafApi.createCustomRule({
+        name: newRuleName.trim(),
+        field: newRuleField,
+        operator: newRuleOp,
+        value: newRuleValue.trim(),
+        action: newRuleAction,
+        enabled: true,
+      });
+      setNewRuleName("");
+      setNewRuleValue("");
+      toast.success("Custom WAF rule created & synced to Nginx config");
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to create custom rule");
+    }
+  };
+
+  const handleToggleCustomRule = async (rule: WafCustomRule, enabled: boolean) => {
+    try {
+      await wafApi.updateCustomRule(rule.id, { enabled });
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to toggle rule");
+    }
+  };
+
+  const handleDeleteCustomRule = async (ruleId: number) => {
+    try {
+      await wafApi.deleteCustomRule(ruleId);
+      toast.success("Deleted custom rule");
+      await loadOverview(true);
+    } catch {
+      toast.error("Failed to delete custom rule");
+    }
+  };
+
+  const handleRunPayloadTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTesting(true);
+    try {
+      const res = await wafApi.testPayload({
+        ip: testIp.trim() || "203.0.113.24",
+        site: testSite.trim() || "panel",
+        path: testPath.trim() || "/",
+        user_agent: testUa,
+        body: testBody,
+        record_event: testRecord,
+      });
+      setTestResult(res);
+      if (res.recorded_event) {
+        await loadOverview(true);
+      }
+    } catch {
+      toast.error("Failed to evaluate payload against WAF");
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const openNginxConfig = async () => {
+    setNginxModalOpen(true);
+    try {
+      const data = await wafApi.getNginxConfig();
+      setNginxConfigData(data);
+    } catch {
+      toast.error("Failed to load Nginx WAF configuration");
+    }
+  };
+
+  const availableEventTypes = useMemo(() => {
+    const types = Array.from(new Set(events.map((e) => e.type))).sort();
+    return ["All", ...types];
+  }, [events]);
+
+  const filteredEvents = useMemo(() => {
+    const q = eventQuery.trim().toLowerCase();
+    return events.filter(
+      (item) =>
+        (eventType === "All" || item.type === eventType) &&
+        (!q ||
+          item.ip.toLowerCase().includes(q) ||
+          item.site.toLowerCase().includes(q) ||
+          item.path.toLowerCase().includes(q) ||
+          item.type.toLowerCase().includes(q) ||
+          (item.rule ?? "").toLowerCase().includes(q)),
+    );
+  }, [events, eventType, eventQuery]);
+
+  const eventRows = filteredEvents.map((item) => [
+    <span className="font-mono text-xs text-muted-foreground">{item.time}</span>,
+    <span className="font-mono text-xs">{item.ip}</span>,
+    <span className="break-all text-xs">{item.site}</span>,
+    <span className="text-xs font-medium">{item.type}</span>,
+    <Pill tone={item.action === "Blocked" || item.action === "Rate limited" ? "danger" : item.action === "Challenged" ? "warning" : "primary"}>
+      {item.action}
+    </Pill>,
+    <div className="flex items-center justify-end gap-1">
+      <Button variant="ghost" size="sm" onClick={() => void handleQuickBlockIp(item.ip, `Auto-blocked: ${item.type}`)} title="Add IP to Blacklist">
+        <Ban className="h-3.5 w-3.5 text-destructive" />
+      </Button>
+      <Button variant="ghost" size="sm" onClick={() => setSelectedEvent(item)}>
+        Details
+      </Button>
+    </div>,
+  ]);
+
+  function exportReport(format: "txt" | "json") {
+    const payload =
+      format === "json"
+        ? JSON.stringify({ generated_at: new Date().toISOString(), period: reportRange, summary, attack_breakdown: attackBreakdown, events }, null, 2)
+        : [
+            `CrossPanel WAF Security Report (${reportRange})`,
+            `Generated: ${new Date().toLocaleString()}`,
+            `Requests: ${summary?.requests_today ?? 0} | Blocked: ${summary?.blocked_today ?? 0} | Block Rate: ${summary?.block_rate ?? 0}%`,
+            "",
+            ...events.map((item) => `[${item.time}] ${item.ip} (${item.region}) ${item.site} ${item.path} -> ${item.type} [${item.action}]`),
+          ].join("\n");
+    const url = URL.createObjectURL(new Blob([payload], { type: format === "json" ? "application/json" : "text/plain" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `crosspanel-waf-report.${format}`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+    toast.success(`Exported crosspanel-waf-report.${format}`);
+  }
+
+  const maxRegionCount = Math.max(1, ...regions.map((r) => r.count));
+
+  return (
+    <>
+      <PageHeader
+        title="Web Application Firewall"
+        desc="Live Nginx & Panel WAF · Real log scanning, IP blacklist/whitelist, custom rules & payload tester"
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="default" size="sm" onClick={handleScanLogs} disabled={scanning}>
+              <ScanSearch className={`h-4 w-4 ${scanning ? "animate-pulse" : ""}`} />
+              {scanning ? "Scanning..." : "Scan Logs"}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setTesterOpen(true)}>
+              <FlaskConical className="h-4 w-4" />
+              Test Payload
+            </Button>
+            <Button variant="outline" size="sm" onClick={openNginxConfig}>
+              <Code2 className="h-4 w-4" />
+              Nginx Config
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void loadOverview()} disabled={loading}>
+              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setIntroOpen(true)}>
+              Guide
+            </Button>
+          </div>
+        }
+      />
+
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-4 py-3.5">
+        <div className="flex flex-wrap items-center gap-3">
+          {config.enabled ? (
+            <ShieldCheck className="h-5 w-5 text-success" />
+          ) : (
+            <ShieldAlert className="h-5 w-5 text-destructive" />
+          )}
+          <span className="text-sm font-semibold">Protection Status</span>
+          <Pill tone={config.enabled ? "success" : "danger"}>{config.enabled ? "Enabled" : "Disabled"}</Pill>
+          <Pill tone="primary">Mode: {config.mode}</Pill>
+          {nginx && (
+            <Pill tone={nginx.running ? "success" : nginx.installed ? "warning" : "muted"}>
+              <Server className="mr-1 inline h-3 w-3" />
+              {nginx.running ? `Nginx Running (${nginx.version})` : nginx.installed ? `Nginx Stopped (${nginx.version})` : "Nginx Not Installed"}
+            </Pill>
+          )}
+          {summary?.last_scan && (
+            <span className="text-xs text-muted-foreground">
+              Last scan: {new Date(summary.last_scan).toLocaleTimeString()} ({summary.lines_scanned.toLocaleString()} lines / {summary.files_scanned_count} files)
+            </span>
+          )}
+        </div>
+        <Switch
+          aria-label="Enable WAF"
+          checked={config.enabled}
+          disabled={saving}
+          onCheckedChange={(checked) => void updateConfig({ enabled: checked }, checked ? "WAF protection enabled" : "WAF protection disabled")}
+        />
+      </div>
+
+      <div className="mb-6 flex flex-wrap gap-2" role="tablist" aria-label="WAF views">
+        {wafTabs.map((name) => (
+          <Button
+            key={name}
+            role="tab"
+            aria-selected={tab === name}
+            variant={tab === name ? "default" : "outline"}
+            size="sm"
+            onClick={() => setTab(name)}
+          >
+            {name}
+          </Button>
+        ))}
+      </div>
+
+      {tab === "Overview" && (
+        <>
+          <div className="mb-6 grid grid-cols-2 gap-4 xl:grid-cols-4">
+            {[
+              { label: "Requests Inspected", value: (summary?.requests_today ?? 0).toLocaleString(), sub: `${(summary?.allowed_today ?? 0).toLocaleString()} allowed`, color: "text-cyan" },
+              { label: "Blocked / Flagged", value: (summary?.blocked_today ?? 0).toLocaleString(), sub: `${summary?.total_events ?? 0} stored events`, color: "text-destructive" },
+              { label: "Protected Sites", value: String(summary?.nginx_websites ?? 0), sub: `${summary?.total_websites ?? 0} total domains`, color: "text-success" },
+              { label: "Block Rate", value: `${summary?.block_rate ?? 0}%`, sub: `${summary?.active_custom_rules ?? 0} custom · ${summary?.blacklisted_ips ?? 0} blocked IPs`, color: "text-warning" },
+            ].map((item) => (
+              <article key={item.label} className="rounded-lg border border-border bg-card p-4">
+                <p className="mb-1 text-xs text-muted-foreground">{item.label}</p>
+                <p className={`font-mono text-2xl font-semibold ${item.color}`}>{item.value}</p>
+                <p className="mt-1 text-[11px] text-muted-foreground">{item.sub}</p>
+              </article>
+            ))}
+          </div>
+
+          <div className="grid gap-6 xl:grid-cols-[2fr_1fr]">
+            <Panel className="min-w-0 p-5">
+              <div className="mb-4 flex items-center justify-between">
+                <h2 className="flex items-center gap-2 text-base font-semibold">
+                  <Activity className="h-4 w-4 text-cyan" />
+                  24h Request Traffic
+                </h2>
+                <div className="flex gap-4 text-xs">
+                  <span className="text-chart-1">● Allowed</span>
+                  <span className="text-chart-5">● Blocked</span>
+                </div>
+              </div>
+              <TrafficChart data={traffic} />
+            </Panel>
+
+            <Panel className="p-5">
+              <h2 className="mb-3 text-base font-semibold">Protection Modules</h2>
+              <div className="divide-y divide-border">
+                {PROTECTIONS.map((name) => (
+                  <div key={name} className="flex items-center justify-between gap-3 py-3">
+                    <span className="text-sm">{name}</span>
+                    <Switch
+                      aria-label={name}
+                      checked={Boolean(config.features[name])}
+                      disabled={saving}
+                      onCheckedChange={(value) =>
+                        void updateConfig(
+                          { features: { ...config.features, [name]: value } },
+                          `${name} ${value ? "enabled" : "disabled"}`,
+                        )
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
+            </Panel>
+          </div>
+
+          <div className="mt-7">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold">Recent Security Events ({events.length})</h2>
+              <Button variant="outline" size="sm" onClick={() => setTab("Blockade")}>
+                View All Events
+              </Button>
+            </div>
+            {eventRows.length > 0 ? (
+              <Table head={["Time", "IP", "Website", "Type", "Action", ""]} rows={eventRows.slice(0, 15)} />
+            ) : (
+              <Panel className="py-10 text-center text-sm text-muted-foreground">
+                No security events recorded yet. Click <strong>Scan Logs</strong> to inspect live server/panel logs or <strong>Test Payload</strong> to verify rules.
+              </Panel>
+            )}
+          </div>
+        </>
+      )}
+
+      {tab === "Website" && (
+        <div className="space-y-3">
+          {sites.map((site) => {
+            const supported = supportsWaf(site.server);
+            return (
+              <article key={site.name} className="rounded-lg border border-border bg-card p-5">
+                <div className="flex flex-wrap items-center gap-3">
+                  <Globe className="h-5 w-5 text-cyan" />
+                  <h2 className="min-w-0 flex-1 break-all text-sm font-semibold">{site.name}</h2>
+                  <Pill tone="muted">{site.source}</Pill>
+                  <Pill tone={supported ? "primary" : "warning"}>{site.server}</Pill>
+                  <Switch
+                    aria-label={`Protect ${site.name}`}
+                    disabled={!supported || saving}
+                    checked={supported && site.protected}
+                    onCheckedChange={(value) =>
+                      void updateConfig(
+                        { site_states: { ...config.site_states, [site.name]: value } },
+                        `WAF ${value ? "enabled" : "disabled"} for ${site.name}`,
+                      )
+                    }
+                  />
+                </div>
+                <div className="mt-3 flex flex-wrap gap-5 text-xs text-muted-foreground">
+                  <span>Status: {site.status}</span>
+                  <span>{site.requests.toLocaleString()} requests</span>
+                  <span>{site.blocked} blocks</span>
+                  <span>{supported ? (site.protected ? "Protection active" : "Protection disabled") : "Unsupported · Nginx only"}</span>
+                </div>
+              </article>
+            );
+          })}
+          {sites.length === 0 && (
+            <Panel className="py-12 text-center text-sm text-muted-foreground">
+              No websites, tunnels, or deployed apps found in CrossPanel yet. Add a website or tunnel to manage per-site WAF protection.
+            </Panel>
+          )}
+        </div>
+      )}
+
+      {tab === "Blockade" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold">Blocked & Flagged Requests ({filteredEvents.length})</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <input
+                  value={eventQuery}
+                  onChange={(e) => setEventQuery(e.target.value)}
+                  placeholder="Filter IP, path, rule..."
+                  className={`${inputCls} w-52 pl-8`}
+                />
+              </div>
+              <select
+                aria-label="Attack type"
+                className={`${inputCls} w-auto`}
+                value={eventType}
+                onChange={(e) => setEventType(e.target.value)}
+              >
+                {availableEventTypes.map((type) => (
+                  <option key={type} value={type}>
+                    {type}
+                  </option>
+                ))}
+              </select>
+              <Button variant="outline" size="sm" onClick={handleClearEvents} disabled={events.length === 0}>
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear Events
+              </Button>
+            </div>
+          </div>
+          {eventRows.length > 0 ? (
+            <Table head={["Time", "IP", "Website", "Type", "Action", ""]} rows={eventRows} />
+          ) : (
+            <Panel className="py-12 text-center text-sm text-muted-foreground">
+              No matching security events. Run <strong>Scan Logs</strong> or <strong>Test Payload</strong>.
+            </Panel>
+          )}
+        </div>
+      )}
+
+      {tab === "Black/White List" && (
+        <div className="space-y-5">
+          <Panel className="p-5">
+            <h2 className="mb-3 text-base font-semibold">Add IP or CIDR Rule</h2>
+            <form onSubmit={handleAddIpRule} className="grid gap-3 md:grid-cols-[1.2fr_0.8fr_1.5fr_auto]">
+              <input
+                className={inputCls}
+                placeholder="IP or CIDR (e.g. 203.0.113.0/24)"
+                value={newIpAddr}
+                onChange={(e) => setNewIpAddr(e.target.value)}
+                required
+              />
+              <select
+                className={inputCls}
+                value={newIpList}
+                onChange={(e) => setNewIpList(e.target.value as "Blacklist" | "Whitelist")}
+              >
+                <option value="Blacklist">Blacklist</option>
+                <option value="Whitelist">Whitelist</option>
+              </select>
+              <input
+                className={inputCls}
+                placeholder="Note (e.g. Office VPN or brute-force scanner)"
+                value={newIpNote}
+                onChange={(e) => setNewIpNote(e.target.value)}
+              />
+              <Button type="submit">
+                <Plus className="h-4 w-4" />
+                Add Entry
+              </Button>
+            </form>
+          </Panel>
+
+          <Table
+            head={["IP / CIDR", "List", "Note", "Status", ""]}
+            rows={ipRules.map((rule) => [
+              <span className="font-mono text-xs font-medium">{rule.address}</span>,
+              <Pill tone={rule.list === "Whitelist" ? "success" : "danger"}>{rule.list}</Pill>,
+              <span className="text-xs text-muted-foreground">{rule.note || "—"}</span>,
+              <Switch
+                aria-label={`Toggle ${rule.address}`}
+                checked={rule.enabled}
+                onCheckedChange={(v) => void handleToggleIpRule(rule, v)}
+              />,
+              <Button variant="ghost" size="sm" onClick={() => void handleDeleteIpRule(rule.id)}>
+                <Trash2 className="h-3.5 w-3.5 text-destructive" />
+              </Button>,
+            ])}
+          />
+        </div>
+      )}
+
+      {tab === "Region" && (
+        <Panel className="p-5">
+          <div className="mb-4">
+            <h2 className="text-base font-semibold">Geographic Access Policy</h2>
+            <p className="text-xs text-muted-foreground">Block traffic from specific IP geographic regions (persisted & enforced by WAF evaluator).</p>
+          </div>
+          <div className="divide-y divide-border">
+            {REGION_OPTIONS.map((region) => {
+              const blocked = config.blocked_regions.includes(region);
+              return (
+                <div key={region} className="flex items-center justify-between py-3.5">
+                  <span className="text-sm font-medium">{region}</span>
+                  <label className="flex items-center gap-3 text-xs text-muted-foreground">
+                    <span>{blocked ? "Blocked" : "Allowed"}</span>
+                    <Switch
+                      aria-label={`Block ${region}`}
+                      checked={blocked}
+                      disabled={saving}
+                      onCheckedChange={(checked) => {
+                        const next = checked
+                          ? Array.from(new Set([...config.blocked_regions, region]))
+                          : config.blocked_regions.filter((r) => r !== region);
+                        void updateConfig({ blocked_regions: next }, `${region} ${checked ? "blocked" : "allowed"}`);
+                      }}
+                    />
+                  </label>
+                </div>
+              );
+            })}
+          </div>
+        </Panel>
+      )}
+
+      {tab === "Traffic" && (
+        <Panel className="p-5">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold">24-Hour Request Volume</h2>
+              <p className="text-xs text-muted-foreground">Live hourly counts aggregated from scanned access logs and WAF events.</p>
+            </div>
+            <div className="flex flex-wrap gap-4 text-xs font-medium">
+              <span className="text-cyan">Allowed: {(summary?.allowed_today ?? 0).toLocaleString()}</span>
+              <span className="text-destructive">Blocked: {(summary?.blocked_today ?? 0).toLocaleString()}</span>
+              <span className="text-muted-foreground">Total: {(summary?.requests_today ?? 0).toLocaleString()}</span>
+            </div>
+          </div>
+          <TrafficChart data={traffic} />
+        </Panel>
+      )}
+
+      {tab === "Custom Rules" && (
+        <div className="space-y-5">
+          <Panel className="p-5">
+            <h2 className="mb-3 text-base font-semibold">Create Custom WAF Rule</h2>
+            <form onSubmit={handleAddCustomRule} className="grid gap-3 md:grid-cols-2 lg:grid-cols-[1.2fr_0.8fr_0.8fr_1.4fr_0.8fr_auto]">
+              <input
+                className={inputCls}
+                placeholder="Rule name"
+                value={newRuleName}
+                onChange={(e) => setNewRuleName(e.target.value)}
+                required
+              />
+              <select
+                className={inputCls}
+                value={newRuleField}
+                onChange={(e) => setNewRuleField(e.target.value as WafCustomRule["field"])}
+              >
+                <option value="URL">URL</option>
+                <option value="User-Agent">User-Agent</option>
+                <option value="Body">Body</option>
+                <option value="Header">Header</option>
+              </select>
+              <select
+                className={inputCls}
+                value={newRuleOp}
+                onChange={(e) => setNewRuleOp(e.target.value as WafCustomRule["operator"])}
+              >
+                <option value="Contains">Contains</option>
+                <option value="Equals">Equals</option>
+                <option value="Regex">Regex</option>
+              </select>
+              <input
+                className={inputCls}
+                placeholder="Keyword or regex pattern"
+                value={newRuleValue}
+                onChange={(e) => setNewRuleValue(e.target.value)}
+                required
+              />
+              <select
+                className={inputCls}
+                value={newRuleAction}
+                onChange={(e) => setNewRuleAction(e.target.value as WafCustomRule["action"])}
+              >
+                <option value="Block">Block</option>
+                <option value="Challenge">Challenge</option>
+                <option value="Log only">Log only</option>
+              </select>
+              <Button type="submit">
+                <Plus className="h-4 w-4" />
+                Add Rule
+              </Button>
+            </form>
+          </Panel>
+
+          <Table
+            head={["Rule Name", "Condition", "Action", "Enabled", ""]}
+            rows={customRules.map((rule) => [
+              <span className="text-xs font-semibold">{rule.name}</span>,
+              <span className="font-mono text-xs text-muted-foreground">
+                {rule.field} {rule.operator} "{rule.value}"
+              </span>,
+              <Pill tone={rule.action === "Block" ? "danger" : rule.action === "Challenge" ? "warning" : "primary"}>
+                {rule.action}
+              </Pill>,
+              <Switch
+                aria-label={`Toggle ${rule.name}`}
+                checked={rule.enabled}
+                onCheckedChange={(v) => void handleToggleCustomRule(rule, v)}
+              />,
+              <Button variant="ghost" size="sm" onClick={() => void handleDeleteCustomRule(rule.id)}>
+                <Trash2 className="h-3.5 w-3.5 text-destructive" />
+              </Button>,
+            ])}
+          />
+        </div>
+      )}
+
+      {tab === "Attack Map" && (
+        <div className="space-y-6">
+          <Panel className="p-5">
+            <WafAttackMap
+              points={overview?.map_points ?? []}
+              serverLocation={overview?.server_location}
+              totalBlocked={summary?.blocked_today ?? 0}
+              onBlockIp={(ip, reason) => void handleQuickBlockIp(ip, reason)}
+            />
+          </Panel>
+
+          <div className="grid gap-6 lg:grid-cols-2">
+            <Panel className="p-5">
+              <h2 className="mb-3 text-base font-semibold">Attack Origins</h2>
+              {regions.length > 0 ? (
+                regions.map((region) => (
+                  <div key={region.name} className="border-b border-border py-3 last:border-b-0">
+                    <div className="mb-1.5 flex justify-between text-xs">
+                      <span className="font-medium">{region.name}</span>
+                      <span className="font-mono text-destructive">{region.count}</span>
+                    </div>
+                    <progress
+                      className="h-1.5 w-full [&::-moz-progress-bar]:bg-destructive [&::-webkit-progress-bar]:bg-secondary [&::-webkit-progress-value]:bg-destructive"
+                      value={region.count}
+                      max={maxRegionCount}
+                      aria-label={`${region.name} attack share`}
+                    />
+                  </div>
+                ))
+              ) : (
+                <p className="py-6 text-center text-xs text-muted-foreground">No origin events recorded yet. Click Scan Logs or Test Payload to populate the map.</p>
+              )}
+            </Panel>
+
+            <Panel className="p-5">
+              <h2 className="mb-3 text-base font-semibold">Top Offending IPs</h2>
+              {topIps.length > 0 ? (
+                <div className="divide-y divide-border">
+                  {topIps.map((item) => (
+                    <div key={item.ip} className="flex items-center justify-between gap-2 py-2.5 text-xs">
+                      <div>
+                        <span className="font-mono font-medium">{item.ip}</span>
+                        <span className="ml-2 text-muted-foreground">({item.region})</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Pill tone="danger">{item.count} hits</Pill>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void handleQuickBlockIp(item.ip, "Blocked from Top Offending IPs")}
+                        >
+                          Block IP
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="py-6 text-center text-xs text-muted-foreground">No offending IPs recorded yet.</p>
+              )}
+            </Panel>
+          </div>
+        </div>
+      )}
+
+      {tab === "Report" && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="flex items-center gap-2 text-sm">
+              <span className="text-muted-foreground">Period</span>
+              <select className={`${inputCls} w-auto`} value={reportRange} onChange={(e) => setReportRange(e.target.value)}>
+                {["Today", "Last 7 days", "Last 30 days"].map((value) => (
+                  <option key={value}>{value}</option>
+                ))}
+              </select>
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" onClick={() => exportReport("txt")}>
+                <Download className="h-4 w-4" />
+                Export TXT
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => exportReport("json")}>
+                <Download className="h-4 w-4" />
+                Export JSON
+              </Button>
+            </div>
+          </div>
+
+          {attackBreakdown.length > 0 ? (
+            <Table
+              head={["Attack Type", "Events", "Configured Action"]}
+              rows={attackBreakdown.map((row) => [row.type, <span className="font-mono">{row.count}</span>, <Pill tone="danger">{row.action}</Pill>])}
+            />
+          ) : (
+            <Panel className="py-10 text-center text-sm text-muted-foreground">
+              No threats recorded for {reportRange}. Run <strong>Scan Logs</strong> to analyze live server traffic.
+            </Panel>
+          )}
+        </div>
+      )}
+
+      {tab === "Global" && (
+        <Panel className="max-w-2xl p-6">
+          <h2 className="mb-1 text-base font-semibold">Global WAF Defaults</h2>
+          <p className="mb-5 text-xs text-muted-foreground">Saved directly to CrossPanel database and synced to Nginx WAF config.</p>
+          <form
+            className="space-y-5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void updateConfig(
+                {
+                  mode: modeDraft,
+                  cc_limit: Math.max(1, Number(limitDraft) || 120),
+                  block_duration: Math.max(1, Number(durationDraft) || 600),
+                },
+                "Global WAF configuration saved",
+              );
+            }}
+          >
+            <label className="block space-y-1.5 text-sm">
+              <span>Protection mode</span>
+              <select
+                className={inputCls}
+                value={modeDraft}
+                onChange={(e) => setModeDraft(e.target.value as WafConfig["mode"])}
+              >
+                <option value="Block">Block</option>
+                <option value="Monitor only">Monitor only</option>
+                <option value="Challenge">Challenge</option>
+              </select>
+            </label>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label className="block space-y-1.5 text-sm">
+                <span>CC limit (req / min / IP)</span>
+                <input
+                  className={inputCls}
+                  type="number"
+                  min={1}
+                  required
+                  value={limitDraft}
+                  onChange={(e) => setLimitDraft(e.target.value)}
+                />
+              </label>
+              <label className="block space-y-1.5 text-sm">
+                <span>Block duration (seconds)</span>
+                <input
+                  className={inputCls}
+                  type="number"
+                  min={1}
+                  required
+                  value={durationDraft}
+                  onChange={(e) => setDurationDraft(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="divide-y divide-border rounded-lg border border-border px-4">
+              {PROTECTIONS.map((name) => (
+                <label key={name} className="flex items-center justify-between gap-3 py-3 text-sm">
+                  <span>{name}</span>
+                  <Switch
+                    checked={Boolean(config.features[name])}
+                    onCheckedChange={(value) =>
+                      void updateConfig({ features: { ...config.features, [name]: value } }, `${name} updated`)
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" disabled={saving}>
+                <Settings2 className="h-4 w-4" />
+                Save Global Settings
+              </Button>
+              <Button type="button" variant="outline" onClick={openNginxConfig}>
+                <Code2 className="h-4 w-4" />
+                Inspect Nginx Config
+              </Button>
+            </div>
+          </form>
+        </Panel>
+      )}
+
+      {/* Event Details Dialog */}
+      <Dialog open={selectedEvent !== undefined} onOpenChange={(open) => !open && setSelectedEvent(undefined)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Security Event Details</DialogTitle>
+            <DialogDescription>Real inspected WAF event metadata</DialogDescription>
+          </DialogHeader>
+          {selectedEvent && (
+            <div className="space-y-4">
+              <dl className="space-y-2.5 text-sm">
+                {(
+                  [
+                    ["Time", selectedEvent.time],
+                    ["Source IP", selectedEvent.ip],
+                    ["Region", selectedEvent.region],
+                    ["Website", selectedEvent.site],
+                    ["Path", selectedEvent.path],
+                    ["Threat Type", selectedEvent.type],
+                    ["Action", selectedEvent.action],
+                    ["Matched Rule", selectedEvent.rule || "—"],
+                    ["User-Agent", selectedEvent.user_agent || "—"],
+                    ["Log Source", selectedEvent.source || "live"],
+                  ] as const
+                ).map(([label, val]) => (
+                  <div key={label} className="flex flex-wrap justify-between gap-2 border-b border-border/60 pb-1.5">
+                    <dt className="text-muted-foreground">{label}</dt>
+                    <dd className="break-all font-mono text-xs">{val}</dd>
+                  </div>
+                ))}
+              </dl>
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    void handleQuickBlockIp(selectedEvent.ip, `Blocked from event #${selectedEvent.id}`);
+                    setSelectedEvent(undefined);
+                  }}
+                >
+                  <Ban className="h-4 w-4" />
+                  Blacklist {selectedEvent.ip}
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setSelectedEvent(undefined)}>
+                  Close
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Live Payload Tester Dialog */}
+      <Dialog open={testerOpen} onOpenChange={setTesterOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FlaskConical className="h-4 w-4 text-cyan" />
+              Live WAF Rule & Payload Tester
+            </DialogTitle>
+            <DialogDescription>
+              Test any IP, URL, User-Agent, or body against your active WAF rules, IP lists, and built-in signatures.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleRunPayloadTest} className="space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block space-y-1 text-xs">
+                <span className="text-muted-foreground">Source IP</span>
+                <input className={inputCls} value={testIp} onChange={(e) => setTestIp(e.target.value)} />
+              </label>
+              <label className="block space-y-1 text-xs">
+                <span className="text-muted-foreground">Target Site</span>
+                <input className={inputCls} value={testSite} onChange={(e) => setTestSite(e.target.value)} />
+              </label>
+            </div>
+            <label className="block space-y-1 text-xs">
+              <span className="text-muted-foreground">Request Path / Query</span>
+              <input className={inputCls} value={testPath} onChange={(e) => setTestPath(e.target.value)} placeholder="/?id=1 UNION SELECT 1,2,3" />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-muted-foreground">User-Agent</span>
+              <input className={inputCls} value={testUa} onChange={(e) => setTestUa(e.target.value)} />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="text-muted-foreground">Request Body (optional)</span>
+              <input className={inputCls} value={testBody} onChange={(e) => setTestBody(e.target.value)} placeholder="<script>alert(1)</script>" />
+            </label>
+            <label className="flex items-center justify-between rounded-md border border-border px-3 py-2 text-xs">
+              <span>Record matched threat into WAF Events</span>
+              <Switch checked={testRecord} onCheckedChange={setTestRecord} />
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <Button type="submit" disabled={testing}>
+                {testing ? "Evaluating..." : "Run WAF Check"}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setTestPath("/search?q=' OR 1=1 UNION SELECT password FROM users--");
+                  setTestUa("Mozilla/5.0");
+                }}
+              >
+                SQLi Preset
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setTestPath("/comment");
+                  setTestBody("<script>document.cookie</script>");
+                  setTestUa("Mozilla/5.0");
+                }}
+              >
+                XSS Preset
+              </Button>
+            </div>
+          </form>
+
+          {testResult && (
+            <div className="mt-2 rounded-lg border border-border bg-secondary/40 p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">Verdict</span>
+                <Pill tone={testResult.verdict.matched ? "danger" : "success"}>{testResult.verdict.action}</Pill>
+              </div>
+              <p className="mt-2 text-muted-foreground">
+                Type: <strong className="text-foreground">{testResult.verdict.type}</strong> · Rule:{" "}
+                <span className="font-mono text-foreground">{testResult.verdict.rule}</span>
+              </p>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Nginx WAF Config Viewer Dialog */}
+      <Dialog open={nginxModalOpen} onOpenChange={setNginxModalOpen}>
+        <DialogContent className="flex max-h-[88dvh] max-w-3xl flex-col">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Code2 className="h-4 w-4 text-cyan" />
+              Generated Nginx WAF Configuration
+            </DialogTitle>
+            <DialogDescription>
+              {nginxConfigData ? `Saved at ${nginxConfigData.path}` : "Loading Nginx include config..."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex items-center justify-between gap-2">
+            {nginxConfigData?.nginx && (
+              <Pill tone={nginxConfigData.nginx.config_ok ? "success" : "muted"}>
+                {nginxConfigData.nginx.config_ok === true
+                  ? "nginx -t passed"
+                  : nginxConfigData.nginx.installed
+                    ? nginxConfigData.nginx.version
+                    : "Nginx not installed locally"}
+              </Pill>
+            )}
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!nginxConfigData}
+              onClick={async () => {
+                if (!nginxConfigData) return;
+                await navigator.clipboard.writeText(nginxConfigData.content);
+                toast.success("Nginx WAF config copied");
+              }}
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Copy Config
+            </Button>
+          </div>
+          <pre className="min-h-[260px] flex-1 overflow-auto rounded-lg border border-border bg-secondary/70 p-4 font-mono text-xs leading-5">
+            {nginxConfigData?.content ?? "Loading..."}
+          </pre>
+        </DialogContent>
+      </Dialog>
+
+      {/* Guide Dialog */}
+      <Dialog open={introOpen} onOpenChange={setIntroOpen}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>CrossPanel WAF Architecture</DialogTitle>
+            <DialogDescription>Real-time log scanner, rule engine, and Nginx include generator</DialogDescription>
+          </DialogHeader>
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <Server className="h-4 w-4 text-cyan" />
+            Nginx + Panel Security Protection
+          </div>
+          <ul className="space-y-2.5 text-sm">
+            {[
+              ...PROTECTIONS,
+              "Persistent IP/CIDR Blacklist & Whitelist",
+              "Custom URL / User-Agent / Body / Header Rules",
+              "Live Server & Panel Log Threat Scanner",
+              "Auto-generated Nginx crosspanel-waf.conf include",
+            ].map((name) => (
+              <li key={name} className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-success" />
+                {name}
+              </li>
+            ))}
+          </ul>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
 }

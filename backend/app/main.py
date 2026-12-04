@@ -24,6 +24,7 @@ from app.controllers import (
     sub_account_controller,
     cloud_controller,
     dns_controller,
+    waf_controller,
 )
 
 @asynccontextmanager
@@ -38,6 +39,12 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     append_panel_log("Panel", "crosspanel/startup", f"{settings.PROJECT_NAME} v{settings.VERSION} started on {settings.HOST_OS}", "Info")
+    try:
+        import asyncio
+        from app.services.tunnel_service import TunnelService
+        asyncio.create_task(TunnelService.auto_start_tunnels())
+    except Exception:
+        pass
     yield
     # Shutdown logic if any
 
@@ -121,6 +128,7 @@ app.include_router(sub_account_controller.router, prefix=settings.API_PREFIX, de
 app.include_router(cloud_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(cloud_controller.public_cloud_router, prefix=settings.API_PREFIX)
 app.include_router(dns_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(waf_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 
 @app.get("/")
 async def root():

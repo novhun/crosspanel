@@ -59,6 +59,9 @@ const SKILL_ICON_MAP: Record<string, string> = {
   gitlab: "gitlab",
   jenkins: "jenkins",
   ansible: "ansible",
+  terraform: "terraform",
+  opentofu: "terraform",
+  tofu: "terraform",
   cloudflare: "cloudflare",
   cloudflared: "cloudflare",
   vercel: "vercel",
@@ -68,8 +71,11 @@ const SKILL_ICON_MAP: Record<string, string> = {
   azure: "azure",
   gcp: "gcp",
   kubernetes: "kubernetes",
+  kubectl: "kubernetes",
+  k8s: "kubernetes",
   linux: "linux",
   bash: "bash",
+  shell: "bash",
   apple: "apple",
   windows: "windows",
   bun: "bun",
@@ -117,6 +123,7 @@ const CLOUD_BRAND_MAP: Record<string, { slug: string; color: string; domain: str
   gitea: { slug: "gitea", color: "609926", domain: "about.gitea.com" },
   ghost: { slug: "ghost", color: "15171A", domain: "ghost.org" },
   supervisor: { slug: "supervisord", color: "38BDF8", domain: "supervisord.org" },
+  helm: { slug: "helm", color: "277A9F", domain: "helm.sh" },
 };
 
 interface SkillIconProps {

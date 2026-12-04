@@ -866,13 +866,15 @@ class TunnelService:
                 env = os.environ.copy()
                 if auth_token:
                     env["TUNNEL_TOKEN"] = auth_token
-                    cmd = [bin_path, "tunnel", "--no-autoupdate", "run"]
+                    cmd = [bin_path, "tunnel", "--no-autoupdate", "--protocol", "http2", "run"]
                     url_pattern = r"https://[a-zA-Z0-9-]+\.cfargotunnel\.com"
                 else:
                     cmd = [
                         bin_path,
                         "tunnel",
                         "--no-autoupdate",
+                        "--protocol",
+                        "http2",
                         "--proxy-connect-timeout",
                         f"{max(1, min(600, timeout))}s",
                     ]
@@ -881,27 +883,34 @@ class TunnelService:
                     cmd.extend(["--url", origin_url])
                     url_pattern = r"https://[a-zA-Z0-9-]+\.trycloudflare\.com"
 
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                    env=env,
-                )
+                # Detach child process and write directly to the tunnel log file so
+                # cloudflared survives backend reloads without SIGPIPE.
+                log_path = cls._log_path(tunnel_key)
+                log_fp = open(log_path, "ab")
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdout=log_fp,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=env,
+                        start_new_session=(os.name != "nt"),
+                    )
+                finally:
+                    log_fp.close()
+
                 pid = proc.pid
                 cls._active_procs[tunnel_key] = proc
 
-                loop = asyncio.get_running_loop()
-                url_fut: asyncio.Future = loop.create_future()
-                if proc.stdout:
-                    cls._log_tasks[tunnel_key] = asyncio.create_task(
-                        cls._pump_stream(tunnel_key, proc.stdout, secrets_mask, url_fut, url_pattern)
-                    )
-
                 if not auth_token:
-                    try:
-                        remote_url = await asyncio.wait_for(asyncio.shield(url_fut), timeout=9.0)
-                    except asyncio.TimeoutError:
-                        pass
+                    for _ in range(18):
+                        await asyncio.sleep(0.5)
+                        txt = cls.read_logs(tunnel_key, tail=80)
+                        m = re.search(url_pattern, txt)
+                        if m:
+                            remote_url = m.group(0)
+                            break
+                        if proc.returncode is not None:
+                            break
                 else:
                     # Wait briefly to verify token-based tunnel doesn't exit immediately
                     await asyncio.sleep(1.5)
@@ -1105,6 +1114,33 @@ class TunnelService:
 
         if changed:
             await db.commit()
+
+    @classmethod
+    async def auto_start_tunnels(cls) -> None:
+        """Start any tunnels marked with auto_start=True that are not currently alive."""
+        from app.db.database import AsyncSessionLocal
+        from app.services.log_service import append_panel_log
+
+        await asyncio.sleep(1.0)
+        try:
+            async with AsyncSessionLocal() as db:
+                res = await db.execute(select(TunnelConfig).where(TunnelConfig.auto_start == True))  # noqa: E712
+                rows = res.scalars().all()
+                await cls.sync_tunnel_runtime(db, rows)
+                for rec in rows:
+                    if rec.status == "active":
+                        continue
+                    try:
+                        await cls.launch_tunnel(db, rec)
+                        append_panel_log("Service", f"tunnel/{rec.name}", f"Auto-started tunnel '{rec.name}' -> {rec.remote_url or rec.custom_domain}", "Info")
+                    except Exception as exc:
+                        rec.status = "error"
+                        rec.last_error = str(exc)[:300]
+                        rec.pid = None
+                        await db.commit()
+                        append_panel_log("Service", f"tunnel/{rec.name}", f"Auto-start failed for '{rec.name}': {exc}", "Error")
+        except Exception:
+            pass
 
     @classmethod
     def serialize_tunnel(
