@@ -6,6 +6,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -590,6 +591,123 @@ def _kill_pid(app_dir: str) -> None:
         pass
 
 
+def _is_port_busy(port: int) -> bool:
+    if port < 1 or port > 65535:
+        return True
+    for addr in ("0.0.0.0", "127.0.0.1"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind((addr, port))
+        except OSError:
+            return True
+        finally:
+            s.close()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.15)
+    try:
+        if s.connect_ex(("127.0.0.1", port)) == 0:
+            return True
+    except Exception:
+        pass
+    finally:
+        s.close()
+    return False
+
+
+def _find_free_port(start_port: int) -> int:
+    base = max(1024, min(65000, int(start_port or 3000)))
+    for cand in range(base + 1, min(base + 200, 65535)):
+        if not _is_port_busy(cand):
+            return cand
+    return base + 1
+
+
+def _identify_port_owner(port: int) -> Dict[str, Any]:
+    owner = ""
+    pid: Optional[int] = None
+    if os.name != "nt" and shutil.which("lsof"):
+        try:
+            proc = subprocess.run(
+                ["lsof", f"-iTCP:{port}", "-sTCP:LISTEN", "-nP"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                parts = lines[1].split()
+                if len(parts) >= 2:
+                    owner = parts[0]
+                    if parts[1].isdigit():
+                        pid = int(parts[1])
+        except Exception:
+            pass
+    if not owner:
+        try:
+            import psutil
+            for conn in psutil.net_connections(kind="tcp"):
+                if conn.status == "LISTEN" and conn.laddr and conn.laddr.port == port:
+                    pid = conn.pid
+                    if pid:
+                        try:
+                            owner = psutil.Process(pid).name()
+                        except Exception:
+                            owner = f"PID {pid}"
+                    break
+        except Exception:
+            pass
+    return {"owner": owner, "pid": pid}
+
+
+def _inspect_port(port: int) -> Dict[str, Any]:
+    if port < 1 or port > 65535:
+        return {
+            "port": port,
+            "available": False,
+            "owner": "",
+            "pid": None,
+            "suggested_port": 8080,
+            "hint": "Port must be between 1 and 65535.",
+        }
+    if not _is_port_busy(port):
+        return {
+            "port": port,
+            "available": True,
+            "owner": "",
+            "pid": None,
+            "suggested_port": port,
+            "hint": "",
+        }
+    info = _identify_port_owner(port)
+    owner = info.get("owner") or "another process"
+    pid = info.get("pid")
+    suggested = _find_free_port(port)
+    is_mac_airplay = (
+        get_os_type() == "darwin"
+        and port in (5000, 7000)
+        and ("controlce" in owner.lower() or owner == "another process")
+    )
+    if is_mac_airplay:
+        hint = (
+            f"Port {port} is used by macOS AirPlay Receiver ({owner}"
+            f"{f', PID {pid}' if pid else ''}). Disable AirPlay Receiver in "
+            f"System Settings → General → AirDrop & Handoff, or use free port {suggested}."
+        )
+    else:
+        hint = (
+            f"Port {port} is already in use by {owner}"
+            f"{f' (PID {pid})' if pid else ''}. Stop that process or use free port {suggested}."
+        )
+    return {
+        "port": port,
+        "available": False,
+        "owner": owner,
+        "pid": pid,
+        "suggested_port": suggested,
+        "hint": hint,
+    }
+
+
 def _infer_start_command(
     work_dir: str,
     runtime: str,
@@ -1054,7 +1172,10 @@ async def _execute_deployment_build(
                     app_row.output_directory or "./",
                     app_dir=app_dir,
                 )
+                had_prev_pid = _read_pid(app_dir) is not None
                 _kill_pid(app_dir)
+                if had_prev_pid:
+                    await asyncio.sleep(0.2)
                 runtime_log_path = os.path.join(app_dir, "runtime.log")
                 shell_cmd = ["cmd", "/c", start_cmd_str] if os.name == "nt" else ["/bin/sh", "-c", start_cmd_str]
                 with open(os.path.join(app_dir, ".crosspanel_manifest.json"), "w", encoding="utf-8") as mf:
@@ -1071,19 +1192,38 @@ async def _execute_deployment_build(
                         indent=2,
                     )
                 if start_cmd_str:
-                    log_lines.append(f"[start] Launching {start_cmd_str} in {work_dir}")
-                    out_fp = open(runtime_log_path, "ab")
-                    proc = subprocess.Popen(
-                        shell_cmd,
-                        cwd=work_dir,
-                        env=_build_runtime_env(env_map),
-                        stdout=out_fp,
-                        stderr=out_fp,
-                        start_new_session=True,
-                    )
-                    with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
-                        pf.write(str(proc.pid))
-                    log_lines.append(f"[start] Process spawned PID {proc.pid} on port {port}")
+                    port_check = _inspect_port(port)
+                    if not port_check["available"]:
+                        log_lines.append(f"[start] FAILED: {port_check['hint']}")
+                        build_ok = False
+                    else:
+                        log_lines.append(f"[start] Launching {start_cmd_str} in {work_dir}")
+                        out_fp = open(runtime_log_path, "wb")
+                        proc = subprocess.Popen(
+                            shell_cmd,
+                            cwd=work_dir,
+                            env=_build_runtime_env(env_map),
+                            stdout=out_fp,
+                            stderr=out_fp,
+                            start_new_session=True,
+                        )
+                        with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
+                            pf.write(str(proc.pid))
+                        await asyncio.sleep(0.45)
+                        exit_code = proc.poll()
+                        if exit_code is not None:
+                            _kill_pid(app_dir)
+                            err_tail = ""
+                            try:
+                                err_tail = open(runtime_log_path, "r", encoding="utf-8", errors="replace").read().strip()
+                            except Exception:
+                                pass
+                            log_lines.append(f"[start] FAILED: Process exited immediately with code {exit_code}.")
+                            if err_tail:
+                                log_lines.extend(err_tail.splitlines()[-20:])
+                            build_ok = False
+                        else:
+                            log_lines.append(f"[start] Process running PID {proc.pid} on port {port}")
                 else:
                     log_lines.append("[start] Files staged cleanly (add a Start command in Settings to keep a background daemon running).")
 
@@ -1114,7 +1254,17 @@ async def _execute_deployment_build(
 
     for ln in log_lines:
         TaskQueueManager.append_log(task_id, ln)
-    summary = f"{'Deployed' if build_ok else 'Deployment failed for'} {app_row.name} ({duration_ms} ms)"
+    fail_reason = ""
+    if not build_ok:
+        for ln in reversed(log_lines):
+            if "FAILED:" in ln:
+                fail_reason = ln.split("FAILED:", 1)[1].strip()
+                break
+    summary = (
+        f"Deployed {app_row.name} on port {port} ({duration_ms} ms)"
+        if build_ok
+        else (f"{app_row.name} failed: {fail_reason}" if fail_reason else f"Deployment failed for {app_row.name} ({duration_ms} ms)")
+    )
     TaskQueueManager.complete_task(task_id, success=build_ok, message=summary)
     emit_sync_event("deployment", "deployed", project_name=app_row.name, domain=app_row.domain or "")
 
@@ -1567,6 +1717,11 @@ async def _probe_single_runtime(spec: Dict[str, Any], docker_running: bool) -> D
         merged_versions = [detected_ver] + [v for v in base_versions if v != detected_ver]
         result["versions"] = merged_versions
     return result
+
+
+@router.get("/check-port")
+async def check_deploy_port(port: int = Query(..., ge=1, le=65535)):
+    return _inspect_port(port)
 
 
 @router.get("/runtimes")
@@ -2306,36 +2461,72 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
         else:
             if action in ("stop", "restart"):
                 _kill_pid(app_dir)
+                await asyncio.sleep(0.2)
             if action in ("start", "restart"):
                 work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
                 os.makedirs(work_dir, exist_ok=True)
-                env_map = {**_parse_env_dict(app_row), "PORT": str(app_row.port or 3000)}
+                p = int(app_row.port or 3000)
+                env_map = {**_parse_env_dict(app_row), "PORT": str(p)}
                 if _is_dotnet_runtime(app_row.runtime or "") or _find_dotnet_csproj(work_dir) or _find_dotnet_entry_dll(work_dir, app_row.output_directory or "./"):
-                    p = int(app_row.port or 3000)
                     env_map.setdefault("ASPNETCORE_URLS", f"http://0.0.0.0:{p}")
                     env_map.setdefault("DOTNET_URLS", f"http://0.0.0.0:{p}")
                     env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
+                port_check = _inspect_port(p)
+                if not port_check["available"]:
+                    app_row.status = "failed"
+                    await db.commit()
+                    raise HTTPException(status_code=409, detail=port_check["hint"])
                 manifest = os.path.join(app_dir, ".crosspanel_manifest.json")
                 cmd: Any = []
                 if os.path.isfile(manifest):
                     meta = json.loads(open(manifest, "r", encoding="utf-8").read())
-                    cmd = meta.get("start_cmd") or []
+                    if int(meta.get("port") or 0) == p and (not app_row.start_command or meta.get("start_command_str") == app_row.start_command):
+                        cmd = meta.get("start_cmd") or []
                 if not cmd:
                     inferred = _infer_start_command(
                         work_dir,
                         app_row.runtime or "Node.js",
-                        int(app_row.port or 3000),
+                        p,
                         app_row.start_command or "",
                         app_row.output_directory or "./",
                         app_dir=app_dir,
                     )
                     if inferred:
                         cmd = ["cmd", "/c", inferred] if os.name == "nt" else ["/bin/sh", "-c", inferred]
+                        with open(manifest, "w", encoding="utf-8") as mf:
+                            json.dump(
+                                {
+                                    "name": app_row.name,
+                                    "runtime": app_row.runtime,
+                                    "port": p,
+                                    "work_dir": work_dir,
+                                    "start_cmd": cmd,
+                                    "start_command_str": inferred,
+                                },
+                                mf,
+                                indent=2,
+                            )
                 if cmd:
-                    out_fp = open(os.path.join(app_dir, "runtime.log"), "ab")
+                    runtime_log = os.path.join(app_dir, "runtime.log")
+                    out_fp = open(runtime_log, "wb")
                     proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map), stdout=out_fp, stderr=out_fp, start_new_session=True)
                     with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
                         f.write(str(proc.pid))
+                    await asyncio.sleep(0.45)
+                    exit_code = proc.poll()
+                    if exit_code is not None:
+                        _kill_pid(app_dir)
+                        err_tail = ""
+                        try:
+                            err_tail = open(runtime_log, "r", encoding="utf-8", errors="replace").read().strip().splitlines()[-1]
+                        except Exception:
+                            pass
+                        app_row.status = "failed"
+                        await db.commit()
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"Process exited immediately (code {exit_code}): {err_tail or 'Check Logs for details.'}",
+                        )
         app_row.status = "stopped" if action == "stop" else "running"
         await _sync_website_entry(db, app_row, app_dir)
         await db.commit()

@@ -14,6 +14,7 @@ import type {
   GitProviderName,
   GitProvidersResponse,
   GitRepoItem,
+  PortCheckResult,
 } from "@/types/deploy.types";
 
 const BASE_URL = (import.meta.env["VITE_API_URL"] as string) || "/api";
@@ -50,6 +51,9 @@ export const deployApi = {
     apiClient.get<DeployRuntimesResponse>(
       `/deploy/runtimes?installed_only=${installedOnly ? "true" : "false"}`
     ),
+
+  checkPort: (port: number) =>
+    apiClient.get<PortCheckResult>(`/deploy/check-port?port=${encodeURIComponent(String(port))}`),
 
   getApp: (appId: number) =>
     apiClient.get<{

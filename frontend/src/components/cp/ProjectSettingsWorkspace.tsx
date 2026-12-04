@@ -25,7 +25,7 @@ import { Btn, Pill, inputCls } from "./ui";
 import { runtimes, versionsFor, statusTone, type DeployProject } from "./deploy-data";
 import { defaultProjectSettings, projectSettingsStore, validateProjectSettings, type ProjectSettings } from "./project-settings-data";
 import { deployApi } from "@/api/deploy.api";
-import type { InstalledRuntimeItem } from "@/types/deploy.types";
+import type { InstalledRuntimeItem, PortCheckResult } from "@/types/deploy.types";
 import { broadcastSync } from "@/lib/sync";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -88,6 +88,31 @@ export function ProjectSettingsWorkspace({
   const [redeploying, setRedeploying] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState(project.webhookUrl || "");
   const [installedRuntimes, setInstalledRuntimes] = useState<InstalledRuntimeItem[] | null>(null);
+  const [portCheck, setPortCheck] = useState<PortCheckResult | null>(null);
+
+  useEffect(() => {
+    if (!liveMode || import.meta.env.MODE === "test") return;
+    const pNum = Number(draft.port);
+    if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+      setPortCheck(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      deployApi
+        .checkPort(pNum)
+        .then((res) => {
+          if (!cancelled) setPortCheck(res);
+        })
+        .catch(() => {
+          if (!cancelled) setPortCheck(null);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [draft.port, liveMode]);
 
   useEffect(() => {
     if (!liveMode || import.meta.env.MODE === "test") return;
@@ -505,7 +530,21 @@ export function ProjectSettingsWorkspace({
 
           {section === "Hosting" && (
             <div className="grid gap-5 sm:grid-cols-2">
-              {text("port", "Application port", true)}
+              <div className="space-y-1.5">
+                {text("port", "Application port", true)}
+                {portCheck && !portCheck.available && (
+                  <div className="rounded-lg border border-warning/40 bg-warning/10 p-2 text-xs text-warning">
+                    <p>{portCheck.hint}</p>
+                    <button
+                      type="button"
+                      onClick={() => update("port", String(portCheck.suggested_port))}
+                      className="mt-1 inline-flex items-center rounded-md border border-warning/50 bg-warning/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground hover:bg-warning/30"
+                    >
+                      Use free port {portCheck.suggested_port}
+                    </button>
+                  </div>
+                )}
+              </div>
               {text("healthPath", "Health check path", true)}
               <Field label="CPU allocation">
                 <select className={inputCls} value={draft.cpu} onChange={(e) => update("cpu", e.target.value)}>

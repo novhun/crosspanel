@@ -16,6 +16,7 @@ export type DeployProject = {
   status: DeployStatus;
   lastDeploy: string;
   builds: number;
+  port?: number;
   mode?: "native" | "docker";
   lastCommit?: string;
   webhookUrl?: string;

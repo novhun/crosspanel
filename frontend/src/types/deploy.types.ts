@@ -204,3 +204,12 @@ export interface DeployRuntimesResponse {
   hidden_count: number;
   runtimes: InstalledRuntimeItem[];
 }
+
+export interface PortCheckResult {
+  port: number;
+  available: boolean;
+  owner: string;
+  pid: number | null;
+  suggested_port: number;
+  hint: string;
+}

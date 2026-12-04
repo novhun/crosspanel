@@ -63,6 +63,7 @@ import type {
   GitProvidersResponse,
   GitRepoItem,
   InstalledRuntimeItem,
+  PortCheckResult,
 } from "@/types/deploy.types";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -149,6 +150,7 @@ function mapDeployedAppToProject(app: DeployedApp): DeployProject {
       : app.created_at
       ? new Date(app.created_at).toLocaleString()
       : "Active",
+    ...(app.port ? { port: app.port } : {}),
     ...(app.mode ? { mode: app.mode } : {}),
     ...(app.last_commit ? { lastCommit: app.last_commit } : {}),
     ...(app.webhook_url ? { webhookUrl: app.webhook_url } : {}),
@@ -507,11 +509,18 @@ function ProjectsTab({
         {projects.map((p) => {
           const MethodIcon = methodIcon[p.method];
           const isDocker = p.mode === "docker" || p.runtime === "Docker";
+          const isLocalHostDomain =
+            p.domain === "localhost" || p.domain.endsWith(".localhost") || p.domain.startsWith("127.0.0.1");
+          const needsPortInUrl =
+            Boolean(p.port) &&
+            p.port !== 80 &&
+            p.port !== 443 &&
+            !p.domain.includes(":") &&
+            isLocalHostDomain;
+          const displayHost = needsPortInUrl ? `${p.domain}:${p.port}` : p.domain;
           const targetHref = p.domain.startsWith("http")
             ? p.domain
-            : p.domain.includes(":")
-            ? `http://${p.domain}`
-            : `http://${p.domain}`;
+            : `http://${displayHost}`;
 
           return (
             <article key={p.id} className="glass flex min-w-0 flex-col justify-between rounded-2xl p-5">
@@ -527,6 +536,7 @@ function ProjectsTab({
                       <Pill tone={isDocker ? "primary" : "success"}>
                         {isDocker ? "Docker" : "Native OS"}
                       </Pill>
+                      {p.port ? <Pill tone="muted">:{p.port}</Pill> : null}
                     </div>
                     <a
                       className="mt-0.5 inline-flex items-center gap-1 text-xs text-cyan hover:underline"
@@ -535,7 +545,7 @@ function ProjectsTab({
                       rel="noreferrer"
                     >
                       <Globe className="h-3 w-3" />
-                      {p.domain}
+                      {displayHost}
                       <ExternalLink className="h-3 w-3" />
                     </a>
                   </div>
@@ -756,6 +766,31 @@ function NewDeploymentTab({
   const [envText, setEnvText] = useState("");
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [portCheck, setPortCheck] = useState<PortCheckResult | null>(null);
+
+  useEffect(() => {
+    if (isTestMode) return;
+    const pNum = Number(port);
+    if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+      setPortCheck(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      deployApi
+        .checkPort(pNum)
+        .then((res) => {
+          if (!cancelled) setPortCheck(res);
+        })
+        .catch(() => {
+          if (!cancelled) setPortCheck(null);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [port]);
 
   useEffect(() => {
     if (!dockerInstalled && engineMode === "docker") {
@@ -1043,6 +1078,18 @@ function NewDeploymentTab({
               value={port}
               onChange={(e) => setPort(e.target.value)}
             />
+            {portCheck && !portCheck.available && (
+              <div className="rounded-lg border border-warning/40 bg-warning/10 p-2 text-xs text-warning">
+                <p>{portCheck.hint}</p>
+                <button
+                  type="button"
+                  onClick={() => setPort(String(portCheck.suggested_port))}
+                  className="mt-1 inline-flex items-center rounded-md border border-warning/50 bg-warning/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground hover:bg-warning/30"
+                >
+                  Use free port {portCheck.suggested_port}
+                </button>
+              </div>
+            )}
           </label>
 
           <label className="block space-y-1.5 text-sm">
