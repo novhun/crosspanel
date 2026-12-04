@@ -75,16 +75,48 @@ async def get_system_status():
     stats = await os_manager_factory.get_system_stats()
     return stats
 
-@router.get("/firewall")
-async def get_firewall_rules(db: AsyncSession = Depends(get_db)):
-    # Fetch from system firewall
-    sys_rules = await os_manager_factory.get_firewall_rules()
-    # Also fetch database recorded rules
+class FirewallTogglePayload(BaseModel):
+    setting: str = "firewall"  # firewall, stealth, block_all, allow_signed
+    enabled: bool
+    use_admin_prompt: bool = False
+
+
+class FirewallApplyPayload(BaseModel):
+    use_admin_prompt: bool = False
+
+
+class MacFirewallAppPayload(BaseModel):
+    app_path: str
+    action: str = "allow"  # allow, block, remove
+    use_admin_prompt: bool = False
+
+
+@router.get("/firewall/status")
+async def get_firewall_status(db: AsyncSession = Depends(get_db)):
+    status = await os_manager_factory.get_firewall_status()
     result = await db.execute(select(FirewallRule))
     db_rules = result.scalars().all()
-    
-    combined = list(sys_rules)
+    status["managed_rules_count"] = len(db_rules)
+    status["enabled_rules_count"] = sum(1 for r in db_rules if r.enabled)
+    return status
+
+
+@router.get("/firewall")
+async def get_firewall_rules(db: AsyncSession = Depends(get_db)):
+    sys_rules = await os_manager_factory.get_firewall_rules()
+    result = await db.execute(select(FirewallRule).order_by(FirewallRule.id.desc()))
+    db_rules = result.scalars().all()
+
+    pf_anchor_ports = {
+        (str(r.get("port", "")).replace("-", ":"), str(r.get("protocol", "")).upper(), str(r.get("action", "")).upper())
+        for r in sys_rules
+        if r.get("source") == "pf-anchor"
+    }
+
+    combined: List[Dict[str, Any]] = []
     for r in db_rules:
+        norm_port = str(r.port or "").replace("-", ":")
+        key = (norm_port, str(r.protocol or "TCP").upper(), str(r.action or "ALLOW").upper())
         combined.append({
             "id": r.id,
             "name": r.name,
@@ -94,43 +126,157 @@ async def get_firewall_rules(db: AsyncSession = Depends(get_db)):
             "direction": r.direction,
             "enabled": r.enabled,
             "os_type": r.os_type,
-            "created_at": r.created_at
+            "source": "managed",
+            "applied_to_os": True if (os_manager_factory.os_name != "mac" or key in pf_anchor_ports) else False,
+            "created_at": r.created_at,
         })
+
+    # Include non-duplicate OS-native rules (skip pf-anchor duplicates already represented by managed DB rules)
+    for sr in sys_rules:
+        if sr.get("source") == "pf-anchor":
+            continue
+        combined.append(sr)
     return combined
+
 
 @router.post("/firewall")
 async def add_firewall_rule(rule_in: FirewallRuleCreate, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    # Apply to OS Firewall
+    from app.services.os_manager.mac.commands import normalize_port_spec
+    norm_port, port_err = normalize_port_spec(rule_in.port)
+    if port_err:
+        raise HTTPException(status_code=400, detail=port_err)
+
+    proto = (rule_in.protocol or "TCP").upper()
+    if proto not in ("TCP", "UDP", "ANY"):
+        proto = "TCP"
+    act = "DENY" if (rule_in.action or "").upper() == "DENY" else "ALLOW"
+    direction = "OUT" if (rule_in.direction or "").upper() == "OUT" else "IN"
+    clean_name = (rule_in.name or "").strip() or f"Port {norm_port}"
+
     os_res = await os_manager_factory.add_firewall_rule(
-        name=rule_in.name,
-        port=rule_in.port,
-        protocol=rule_in.protocol,
-        action=rule_in.action,
-        direction=rule_in.direction
+        name=clean_name,
+        port=norm_port,
+        protocol=proto,
+        action=act,
+        direction=direction,
     )
 
     db_rule = FirewallRule(
-        name=rule_in.name,
-        port=rule_in.port,
-        protocol=rule_in.protocol,
-        action=rule_in.action,
-        direction=rule_in.direction,
+        name=clean_name,
+        port=norm_port,
+        protocol=proto,
+        action=act,
+        direction=direction,
         enabled=rule_in.enabled,
-        os_type=os_manager_factory.os_name
+        os_type=os_manager_factory.os_name,
     )
     db.add(db_rule)
     await db.commit()
     await db.refresh(db_rule)
-    return {"success": True, "rule": db_rule, "os_result": os_res}
 
-@router.delete("/firewall/{rule_name}")
+    return {
+        "success": True,
+        "rule": {
+            "id": db_rule.id,
+            "name": db_rule.name,
+            "port": db_rule.port,
+            "protocol": db_rule.protocol,
+            "action": db_rule.action,
+            "direction": db_rule.direction,
+            "enabled": db_rule.enabled,
+            "os_type": db_rule.os_type,
+            "source": "managed",
+            "applied_to_os": bool(os_res.get("applied_to_os", os_res.get("success"))),
+            "created_at": db_rule.created_at,
+        },
+        "os_result": os_res,
+    }
+
+
+@router.patch("/firewall/{rule_id}/toggle")
+async def toggle_firewall_rule(rule_id: int, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    rule = await db.get(FirewallRule, rule_id)
+    if not rule:
+        raise HTTPException(status_code=404, detail="Firewall rule not found")
+    rule.enabled = not bool(rule.enabled)
+    await db.commit()
+    await db.refresh(rule)
+
+    all_rules = (await db.execute(select(FirewallRule))).scalars().all()
+    os_res = await os_manager_factory.sync_firewall_rules(
+        [
+            {
+                "name": r.name,
+                "port": r.port,
+                "protocol": r.protocol,
+                "action": r.action,
+                "direction": r.direction,
+                "enabled": r.enabled,
+            }
+            for r in all_rules
+        ],
+        use_admin_prompt=False,
+    )
+    return {"success": True, "enabled": rule.enabled, "os_result": os_res}
+
+
+@router.post("/firewall/apply")
+async def apply_firewall_rules(payload: FirewallApplyPayload, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    all_rules = (await db.execute(select(FirewallRule))).scalars().all()
+    os_res = await os_manager_factory.sync_firewall_rules(
+        [
+            {
+                "name": r.name,
+                "port": r.port,
+                "protocol": r.protocol,
+                "action": r.action,
+                "direction": r.direction,
+                "enabled": r.enabled,
+            }
+            for r in all_rules
+        ],
+        use_admin_prompt=payload.use_admin_prompt,
+    )
+    status = await os_manager_factory.get_firewall_status()
+    return {"success": bool(os_res.get("success")), "os_result": os_res, "status": status}
+
+
+@router.post("/firewall/toggle")
+async def toggle_os_firewall(payload: FirewallTogglePayload, _admin: User = Depends(require_admin)):
+    res = await os_manager_factory.set_firewall_setting(
+        setting=payload.setting,
+        enabled=payload.enabled,
+        use_admin_prompt=payload.use_admin_prompt,
+    )
+    status = await os_manager_factory.get_firewall_status()
+    return {"success": bool(res.get("success")), "os_result": res, "status": status}
+
+
+@router.post("/firewall/mac-app")
+async def manage_mac_firewall_app(payload: MacFirewallAppPayload, _admin: User = Depends(require_admin)):
+    res = await os_manager_factory.manage_mac_firewall_app(
+        app_path=payload.app_path,
+        action=payload.action,
+        use_admin_prompt=payload.use_admin_prompt,
+    )
+    status = await os_manager_factory.get_firewall_status()
+    return {"success": bool(res.get("success")), "os_result": res, "status": status}
+
+
+@router.delete("/firewall/{rule_name:path}")
 async def delete_firewall_rule(rule_name: str, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    os_res = await os_manager_factory.delete_firewall_rule(rule_name)
+    rule = None
     if rule_name.isdigit():
         result = await db.execute(select(FirewallRule).where(FirewallRule.id == int(rule_name)))
-    else:
+        rule = result.scalar_one_or_none()
+    if rule is None:
         result = await db.execute(select(FirewallRule).where(FirewallRule.name == rule_name))
-    rule = result.scalar_one_or_none()
+        rule = result.scalar_one_or_none()
+
+    target_name = rule.name if rule else rule_name
+    target_port = rule.port if rule else ""
+    os_res = await os_manager_factory.delete_firewall_rule(target_name, port=target_port)
+
     if rule:
         await db.delete(rule)
         await db.commit()

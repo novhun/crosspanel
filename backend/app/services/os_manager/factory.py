@@ -123,4 +123,32 @@ class UnifiedOSManager(BaseOSManager):
         else:
             return await LinuxCommands.delete_firewall_rule(name, port)
 
+    async def get_firewall_status(self) -> Dict[str, Any]:
+        os_type = self.os_name
+        if os_type == "windows":
+            return await WindowsCommands.get_firewall_status()
+        elif os_type == "mac":
+            return await MacCommands.get_firewall_status()
+        else:
+            return await LinuxCommands.get_firewall_status()
+
+    async def set_firewall_setting(self, setting: str, enabled: bool, use_admin_prompt: bool = False) -> Dict[str, Any]:
+        os_type = self.os_name
+        if os_type == "windows":
+            return await WindowsCommands.set_firewall_setting(setting, enabled, use_admin_prompt=use_admin_prompt)
+        elif os_type == "mac":
+            return await MacCommands.set_firewall_setting(setting, enabled, use_admin_prompt=use_admin_prompt)
+        else:
+            return await LinuxCommands.set_firewall_setting(setting, enabled, use_admin_prompt=use_admin_prompt)
+
+    async def sync_firewall_rules(self, rules: List[Dict[str, Any]], use_admin_prompt: bool = False) -> Dict[str, Any]:
+        if self.os_name == "mac":
+            return await MacCommands.sync_pf_rules(rules, use_admin_prompt=use_admin_prompt)
+        return {"success": True, "applied_to_os": True, "message": "Firewall rules are synced."}
+
+    async def manage_mac_firewall_app(self, app_path: str, action: str = "allow", use_admin_prompt: bool = False) -> Dict[str, Any]:
+        if self.os_name != "mac":
+            return {"success": False, "message": "Application Firewall app management is macOS-specific."}
+        return await MacCommands.manage_alf_app(app_path, action=action, use_admin_prompt=use_admin_prompt)
+
 os_manager_factory = UnifiedOSManager(target_os=settings.TARGET_OS)

@@ -1,16 +1,59 @@
 import { apiClient } from "./client";
-import { SystemStatus, FirewallRule, ProcessInfo, HardwareDiagnostics } from "@/types/system.types";
+import type {
+  SystemStatus,
+  FirewallRule,
+  FirewallStatus,
+  FirewallActionResult,
+  ProcessInfo,
+  HardwareDiagnostics,
+} from "@/types/system.types";
 
 export const systemApi = {
   getStatus: () => apiClient.get<SystemStatus>("/system/status"),
 
+  getFirewallStatus: () => apiClient.get<FirewallStatus>("/system/firewall/status"),
+
   getFirewallRules: () => apiClient.get<FirewallRule[]>("/system/firewall"),
 
   addFirewallRule: (rule: Omit<FirewallRule, "id" | "created_at">) =>
-    apiClient.post<{ success?: boolean; rule?: FirewallRule } & Partial<FirewallRule>>("/system/firewall", rule),
+    apiClient.post<
+      { success?: boolean; rule?: FirewallRule; os_result?: FirewallActionResult } & Partial<FirewallRule>
+    >("/system/firewall", rule),
+
+  toggleFirewallRule: (ruleId: number) =>
+    apiClient.patch<{ success: boolean; enabled: boolean; os_result?: FirewallActionResult }>(
+      `/system/firewall/${ruleId}/toggle`
+    ),
+
+  applyFirewallRules: (useAdminPrompt = false) =>
+    apiClient.post<{ success: boolean; os_result: FirewallActionResult; status: FirewallStatus }>(
+      "/system/firewall/apply",
+      { use_admin_prompt: useAdminPrompt },
+      { timeoutMs: 60000 }
+    ),
+
+  toggleFirewallSetting: (
+    setting: "firewall" | "stealth" | "block_all" | "allow_signed",
+    enabled: boolean,
+    useAdminPrompt = false
+  ) =>
+    apiClient.post<{ success: boolean; os_result: FirewallActionResult; status: FirewallStatus }>(
+      "/system/firewall/toggle",
+      { setting, enabled, use_admin_prompt: useAdminPrompt },
+      { timeoutMs: 60000 }
+    ),
+
+  manageMacFirewallApp: (appPath: string, action: "allow" | "block" | "remove", useAdminPrompt = false) =>
+    apiClient.post<{ success: boolean; os_result: FirewallActionResult; status: FirewallStatus }>(
+      "/system/firewall/mac-app",
+      { app_path: appPath, action, use_admin_prompt: useAdminPrompt },
+      { timeoutMs: 60000 }
+    ),
 
   deleteFirewallRule: (ruleId: number | string) =>
-    apiClient.delete<void>(`/system/firewall/${ruleId}`),
+    apiClient.delete<{ success?: boolean; os_result?: FirewallActionResult }>(
+      `/system/firewall/${encodeURIComponent(String(ruleId))}`
+    ),
 
   getProcesses: () => apiClient.get<ProcessInfo[]>("/system/processes"),
 

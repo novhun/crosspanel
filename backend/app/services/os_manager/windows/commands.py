@@ -164,5 +164,85 @@ class WindowsCommands:
         res = await cls.run_powershell(cmd)
         return {
             "success": res["success"],
+            "applied_to_os": res["success"],
             "message": f"Firewall rule '{name}' removed." if res["success"] else res["stderr"]
+        }
+
+    @classmethod
+    async def get_listening_ports(cls) -> List[Dict[str, Any]]:
+        cmd = "Get-NetTCPConnection -State Listen | Select-Object -First 60 -Property LocalAddress, LocalPort, OwningProcess | ConvertTo-Json"
+        res = await cls.run_powershell(cmd)
+        ports: List[Dict[str, Any]] = []
+        seen = set()
+        if res["success"] and res["stdout"]:
+            import json
+            try:
+                raw = json.loads(res["stdout"])
+                if isinstance(raw, dict):
+                    raw = [raw]
+                for item in raw:
+                    port_str = str(item.get("LocalPort") or "")
+                    addr = str(item.get("LocalAddress") or "*")
+                    if not port_str.isdigit():
+                        continue
+                    is_local = addr in ("127.0.0.1", "::1")
+                    key = (port_str, "TCP", "localhost" if is_local else "all")
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    ports.append({
+                        "port": port_str,
+                        "protocol": "TCP",
+                        "address": addr,
+                        "scope": "Localhost" if is_local else "All Interfaces",
+                        "process": f"PID {item.get('OwningProcess', '')}".strip(),
+                        "pid": item.get("OwningProcess"),
+                        "user": "",
+                    })
+            except Exception:
+                pass
+        return sorted(ports, key=lambda x: int(x["port"]))
+
+    @classmethod
+    async def get_firewall_status(cls) -> Dict[str, Any]:
+        res = await cls.run_powershell("(Get-NetFirewallProfile | Where-Object {$_.Enabled -eq $true}).Count")
+        enabled = res["success"] and res["stdout"].strip().isdigit() and int(res["stdout"].strip()) > 0
+        ports = await cls.get_listening_ports()
+        return {
+            "os_type": "windows",
+            "backend_name": "Windows Defender Firewall",
+            "supported": True,
+            "firewall_enabled": enabled,
+            "alf_state": 1 if enabled else 0,
+            "alf_state_text": "Active" if enabled else "Disabled",
+            "stealth_mode": False,
+            "block_all": False,
+            "allow_signed_builtin": False,
+            "allow_signed_downloaded": False,
+            "alf_apps": [],
+            "pf_enabled": None,
+            "pf_anchor_installed": False,
+            "pf_syntax_valid": True,
+            "pf_conf_path": "",
+            "pf_conf_preview": "",
+            "staged_rules_count": 0,
+            "can_enforce_directly": True,
+            "supports_admin_prompt": False,
+            "apply_command": "",
+            "listening_ports": ports,
+        }
+
+    @classmethod
+    async def set_firewall_setting(cls, setting: str, enabled: bool, use_admin_prompt: bool = False) -> Dict[str, Any]:
+        if setting.lower() != "firewall":
+            return {"success": False, "message": f"Setting '{setting}' is specific to macOS."}
+        val = "True" if enabled else "False"
+        cmd = f"Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled {val}"
+        res = await cls.run_powershell(cmd)
+        return {
+            "success": res["success"],
+            "applied_to_os": res["success"],
+            "requires_terminal": not res["success"],
+            "command": cmd,
+            "message": f"Windows Defender Firewall {'enabled' if enabled else 'disabled'}." if res["success"] else (res["stderr"] or "Administrator privileges required."),
         }

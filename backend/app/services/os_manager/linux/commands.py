@@ -120,5 +120,84 @@ class LinuxCommands:
         res = await cls.run_bash(cmd)
         return {
             "success": res["success"],
+            "applied_to_os": res["success"],
             "message": f"UFW rule removed: {name}" if res["success"] else res["stderr"]
+        }
+
+    @classmethod
+    async def get_listening_ports(cls) -> List[Dict[str, Any]]:
+        ports: List[Dict[str, Any]] = []
+        seen = set()
+        res = await cls.run_bash("ss -tulnp 2>/dev/null || netstat -tuln 2>/dev/null")
+        if res["success"] and res["stdout"]:
+            for line in res["stdout"].splitlines()[1:]:
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                proto = "UDP" if parts[0].lower().startswith("udp") else "TCP"
+                local_ep = parts[4] if len(parts) > 4 else parts[3]
+                if ":" not in local_ep:
+                    continue
+                addr, port_str = local_ep.rsplit(":", 1)
+                addr = addr.strip("[]") or "*"
+                if not port_str.isdigit():
+                    continue
+                is_local = addr in ("127.0.0.1", "::1", "localhost")
+                key = (port_str, proto, "localhost" if is_local else "all")
+                if key in seen:
+                    continue
+                seen.add(key)
+                ports.append({
+                    "port": port_str,
+                    "protocol": proto,
+                    "address": addr,
+                    "scope": "Localhost" if is_local else "All Interfaces",
+                    "process": parts[-1][:40] if "users:" in parts[-1] else "service",
+                    "pid": None,
+                    "user": "",
+                })
+        return sorted(ports, key=lambda x: int(x["port"]))
+
+    @classmethod
+    async def get_firewall_status(cls) -> Dict[str, Any]:
+        res = await cls.run_bash("ufw status 2>&1")
+        out = res["stdout"] or ""
+        enabled = "status: active" in out.lower()
+        ports = await cls.get_listening_ports()
+        return {
+            "os_type": "linux",
+            "backend_name": "UFW (Linux)",
+            "supported": True,
+            "firewall_enabled": enabled,
+            "alf_state": 1 if enabled else 0,
+            "alf_state_text": "Active" if enabled else "Inactive",
+            "stealth_mode": False,
+            "block_all": False,
+            "allow_signed_builtin": False,
+            "allow_signed_downloaded": False,
+            "alf_apps": [],
+            "pf_enabled": None,
+            "pf_anchor_installed": False,
+            "pf_syntax_valid": True,
+            "pf_conf_path": "",
+            "pf_conf_preview": "",
+            "staged_rules_count": 0,
+            "can_enforce_directly": True,
+            "supports_admin_prompt": False,
+            "apply_command": "sudo ufw reload",
+            "listening_ports": ports,
+        }
+
+    @classmethod
+    async def set_firewall_setting(cls, setting: str, enabled: bool, use_admin_prompt: bool = False) -> Dict[str, Any]:
+        if setting.lower() != "firewall":
+            return {"success": False, "message": f"Setting '{setting}' is specific to macOS."}
+        cmd = "ufw --force enable" if enabled else "ufw disable"
+        res = await cls.run_bash(cmd)
+        return {
+            "success": res["success"],
+            "applied_to_os": res["success"],
+            "requires_terminal": not res["success"],
+            "command": f"sudo {cmd}",
+            "message": f"UFW {'enabled' if enabled else 'disabled'}." if res["success"] else (res["stderr"] or "Failed to update UFW state."),
         }
