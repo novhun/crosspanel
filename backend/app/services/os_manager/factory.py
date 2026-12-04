@@ -132,6 +132,15 @@ class UnifiedOSManager(BaseOSManager):
         else:
             return await LinuxCommands.get_firewall_status()
 
+    async def get_listening_ports(self) -> List[Dict[str, Any]]:
+        os_type = self.os_name
+        if os_type == "windows":
+            return await WindowsCommands.get_listening_ports()
+        elif os_type == "mac":
+            return await MacCommands.get_listening_ports()
+        else:
+            return await LinuxCommands.get_listening_ports()
+
     async def set_firewall_setting(self, setting: str, enabled: bool, use_admin_prompt: bool = False) -> Dict[str, Any]:
         os_type = self.os_name
         if os_type == "windows":

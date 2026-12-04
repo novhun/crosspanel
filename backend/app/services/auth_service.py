@@ -71,6 +71,20 @@ class AuthService:
         return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
     @staticmethod
+    def create_2fa_temp_token(user: User, expires_minutes: int = 5) -> str:
+        """Generate a short-lived JWT strictly scoped for completing a 2FA login challenge."""
+        expire = datetime.utcnow() + timedelta(minutes=expires_minutes)
+        payload = {
+            "sub": str(user.id),
+            "username": user.username,
+            "purpose": "2fa_login",
+            "jti": secrets.token_hex(12),
+            "exp": expire,
+            "iat": datetime.utcnow(),
+        }
+        return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+    @staticmethod
     def decode_jwt_token(token: str) -> Optional[Dict[str, Any]]:
         """Decode and validate a JWT Bearer access token."""
         try:

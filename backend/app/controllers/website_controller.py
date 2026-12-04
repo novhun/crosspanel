@@ -1,13 +1,15 @@
 import json
 import os
+import platform
 import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import urllib.request
 import zipfile
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +26,7 @@ from app.services.env_sync_service import (
     format_env_text,
     sync_website_to_deployed_app,
 )
+from app.services.package_manager import PackageManagerService
 
 router = APIRouter(prefix="/websites", tags=["Website Management"])
 
@@ -103,12 +106,31 @@ def _is_wordpress_site(row: Website) -> bool:
     return "wordpress" in haystack
 
 
+def _resolve_ssl_cert_paths(root: str, domain: str) -> Tuple[Optional[str], Optional[str]]:
+    candidates: List[Tuple[str, str]] = []
+    if domain:
+        candidates.append((
+            f"/etc/letsencrypt/live/{domain}/fullchain.pem",
+            f"/etc/letsencrypt/live/{domain}/privkey.pem",
+        ))
+        if root:
+            candidates.append((
+                os.path.join(root, ".ssl", f"{domain}.crt"),
+                os.path.join(root, ".ssl", f"{domain}.key"),
+            ))
+    for cert_path, key_path in candidates:
+        if os.path.isfile(cert_path) and os.path.isfile(key_path):
+            return cert_path, key_path
+    return None, None
+
+
 def _serialize_website(row: Website) -> Dict[str, Any]:
     try:
         server_configs = json.loads(row.server_configs or "{}")
     except Exception:
         server_configs = {}
     env_text = _read_env_file(row.root or "", row.env_vars or "")
+    ssl_cert_path, ssl_key_path = _resolve_ssl_cert_paths(row.root or "", row.domain or "")
     return {
         "id": row.id,
         "domain": row.domain,
@@ -135,6 +157,8 @@ def _serialize_website(row: Website) -> Dict[str, Any]:
         "serverConfigs": server_configs if isinstance(server_configs, dict) else {},
         "sourceApp": row.source_app,
         "isWordPress": _is_wordpress_site(row),
+        "sslCertPath": ssl_cert_path,
+        "sslKeyPath": ssl_key_path,
     }
 
 
@@ -345,6 +369,323 @@ async def update_website(
     return _serialize_website(row)
 
 
+def _find_web_server_binary(engine: str) -> Optional[str]:
+    is_apache = engine.lower() == "apache"
+    if is_apache:
+        names = ["apachectl", "apache2ctl", "httpd", "httpd.exe"]
+        extra_paths = [
+            "/opt/homebrew/bin/apachectl",
+            "/opt/homebrew/bin/httpd",
+            "/usr/local/bin/apachectl",
+            "/usr/local/bin/httpd",
+            "/usr/sbin/apache2ctl",
+            "/usr/sbin/apachectl",
+            "/usr/sbin/httpd",
+            r"C:\Apache24\bin\httpd.exe",
+            r"C:\xampp\apache\bin\httpd.exe",
+        ]
+    else:
+        names = ["nginx", "nginx.exe"]
+        extra_paths = [
+            "/opt/homebrew/bin/nginx",
+            "/usr/local/bin/nginx",
+            "/usr/sbin/nginx",
+            "/sbin/nginx",
+            r"C:\nginx\nginx.exe",
+        ]
+
+    for name in names:
+        found = PackageManagerService.find_binary(name)
+        if found:
+            return found
+    for path in extra_paths:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _get_vhost_targets(engine: str) -> List[Dict[str, Optional[str]]]:
+    sys_name = platform.system().lower()
+    is_apache = engine.lower() == "apache"
+    if sys_name == "darwin":
+        if is_apache:
+            return [
+                {"dir": "/opt/homebrew/etc/httpd/extra/vhosts", "enabled_dir": None},
+                {"dir": "/opt/homebrew/etc/httpd/extra", "enabled_dir": None},
+                {"dir": "/usr/local/etc/httpd/extra", "enabled_dir": None},
+                {"dir": "/etc/apache2/other", "enabled_dir": None},
+            ]
+        return [
+            {"dir": "/opt/homebrew/etc/nginx/servers", "enabled_dir": None},
+            {"dir": "/usr/local/etc/nginx/servers", "enabled_dir": None},
+        ]
+    if sys_name == "windows":
+        if is_apache:
+            return [
+                {"dir": r"C:\Apache24\conf\extra", "enabled_dir": None},
+                {"dir": r"C:\xampp\apache\conf\extra", "enabled_dir": None},
+            ]
+        return [
+            {"dir": r"C:\nginx\conf\sites", "enabled_dir": None},
+            {"dir": r"C:\nginx\conf\conf.d", "enabled_dir": None},
+        ]
+    # Linux
+    if is_apache:
+        return [
+            {"dir": "/etc/apache2/sites-available", "enabled_dir": "/etc/apache2/sites-enabled"},
+            {"dir": "/etc/httpd/conf.d", "enabled_dir": None},
+        ]
+    return [
+        {"dir": "/etc/nginx/sites-available", "enabled_dir": "/etc/nginx/sites-enabled"},
+        {"dir": "/etc/nginx/conf.d", "enabled_dir": None},
+    ]
+
+
+def _lint_server_config_structure(engine: str, config_text: str) -> Tuple[bool, List[str], List[str]]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    is_apache = engine.lower() == "apache"
+
+    # Strip full-line comments for structural validation
+    code_lines = [
+        line for line in config_text.splitlines() if not line.lstrip().startswith("#")
+    ]
+    cleaned = "\n".join(code_lines)
+
+    if is_apache:
+        open_vh = len(re.findall(r"<VirtualHost\b", cleaned, flags=re.IGNORECASE))
+        close_vh = len(re.findall(r"</VirtualHost>", cleaned, flags=re.IGNORECASE))
+        if open_vh == 0:
+            errors.append("Missing <VirtualHost ...> block.")
+        elif open_vh != close_vh:
+            errors.append(f"Unbalanced <VirtualHost> tags ({open_vh} opened, {close_vh} closed).")
+
+        for tag in ("Directory", "IfModule", "FilesMatch", "Location", "Proxy"):
+            opened = len(re.findall(rf"<{tag}\b", cleaned, flags=re.IGNORECASE))
+            closed = len(re.findall(rf"</{tag}>", cleaned, flags=re.IGNORECASE))
+            if opened != closed:
+                errors.append(f"Unbalanced <{tag}> tags ({opened} opened, {closed} closed).")
+
+        if not re.search(r"^\s*ServerName\s+\S+", cleaned, flags=re.IGNORECASE | re.MULTILINE):
+            warnings.append("No ServerName directive found.")
+        if re.search(r"Options\s+[^\n]*\+Indexes", cleaned, flags=re.IGNORECASE):
+            warnings.append("Directory listing (+Indexes) is enabled; prefer `-Indexes` in production.")
+        if re.search(r"SSLProtocol\b[^\n]*(?<!-)SSLv3", cleaned, flags=re.IGNORECASE):
+            warnings.append("Insecure SSLv3 protocol detected.")
+    else:
+        depth = 0
+        for idx, line in enumerate(code_lines, start=1):
+            for ch in line:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth < 0:
+                        errors.append(f"Unexpected closing brace '}}' on line {idx}.")
+                        break
+            if depth < 0:
+                break
+        if depth > 0:
+            errors.append(f"Unclosed '{{' brace ({depth} unclosed block(s)).")
+
+        if not re.search(r"\bserver\s*\{", cleaned):
+            errors.append("Missing `server { ... }` block.")
+        if not re.search(r"\bserver_name\s+[^;]+;", cleaned):
+            warnings.append("No `server_name` directive found.")
+        if re.search(r"\bserver_tokens\s+on\s*;", cleaned):
+            warnings.append("`server_tokens on;` exposes Nginx version; use `server_tokens off;` in production.")
+        if re.search(r"ssl_protocols\b[^;]*\b(?:SSLv3|TLSv1\b|TLSv1\.1)\b", cleaned):
+            warnings.append("Legacy TLS/SSL protocol detected; restrict `ssl_protocols` to `TLSv1.2 TLSv1.3;`.")
+        if re.search(r"\bip_hash\s*;", cleaned) and re.search(r"\bbackup\s*;", cleaned):
+            errors.append("Nginx does not allow `backup` servers inside an `ip_hash` upstream block.")
+
+    return len(errors) == 0, errors, warnings
+
+
+def _run_web_server_syntax_test(
+    engine: str,
+    binary_path: Optional[str],
+    config_text: str,
+    system_applied: bool = False,
+) -> Tuple[bool, str, List[str]]:
+    struct_ok, struct_errors, warnings = _lint_server_config_structure(engine, config_text)
+    if not struct_ok:
+        return False, "Syntax lint failed:\n- " + "\n- ".join(struct_errors), warnings
+
+    is_apache = engine.lower() == "apache"
+    if not binary_path:
+        return (
+            True,
+            f"Structure & production lint passed ({engine} binary not installed locally).",
+            warnings,
+        )
+
+    if is_apache:
+        try:
+            proc = subprocess.run(
+                [binary_path, "-t"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            raw_out = (proc.stderr or proc.stdout or "").strip()
+            if proc.returncode == 0:
+                prefix = "Apache syntax check passed" if system_applied else "Structure lint passed · System Apache check"
+                return True, f"{prefix}: {raw_out or 'Syntax OK'}", warnings
+            if not system_applied:
+                warnings.append(f"Host Apache reported: {raw_out}")
+                return True, f"Edited vhost structure valid. (Host Apache -t warning: {raw_out})", warnings
+            return False, raw_out or "Apache syntax test failed.", warnings
+        except Exception as exc:
+            warnings.append(f"Could not execute {binary_path} -t: {exc}")
+            return True, f"Structure lint passed (could not run {binary_path} -t: {exc}).", warnings
+
+    # Nginx syntax test
+    if system_applied:
+        try:
+            proc = subprocess.run([binary_path, "-t"], capture_output=True, text=True, timeout=8)
+            raw_out = (proc.stderr or proc.stdout or "").strip()
+            return proc.returncode == 0, raw_out or ("syntax is ok" if proc.returncode == 0 else "nginx -t failed"), warnings
+        except Exception as exc:
+            return False, f"Failed to run nginx -t: {exc}", warnings
+
+    # Isolated standalone Nginx validation before writing to system directories
+    with tempfile.TemporaryDirectory(prefix="cp_nginx_test_") as tmpdir:
+        site_conf = os.path.join(tmpdir, "site.conf")
+        main_conf = os.path.join(tmpdir, "nginx.conf")
+        pid_file = os.path.join(tmpdir, "nginx.pid")
+        err_log = os.path.join(tmpdir, "error.log")
+
+        # Rewrite log paths & missing SSL cert paths only for isolated syntax check
+        # while warning if SSL cert files do not exist yet on disk.
+        test_snippet = config_text
+        cert_matches = re.findall(r'ssl_certificate(?:_key)?\s+"?([^";\s]+)"?\s*;', test_snippet)
+        missing_certs = [c for c in cert_matches if not os.path.isfile(c)]
+        if missing_certs:
+            warnings.append(
+                "SSL certificate file(s) not found on disk yet: " + ", ".join(sorted(set(missing_certs)))
+            )
+
+        test_snippet = re.sub(
+            r"^\s*(?:access_log|error_log)\s+[^;]+;",
+            "  access_log off;",
+            test_snippet,
+            flags=re.MULTILINE,
+        )
+        # Comment out fastcgi_params include if not present in temp prefix
+        test_snippet = re.sub(
+            r"^\s*include\s+fastcgi_params\s*;",
+            "    # include fastcgi_params;",
+            test_snippet,
+            flags=re.MULTILINE,
+        )
+
+        with open(site_conf, "w", encoding="utf-8") as f:
+            f.write(test_snippet + "\n")
+
+        nginx_wrapper = (
+            f"pid {pid_file};\n"
+            f"error_log {err_log};\n"
+            "events { worker_connections 128; }\n"
+            "http {\n"
+            "  default_type application/octet-stream;\n"
+            "  access_log off;\n"
+            f"  client_body_temp_path {tmpdir};\n"
+            f"  proxy_temp_path {tmpdir};\n"
+            f"  fastcgi_temp_path {tmpdir};\n"
+            f"  uwsgi_temp_path {tmpdir};\n"
+            f"  scgi_temp_path {tmpdir};\n"
+            f"  include {site_conf};\n"
+            "}\n"
+        )
+        with open(main_conf, "w", encoding="utf-8") as f:
+            f.write(nginx_wrapper)
+
+        try:
+            proc = subprocess.run(
+                [binary_path, "-t", "-c", main_conf, "-p", tmpdir, "-e", err_log],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            raw_out = (proc.stderr or proc.stdout or "").strip()
+            if proc.returncode == 0:
+                return True, f"nginx -t syntax is ok\n{raw_out}".strip(), warnings
+            # Older nginx (<1.19.5) doesn't accept -e; retry without -e
+            if "invalid option" in raw_out.lower():
+                proc = subprocess.run(
+                    [binary_path, "-t", "-c", main_conf, "-p", tmpdir],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                raw_out = (proc.stderr or proc.stdout or "").strip()
+                if proc.returncode == 0:
+                    return True, f"nginx -t syntax is ok\n{raw_out}".strip(), warnings
+            # If the ONLY error is missing SSL certificate file before cert issuance, surface as warning
+            if missing_certs and ("cannot load certificate" in raw_out.lower() or "no such file" in raw_out.lower()):
+                return (
+                    True,
+                    f"Nginx directive syntax is valid (issue SSL certificate first before enabling HTTPS).\n{raw_out}",
+                    warnings,
+                )
+            return False, raw_out or "nginx -t failed", warnings
+        except Exception as exc:
+            return True, f"Structure lint passed (isolated nginx -t unavailable: {exc})", warnings
+
+
+def _reload_web_server(engine: str, binary_path: Optional[str]) -> Tuple[bool, str]:
+    if not binary_path:
+        return False, f"{engine} binary not found; skipped live reload."
+    is_apache = engine.lower() == "apache"
+    cmd = [binary_path, "-k", "graceful"] if is_apache else [binary_path, "-s", "reload"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        out = (proc.stderr or proc.stdout or "").strip()
+        if proc.returncode == 0:
+            return True, out or f"{engine} reloaded gracefully."
+        return False, out or f"{engine} reload exited with code {proc.returncode}."
+    except Exception as exc:
+        return False, f"{engine} reload failed: {exc}"
+
+
+@router.post("/{site_id}/test-config")
+async def test_website_server_config(
+    site_id: int,
+    payload: Dict[str, Any],
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    res = await db.execute(select(Website).where(Website.id == site_id))
+    row = res.scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="Website not found")
+    await _ensure_site_access(db, current_user, row.domain)
+
+    engine = str(payload.get("engine") or row.engine or "Nginx")
+    config_text = str(payload.get("config") or "").strip()
+    if not config_text:
+        raise HTTPException(status_code=400, detail="Server configuration cannot be empty.")
+
+    binary_path = _find_web_server_binary(engine)
+    syntax_ok, syntax_output, warnings = _run_web_server_syntax_test(
+        engine=engine,
+        binary_path=binary_path,
+        config_text=config_text,
+        system_applied=False,
+    )
+    return {
+        "success": syntax_ok,
+        "syntax_ok": syntax_ok,
+        "engine": engine,
+        "binary_found": bool(binary_path),
+        "binary_path": binary_path,
+        "output": syntax_output,
+        "warnings": warnings,
+        "message": f"{engine} syntax check passed" if syntax_ok else f"{engine} syntax check failed",
+    }
+
+
 @router.post("/{site_id}/apply-config")
 async def apply_website_server_config(
     site_id: int,
@@ -363,6 +704,19 @@ async def apply_website_server_config(
     if not config_text:
         raise HTTPException(status_code=400, detail="Server configuration cannot be empty.")
 
+    # Pre-validate structure before touching disk
+    struct_ok, struct_errors, warnings = _lint_server_config_structure(engine, config_text)
+    if not struct_ok:
+        return {
+            "success": False,
+            "syntax_ok": False,
+            "reloaded": False,
+            "written_paths": [],
+            "warnings": warnings,
+            "output": "Config validation failed:\n- " + "\n- ".join(struct_errors),
+            "message": f"{engine} configuration has syntax errors and was not applied.",
+        }
+
     try:
         configs = json.loads(row.server_configs or "{}")
     except Exception:
@@ -373,42 +727,125 @@ async def apply_website_server_config(
     await db.commit()
 
     written_paths: List[str] = []
+    local_conf: Optional[str] = None
     if row.root and os.path.isdir(row.root):
         local_conf = os.path.join(row.root, f".crosspanel_{engine.lower()}.conf")
         with open(local_conf, "w", encoding="utf-8") as f:
             f.write(config_text + "\n")
         written_paths.append(local_conf)
 
-    # Try writing to system Nginx/Apache vhost directory if writable
-    vhost_dirs = (
-        ["/opt/homebrew/etc/nginx/servers", "/usr/local/etc/nginx/servers", "/etc/nginx/sites-enabled"]
-        if engine.lower() == "nginx"
-        else ["/opt/homebrew/etc/httpd/extra", "/etc/apache2/sites-enabled"]
-    )
-    for d in vhost_dirs:
-        if os.path.isdir(d) and os.access(d, os.W_OK):
-            sys_conf = os.path.join(d, f"{row.domain}.conf")
+    # Try writing to OS Nginx/Apache vhost directory if writable
+    safe_domain = re.sub(r"[^a-zA-Z0-9._-]+", "_", row.domain or f"site_{row.id}")
+    sys_conf: Optional[str] = None
+    sys_previous: Optional[str] = None
+    sys_symlink: Optional[str] = None
+    unwritable_target_dir: Optional[str] = None
+    unwritable_enabled_dir: Optional[str] = None
+
+    for target_spec in _get_vhost_targets(engine):
+        target_dir = target_spec["dir"]
+        enabled_dir = target_spec["enabled_dir"]
+        if not target_dir or not os.path.isdir(target_dir):
+            continue
+        if os.access(target_dir, os.W_OK):
+            sys_conf = os.path.join(target_dir, f"{safe_domain}.conf")
+            if os.path.isfile(sys_conf):
+                try:
+                    with open(sys_conf, "r", encoding="utf-8", errors="replace") as prev_f:
+                        sys_previous = prev_f.read()
+                except Exception:
+                    sys_previous = None
             with open(sys_conf, "w", encoding="utf-8") as f:
                 f.write(config_text + "\n")
             written_paths.append(sys_conf)
+            if enabled_dir and os.path.isdir(enabled_dir) and os.access(enabled_dir, os.W_OK):
+                link_path = os.path.join(enabled_dir, f"{safe_domain}.conf")
+                if not os.path.exists(link_path):
+                    try:
+                        os.symlink(sys_conf, link_path)
+                        sys_symlink = link_path
+                        written_paths.append(link_path)
+                    except Exception:
+                        pass
             break
+        elif unwritable_target_dir is None:
+            unwritable_target_dir = target_dir
+            unwritable_enabled_dir = enabled_dir
 
-    syntax_ok = True
-    syntax_output = "Config saved locally."
-    if engine.lower() == "nginx":
-        nginx_bin = shutil.which("nginx") or ("/opt/homebrew/bin/nginx" if os.path.exists("/opt/homebrew/bin/nginx") else None)
-        if nginx_bin:
-            proc = subprocess.run([nginx_bin, "-t"], capture_output=True, text=True, timeout=5)
-            syntax_ok = proc.returncode == 0
-            syntax_output = (proc.stderr or proc.stdout or "").strip()
-            if syntax_ok:
-                subprocess.run([nginx_bin, "-s", "reload"], capture_output=True, text=True, timeout=5)
+    binary_path = _find_web_server_binary(engine)
+    syntax_ok, syntax_output, test_warnings = _run_web_server_syntax_test(
+        engine=engine,
+        binary_path=binary_path,
+        config_text=config_text,
+        system_applied=bool(sys_conf),
+    )
+    warnings.extend(w for w in test_warnings if w not in warnings)
+
+    # Automatic rollback if system vhost failed real server syntax check
+    if not syntax_ok and sys_conf:
+        try:
+            if sys_previous is not None:
+                with open(sys_conf, "w", encoding="utf-8") as f:
+                    f.write(sys_previous)
+            else:
+                os.remove(sys_conf)
+                if sys_symlink and os.path.islink(sys_symlink):
+                    os.remove(sys_symlink)
+            syntax_output = f"{syntax_output}\n[CrossPanel] Rolled back {sys_conf} to preserve live server state."
+        except Exception:
+            pass
+
+    reloaded = False
+    reload_note = ""
+    if syntax_ok and sys_conf and binary_path:
+        reloaded, reload_note = _reload_web_server(engine, binary_path)
+        if reload_note:
+            syntax_output = f"{syntax_output}\n{reload_note}".strip()
+
+    requires_terminal = False
+    terminal_command: Optional[str] = None
+    if syntax_ok and not sys_conf and unwritable_target_dir and local_conf:
+        requires_terminal = True
+        dest_file = os.path.join(unwritable_target_dir, f"{safe_domain}.conf")
+        if engine.lower() == "apache":
+            enable_step = (
+                f" && sudo ln -sf '{dest_file}' '{os.path.join(unwritable_enabled_dir, safe_domain + '.conf')}'"
+                if unwritable_enabled_dir
+                else ""
+            )
+            test_reload = "sudo apachectl -t && sudo apachectl -k graceful"
+        else:
+            enable_step = (
+                f" && sudo ln -sf '{dest_file}' '{os.path.join(unwritable_enabled_dir, safe_domain + '.conf')}'"
+                if unwritable_enabled_dir
+                else ""
+            )
+            test_reload = "sudo nginx -t && sudo nginx -s reload"
+        terminal_command = f"sudo cp '{local_conf}' '{dest_file}'{enable_step} && {test_reload}"
+
+    status_msg = (
+        f"{engine} configuration applied & reloaded"
+        if (syntax_ok and reloaded)
+        else (
+            f"{engine} configuration validated & saved"
+            + (f" ({written_paths[-1]})" if written_paths else "")
+            if syntax_ok
+            else f"{engine} syntax check failed"
+        )
+    )
 
     return {
         "success": syntax_ok,
+        "syntax_ok": syntax_ok,
+        "reloaded": reloaded,
+        "binary_found": bool(binary_path),
+        "binary_path": binary_path,
         "written_paths": written_paths,
+        "warnings": warnings,
+        "requires_terminal": requires_terminal,
+        "command": terminal_command,
         "output": syntax_output,
-        "message": f"{engine} configuration saved" + (f" ({written_paths[0]})" if written_paths else ""),
+        "message": status_msg,
     }
 
 

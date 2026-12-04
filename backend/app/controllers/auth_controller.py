@@ -9,12 +9,31 @@ from datetime import datetime
 from app.db.database import get_db
 from app.models.user import User, ApiToken, AuthSession
 from app.services.auth_service import AuthService
+from app.services.totp_service import (
+    build_otpauth_uri,
+    format_secret_human,
+    generate_qr_svg_data_uri,
+    generate_totp_secret,
+    verify_totp_code,
+)
 
 router = APIRouter(prefix="/auth", tags=["Authentication & Security"])
 
 class LoginRequest(BaseModel):
     username: str
     password: str
+    otp_code: Optional[str] = None
+
+class VerifyLogin2FARequest(BaseModel):
+    temp_token: str
+    code: str
+
+class Verify2FARequest(BaseModel):
+    code: str
+
+class Disable2FARequest(BaseModel):
+    password: Optional[str] = None
+    code: Optional[str] = None
 
 class ChangePasswordRequest(BaseModel):
     current_password: str
@@ -47,7 +66,7 @@ async def get_current_user(
     if credentials and credentials.credentials:
         token = credentials.credentials.strip()
         payload = AuthService.decode_jwt_token(token)
-        if payload and "sub" in payload:
+        if payload and "sub" in payload and payload.get("purpose") != "2fa_login":
             try:
                 user_id = int(payload["sub"])
             except (TypeError, ValueError):
@@ -95,6 +114,39 @@ async def require_staff(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+async def _finalize_login_session(user: User, request: Request, db: AsyncSession) -> Dict[str, Any]:
+    # Auto-sync SubAccount role if email belongs to a sub_accounts record
+    from app.models.settings import SubAccount
+    sub_res = await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    if sub_res.scalar_one_or_none() and (user.role or "").lower() not in ("superadmin", "administrator"):
+        user.role = "SubAccount"
+
+    user.last_login = datetime.utcnow()
+    token = AuthService.create_jwt_token(user)
+
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    user_agent = request.headers.get("user-agent", "Browser")[:250]
+    decoded = AuthService.decode_jwt_token(token) or {}
+    session_record = AuthSession(
+        user_id=user.id,
+        token_jti=decoded.get("jti", ""),
+        ip_address=client_ip,
+        user_agent=user_agent,
+        last_active=datetime.utcnow(),
+        is_active=True
+    )
+    db.add(session_record)
+    await db.commit()
+
+    return {
+        "success": True,
+        "requires_2fa": False,
+        "access_token": token,
+        "token_type": "bearer",
+        "user": user.to_dict()
+    }
+
+
 @router.post("/login")
 async def login(req: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
     # Find user by username or email
@@ -108,36 +160,52 @@ async def login(req: LoginRequest, request: Request, db: AsyncSession = Depends(
     if user.status != "active":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is disabled. Contact system administrator.")
 
-    # Auto-sync SubAccount role if email belongs to a sub_accounts record
-    from app.models.settings import SubAccount
-    sub_res = await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
-    if sub_res.scalar_one_or_none() and (user.role or "").lower() not in ("superadmin", "administrator"):
-        user.role = "SubAccount"
+    # Enforce 2FA when enabled and configured with a TOTP secret
+    if user.two_factor_enabled and user.two_factor_secret:
+        if not req.otp_code:
+            temp_token = AuthService.create_2fa_temp_token(user)
+            return {
+                "success": True,
+                "requires_2fa": True,
+                "temp_token": temp_token,
+                "username": user.username,
+                "display_name": user.display_name or user.username,
+                "message": "Enter the 6-digit code from your authenticator app.",
+            }
+        if not verify_totp_code(user.two_factor_secret, req.otp_code):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid 2FA verification code. Please check your authenticator app and try again.",
+            )
 
-    # Update last login
-    user.last_login = datetime.utcnow()
-    token = AuthService.create_jwt_token(user)
+    return await _finalize_login_session(user, request, db)
 
-    # Record session
-    client_ip = request.client.host if request.client else "127.0.0.1"
-    user_agent = request.headers.get("user-agent", "Browser")[:250]
-    session_record = AuthSession(
-        user_id=user.id,
-        token_jti=AuthService.decode_jwt_token(token).get("jti", ""),
-        ip_address=client_ip,
-        user_agent=user_agent,
-        last_active=datetime.utcnow(),
-        is_active=True
-    )
-    db.add(session_record)
-    await db.commit()
 
-    return {
-        "success": True,
-        "access_token": token,
-        "token_type": "bearer",
-        "user": user.to_dict()
-    }
+@router.post("/login/verify-2fa")
+async def verify_login_2fa(req: VerifyLogin2FARequest, request: Request, db: AsyncSession = Depends(get_db)):
+    payload = AuthService.decode_jwt_token((req.temp_token or "").strip())
+    if not payload or payload.get("purpose") != "2fa_login" or "sub" not in payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="2FA verification session expired. Please sign in with your password again.",
+        )
+
+    try:
+        user_id = int(payload["sub"])
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid 2FA token.")
+
+    user = await db.get(User, user_id)
+    if not user or user.status != "active":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is not active.")
+
+    if not user.two_factor_secret or not verify_totp_code(user.two_factor_secret, req.code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid 6-digit authenticator code. Please try again.",
+        )
+
+    return await _finalize_login_session(user, request, db)
 
 
 @router.get("/me")
@@ -262,19 +330,123 @@ async def revoke_token(
     return {"success": True, "message": "API token revoked successfully."}
 
 
+@router.post("/2fa/setup")
+async def setup_2fa(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Generate a new RFC 6238 TOTP secret and offline QR code for the signed-in account."""
+    secret = generate_totp_secret()
+    user.two_factor_secret = secret
+    user.updated_at = datetime.utcnow()
+    await db.commit()
+
+    account_label = user.email or user.username
+    otpauth_url = build_otpauth_uri(secret, account_label, issuer="CrossPanel")
+    qr_svg_data_uri = generate_qr_svg_data_uri(otpauth_url)
+
+    return {
+        "success": True,
+        "secret": secret,
+        "secret_formatted": format_secret_human(secret),
+        "otpauth_url": otpauth_url,
+        "qr_svg_data_uri": qr_svg_data_uri,
+        "issuer": "CrossPanel",
+        "account": account_label,
+        "two_factor_enabled": bool(user.two_factor_enabled),
+    }
+
+
+@router.post("/2fa/verify")
+async def verify_2fa_enrollment(
+    req: Verify2FARequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Verify the 6-digit authenticator code and activate 2FA on the signed-in account."""
+    if not user.two_factor_secret:
+        raise HTTPException(status_code=400, detail="2FA setup has not been initiated. Generate a QR code first.")
+    if not verify_totp_code(user.two_factor_secret, req.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit code. Check your authenticator app clock and try again.")
+
+    user.two_factor_enabled = True
+    user.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(user)
+
+    return {
+        "success": True,
+        "two_factor_enabled": True,
+        "user": user.to_dict(),
+        "message": "Two-factor authentication is now enabled. You will be asked for a 6-digit code at login.",
+    }
+
+
+@router.post("/2fa/disable")
+async def disable_2fa(
+    req: Disable2FARequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Disable 2FA after verifying either a valid 6-digit TOTP code or the account password."""
+    verified = False
+    if req.code and user.two_factor_secret and verify_totp_code(user.two_factor_secret, req.code):
+        verified = True
+    elif req.password and AuthService.verify_password(req.password, user.password_hash):
+        verified = True
+    elif not user.two_factor_secret:
+        verified = True
+
+    if not verified:
+        raise HTTPException(
+            status_code=400,
+            detail="Please confirm with your current password or a valid 6-digit authenticator code to disable 2FA.",
+        )
+
+    user.two_factor_enabled = False
+    user.two_factor_secret = None
+    user.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(user)
+
+    return {
+        "success": True,
+        "two_factor_enabled": False,
+        "user": user.to_dict(),
+        "message": "Two-factor authentication has been disabled.",
+    }
+
+
 @router.post("/2fa/toggle")
 async def toggle_2fa(
     req: Toggle2FARequest,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    user.two_factor_enabled = req.enabled
-    await db.commit()
+    if not req.enabled:
+        user.two_factor_enabled = False
+        user.two_factor_secret = None
+        await db.commit()
+        return {
+            "success": True,
+            "two_factor_enabled": False,
+            "message": "Two-factor authentication has been disabled."
+        }
 
+    if not user.two_factor_secret or not req.code:
+        raise HTTPException(
+            status_code=400,
+            detail="Scan the QR code via /api/auth/2fa/setup and verify a 6-digit authenticator code to enable 2FA.",
+        )
+    if not verify_totp_code(user.two_factor_secret, req.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code.")
+
+    user.two_factor_enabled = True
+    await db.commit()
     return {
         "success": True,
-        "two_factor_enabled": user.two_factor_enabled,
-        "message": f"Two-factor authentication has been {'enabled' if user.two_factor_enabled else 'disabled'}."
+        "two_factor_enabled": True,
+        "message": "Two-factor authentication has been enabled."
     }
 
 

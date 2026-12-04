@@ -1,4 +1,7 @@
 import os
+import shutil
+import signal
+import subprocess
 import psutil
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
@@ -6,8 +9,11 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
+from app.controllers.auth_controller import require_admin
+from app.core.config import settings
 from app.db.database import get_db
-from app.models.settings import ManagedService
+from app.models.settings import DeployedApp, ManagedService
+from app.models.user import User
 from app.services.docker_service import DockerService
 from app.services.os_manager.factory import os_manager_factory
 from app.services.package_manager import get_os_type
@@ -35,6 +41,11 @@ class UninstallRequest(BaseModel):
 class ConfigSaveRequest(BaseModel):
     default_port: Optional[int] = None
     content: Optional[str] = None
+
+
+class EndPortRequest(BaseModel):
+    pid: Optional[int] = None
+    force: bool = False
 
 
 _PROCESS_KEYWORDS: Dict[str, tuple] = {
@@ -309,6 +320,291 @@ async def list_services(db: AsyncSession = Depends(get_db)):
         })
 
     return output
+
+
+def _read_app_pid_tree(app_name: str) -> set:
+    """Return PID + child PIDs belonging to a deployed CrossPanel app."""
+    pids = set()
+    pid_file = os.path.join(settings.PROJECTS_DIR, app_name, ".crosspanel.pid")
+    if not os.path.isfile(pid_file):
+        return pids
+    try:
+        root_pid = int(open(pid_file, "r", encoding="utf-8").read().strip())
+        pids.add(root_pid)
+        proc = psutil.Process(root_pid)
+        for child in proc.children(recursive=True):
+            pids.add(child.pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _get_process_cmdline(pid: Optional[int]) -> str:
+    if not pid:
+        return ""
+    try:
+        proc = psutil.Process(pid)
+        parts = proc.cmdline()
+        if parts:
+            return " ".join(parts)[:240]
+        return proc.name() or ""
+    except Exception:
+        return ""
+
+
+def _find_pids_on_port(port: int) -> List[int]:
+    pids: List[int] = []
+    if os.name != "nt" and shutil.which("lsof"):
+        try:
+            proc = subprocess.run(
+                ["lsof", "-t", f"-iTCP:{port}", "-sTCP:LISTEN", "-nP"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+            )
+            for line in (proc.stdout or "").splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    p = int(line)
+                    if p not in pids:
+                        pids.append(p)
+        except Exception:
+            pass
+    if not pids:
+        try:
+            for conn in psutil.net_connections(kind="tcp"):
+                if conn.status == "LISTEN" and conn.laddr and conn.laddr.port == port and conn.pid:
+                    if conn.pid not in pids:
+                        pids.append(int(conn.pid))
+        except Exception:
+            pass
+    return pids
+
+
+@router.get("/ports")
+async def list_running_ports(db: AsyncSession = Depends(get_db)):
+    """List all currently listening host ports, matched against deployed projects and managed services."""
+    raw_ports = await os_manager_factory.get_listening_ports()
+    apps = (await db.execute(select(DeployedApp))).scalars().all()
+    services = await _ensure_seed_services(db)
+
+    apps_by_port: Dict[int, DeployedApp] = {}
+    apps_by_pid: Dict[int, DeployedApp] = {}
+    for app in apps:
+        if app.port:
+            apps_by_port[int(app.port)] = app
+        for apid in _read_app_pid_tree(app.name):
+            apps_by_pid[apid] = app
+
+    service_by_port: Dict[int, ManagedService] = {}
+    for svc in services:
+        if svc.default_port:
+            service_by_port[int(svc.default_port)] = svc
+
+    self_pids = {os.getpid()}
+    try:
+        self_pids.add(os.getppid())
+    except Exception:
+        pass
+
+    enriched: List[Dict[str, Any]] = []
+    seen_ports = set()
+
+    for item in raw_ports:
+        port_str = str(item.get("port") or "")
+        if not port_str.isdigit():
+            continue
+        port_num = int(port_str)
+        scope = str(item.get("scope") or "All Interfaces")
+        dedup_key = (port_num, str(item.get("protocol") or "TCP"), scope)
+        if dedup_key in seen_ports:
+            continue
+        seen_ports.add(dedup_key)
+
+        pid_val = item.get("pid")
+        pid_int = int(pid_val) if isinstance(pid_val, int) or (isinstance(pid_val, str) and pid_val.isdigit()) else None
+        proc_name = str(item.get("process") or "unknown")
+        cmdline = _get_process_cmdline(pid_int)
+        low_proc = proc_name.lower()
+        low_cmd = cmdline.lower()
+
+        matched_app: Optional[DeployedApp] = None
+        if pid_int and pid_int in apps_by_pid:
+            matched_app = apps_by_pid[pid_int]
+        elif port_num in apps_by_port:
+            matched_app = apps_by_port[port_num]
+
+        matched_service: Optional[ManagedService] = None
+        if not matched_app:
+            svc_cand = service_by_port.get(port_num)
+            if svc_cand:
+                kws = _PROCESS_KEYWORDS.get(svc_cand.name, (svc_cand.name,))
+                if any(kw in low_proc or kw in low_cmd for kw in kws):
+                    matched_service = svc_cand
+            if not matched_service:
+                for svc_key, kws in _PROCESS_KEYWORDS.items():
+                    if any(kw in low_proc for kw in kws):
+                        matched_service = next((s for s in services if s.name == svc_key), None)
+                        if matched_service:
+                            break
+
+        is_panel = (
+            (pid_int is not None and pid_int in self_pids)
+            or port_num == int(settings.PORT)
+            or ("crosspanel" in low_cmd and ("uvicorn" in low_cmd or "vite" in low_cmd))
+        )
+
+        if matched_app:
+            owner_type = "project"
+            owner_label = matched_app.name
+            has_project = True
+            can_end = False
+            cannot_end_reason = f"Managed by project '{matched_app.name}'"
+        elif is_panel:
+            owner_type = "panel"
+            owner_label = "CrossPanel"
+            has_project = False
+            can_end = False
+            cannot_end_reason = "CrossPanel core process"
+        elif matched_service:
+            owner_type = "service"
+            owner_label = matched_service.display_name or matched_service.name
+            has_project = False
+            can_end = False
+            cannot_end_reason = f"Managed service ({matched_service.name})"
+        else:
+            owner_type = "unmanaged"
+            owner_label = "No Project"
+            has_project = False
+            if pid_int is None or pid_int <= 4:
+                can_end = False
+                cannot_end_reason = "System / root process"
+            else:
+                can_end = True
+                cannot_end_reason = ""
+
+        enriched.append({
+            "port": port_num,
+            "protocol": str(item.get("protocol") or "TCP"),
+            "address": str(item.get("address") or "*"),
+            "scope": scope,
+            "process": proc_name,
+            "pid": pid_int,
+            "user": str(item.get("user") or ""),
+            "command": cmdline,
+            "has_project": has_project,
+            "project_id": matched_app.id if matched_app else None,
+            "project_name": matched_app.name if matched_app else None,
+            "project_domain": matched_app.domain if matched_app else None,
+            "service_name": matched_service.name if matched_service else None,
+            "owner_type": owner_type,
+            "owner_label": owner_label,
+            "can_end": can_end,
+            "cannot_end_reason": cannot_end_reason,
+        })
+
+    return {
+        "os_type": get_os_type(),
+        "total_count": len(enriched),
+        "project_count": sum(1 for p in enriched if p["has_project"]),
+        "unmanaged_count": sum(1 for p in enriched if p["owner_type"] == "unmanaged"),
+        "endable_count": sum(1 for p in enriched if p["can_end"]),
+        "ports": enriched,
+    }
+
+
+@router.post("/ports/{port}/end")
+async def end_unmanaged_port(
+    port: int,
+    req: EndPortRequest = EndPortRequest(),
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Terminate the process listening on a port when it does not belong to a CrossPanel project."""
+    if port < 1 or port > 65535:
+        raise HTTPException(status_code=400, detail="Port must be between 1 and 65535.")
+    if port == int(settings.PORT):
+        raise HTTPException(status_code=400, detail=f"Cannot end CrossPanel's own backend port ({port}).")
+
+    # Block ending ports owned by a deployed CrossPanel project
+    project_row = (await db.execute(select(DeployedApp).where(DeployedApp.port == port))).scalar_one_or_none()
+    if project_row:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Port {port} is assigned to deployed project '{project_row.name}'. Stop it from the Deployments page instead.",
+        )
+
+    self_pids = {os.getpid()}
+    try:
+        self_pids.add(os.getppid())
+    except Exception:
+        pass
+
+    target_pids = _find_pids_on_port(port)
+    if req.pid and req.pid not in target_pids and req.pid > 4:
+        # Only accept explicitly passed PID if it actually exists
+        if psutil.pid_exists(req.pid):
+            target_pids.append(req.pid)
+
+    # Also verify none of those PIDs belong to any deployed app
+    all_apps = (await db.execute(select(DeployedApp))).scalars().all()
+    for app in all_apps:
+        app_pids = _read_app_pid_tree(app.name)
+        if any(pid in app_pids for pid in target_pids):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Process on port {port} belongs to project '{app.name}'. Stop it from Deployments.",
+            )
+
+    safe_pids = [p for p in target_pids if p > 4 and p not in self_pids]
+    if not safe_pids:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No stoppable process found listening on port {port} (it may already be closed or require root).",
+        )
+
+    terminated: List[int] = []
+    errors: List[str] = []
+    for pid in safe_pids:
+        try:
+            proc = psutil.Process(pid)
+            pname = proc.name()
+            if req.force:
+                proc.kill()
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.5)
+            terminated.append(pid)
+        except psutil.NoSuchProcess:
+            terminated.append(pid)
+        except psutil.AccessDenied:
+            errors.append(f"Access denied for PID {pid} (administrator privileges required)")
+        except Exception as exc:
+            # Fallback to os.kill SIGTERM/SIGKILL on POSIX
+            try:
+                os.kill(pid, signal.SIGKILL if req.force else signal.SIGTERM)
+                terminated.append(pid)
+            except PermissionError:
+                errors.append(f"Access denied for PID {pid} (administrator privileges required)")
+            except ProcessLookupError:
+                terminated.append(pid)
+            except Exception:
+                errors.append(f"PID {pid}: {exc}")
+
+    if not terminated and errors:
+        raise HTTPException(status_code=403, detail="; ".join(errors))
+
+    return {
+        "success": True,
+        "port": port,
+        "terminated_pids": terminated,
+        "warnings": errors,
+        "message": f"Ended port :{port} (PID {', '.join(str(p) for p in terminated)}).",
+    }
 
 
 @router.post("/{service_name}/install")

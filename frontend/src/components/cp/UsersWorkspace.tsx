@@ -14,12 +14,15 @@ import {
   UserCheck,
   CheckCircle2,
   XCircle,
+  Smartphone,
+  Copy,
+  Check,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PageHeader, Pill, inputCls } from "./ui";
-import { authApi, UserProfile } from "@/api/auth.api";
+import { authApi, TwoFactorSetupResponse, UserProfile } from "@/api/auth.api";
 import { cn } from "@/lib/utils";
 
 export function UsersWorkspace() {
@@ -33,6 +36,11 @@ export function UsersWorkspace() {
   const [editUser, setEditUser] = useState<UserProfile | null>(null);
   const [resetPwdUser, setResetPwdUser] = useState<UserProfile | null>(null);
   const [deleteUser, setDeleteUser] = useState<UserProfile | null>(null);
+  const [twoFaUser, setTwoFaUser] = useState<UserProfile | null>(null);
+  const [twoFaSetup, setTwoFaSetup] = useState<TwoFactorSetupResponse | null>(null);
+  const [twoFaCode, setTwoFaCode] = useState("");
+  const [twoFaBusy, setTwoFaBusy] = useState(false);
+  const [twoFaCopied, setTwoFaCopied] = useState(false);
 
   // Forms
   const [createForm, setCreateForm] = useState({
@@ -69,6 +77,71 @@ export function UsersWorkspace() {
   useEffect(() => {
     loadUsers();
   }, []);
+
+  const openManage2FA = async (u: UserProfile) => {
+    setTwoFaUser(u);
+    setTwoFaSetup(null);
+    setTwoFaCode("");
+    if (!u.two_factor_enabled) {
+      await generateUser2FAQR(u);
+    }
+  };
+
+  const generateUser2FAQR = async (u: UserProfile) => {
+    setTwoFaBusy(true);
+    try {
+      const res = await authApi.setupUser2FA(u.id);
+      setTwoFaSetup(res);
+      setTwoFaCode("");
+    } catch (err: any) {
+      toast.error(err?.detail || err?.message || "Failed to generate 2FA QR code.");
+    } finally {
+      setTwoFaBusy(false);
+    }
+  };
+
+  const handleVerifyUser2FA = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!twoFaUser) return;
+    const digits = twoFaCode.replace(/\D/g, "");
+    if (digits.length !== 6) {
+      toast.error("Please enter the 6-digit code from the authenticator app.");
+      return;
+    }
+    setTwoFaBusy(true);
+    try {
+      const res = await authApi.verifyUser2FA(twoFaUser.id, { code: digits });
+      if (res.success) {
+        toast.success(res.message);
+        setTwoFaUser(null);
+        setTwoFaSetup(null);
+        setTwoFaCode("");
+        loadUsers();
+      }
+    } catch (err: any) {
+      toast.error(err?.detail || err?.message || "Invalid 6-digit authenticator code.");
+    } finally {
+      setTwoFaBusy(false);
+    }
+  };
+
+  const handleDisableUser2FA = async () => {
+    if (!twoFaUser) return;
+    setTwoFaBusy(true);
+    try {
+      const res = await authApi.disableUser2FA(twoFaUser.id);
+      if (res.success) {
+        toast.success(res.message);
+        setTwoFaUser(null);
+        setTwoFaSetup(null);
+        loadUsers();
+      }
+    } catch (err: any) {
+      toast.error(err?.detail || err?.message || "Failed to disable 2FA.");
+    } finally {
+      setTwoFaBusy(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -274,7 +347,7 @@ export function UsersWorkspace() {
                         u.role === "Administrator"
                           ? "primary"
                           : u.role === "Operator"
-                          ? "info"
+                          ? "success"
                           : u.role === "Developer"
                           ? "warning"
                           : "muted"
@@ -289,21 +362,37 @@ export function UsersWorkspace() {
                     </Pill>
                   </td>
                   <td className="px-4 py-3">
-                    {u.two_factor_enabled ? (
-                      <span className="flex items-center gap-1 text-success text-[11px]">
-                        <CheckCircle2 className="size-3.5" />Enabled
-                      </span>
-                    ) : (
-                      <span className="flex items-center gap-1 text-muted-foreground text-[11px]">
-                        <XCircle className="size-3.5" />Disabled
-                      </span>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => openManage2FA(u)}
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] hover:bg-secondary/70 transition-colors"
+                      title={u.two_factor_enabled ? "Manage or reset 2FA" : "Setup 2FA authenticator"}
+                    >
+                      {u.two_factor_enabled ? (
+                        <span className="flex items-center gap-1 text-success">
+                          <CheckCircle2 className="size-3.5" />Enabled
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1 text-muted-foreground">
+                          <XCircle className="size-3.5" />Setup 2FA
+                        </span>
+                      )}
+                    </button>
                   </td>
                   <td className="px-4 py-3 text-muted-foreground font-mono text-[11px]">
                     {u.last_login ? new Date(u.last_login).toLocaleDateString() : "Never logged in"}
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="flex items-center justify-end gap-1">
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        title={u.two_factor_enabled ? "Manage / Reset 2FA" : "Setup 2FA Authenticator"}
+                        className={u.two_factor_enabled ? "text-success" : "text-muted-foreground"}
+                        onClick={() => openManage2FA(u)}
+                      >
+                        <Smartphone className="size-3.5" />
+                      </Button>
                       <Button
                         size="icon"
                         variant="ghost"
@@ -531,6 +620,110 @@ export function UsersWorkspace() {
               <Button type="submit">Update Password</Button>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* MODAL: MANAGE USER 2FA */}
+      <Dialog
+        open={twoFaUser !== null}
+        onOpenChange={(val) => {
+          if (!val) {
+            setTwoFaUser(null);
+            setTwoFaSetup(null);
+            setTwoFaCode("");
+          }
+        }}
+      >
+        <DialogContent className="max-w-md max-h-[90dvh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Smartphone className="size-4 text-cyan" />Two-Factor Auth (2FA) · @{twoFaUser?.username}
+            </DialogTitle>
+            <DialogDescription>
+              {twoFaUser?.two_factor_enabled && !twoFaSetup
+                ? "2FA is currently active for this account. You can re-enroll with a new QR code or disable/reset 2FA if the device was lost."
+                : "Scan this QR code in Google Authenticator, Authy, or 1Password and verify the 6-digit code to activate 2FA at login."}
+            </DialogDescription>
+          </DialogHeader>
+
+          {twoFaUser?.two_factor_enabled && !twoFaSetup ? (
+            <div className="space-y-4 pt-2">
+              <div className="flex items-center gap-3 rounded-lg border border-success/30 bg-success/10 p-3 text-xs text-success">
+                <CheckCircle2 className="size-4 shrink-0" />
+                <span>@{twoFaUser.username} must enter a 6-digit TOTP authenticator code every time they sign in.</span>
+              </div>
+              <div className="flex flex-wrap justify-end gap-2 pt-2">
+                <Button type="button" variant="outline" onClick={() => setTwoFaUser(null)}>
+                  Close
+                </Button>
+                <Button type="button" variant="outline" disabled={twoFaBusy} onClick={() => generateUser2FAQR(twoFaUser)}>
+                  Re-enroll QR Code
+                </Button>
+                <Button type="button" variant="destructive" disabled={twoFaBusy} onClick={handleDisableUser2FA}>
+                  {twoFaBusy ? "Resetting..." : "Disable / Reset 2FA"}
+                </Button>
+              </div>
+            </div>
+          ) : twoFaBusy && !twoFaSetup ? (
+            <p className="py-8 text-center text-xs text-muted-foreground">Generating TOTP secret and offline QR code...</p>
+          ) : twoFaSetup ? (
+            <form onSubmit={handleVerifyUser2FA} className="space-y-4 pt-1">
+              <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-secondary/30 p-4">
+                <img
+                  src={twoFaSetup.qr_svg_data_uri}
+                  alt="User 2FA QR Code"
+                  className="h-48 w-48 rounded-lg border border-border bg-white p-2 shadow-sm"
+                />
+                <div className="w-full space-y-1 text-center">
+                  <div className="text-[11px] text-muted-foreground">
+                    Manual setup key ({twoFaSetup.issuer} · {twoFaSetup.account}):
+                  </div>
+                  <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2">
+                    <code className="flex-1 text-xs font-mono font-semibold text-cyan tracking-wider select-all">
+                      {twoFaSetup.secret_formatted}
+                    </code>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className="size-7 shrink-0"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(twoFaSetup.secret);
+                        setTwoFaCopied(true);
+                        toast.success("Setup key copied!");
+                        setTimeout(() => setTwoFaCopied(false), 2000);
+                      }}
+                    >
+                      {twoFaCopied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <label className="block space-y-1.5 text-xs">
+                <span className="font-semibold">Enter 6-digit code from authenticator app</span>
+                <input
+                  required
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={7}
+                  placeholder="000 000"
+                  className={inputCls + " text-center font-mono text-xl tracking-[0.35em]"}
+                  value={twoFaCode}
+                  onChange={(e) => setTwoFaCode(e.target.value.replace(/[^\d\s]/g, ""))}
+                />
+              </label>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <Button type="button" variant="outline" onClick={() => { setTwoFaUser(null); setTwoFaSetup(null); }}>
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={twoFaBusy || twoFaCode.replace(/\D/g, "").length !== 6}>
+                  {twoFaBusy ? "Verifying..." : "Verify & Enable 2FA"}
+                </Button>
+              </div>
+            </form>
+          ) : null}
         </DialogContent>
       </Dialog>
 

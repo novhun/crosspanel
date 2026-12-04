@@ -7,11 +7,14 @@ import {
   Cpu,
   Database,
   Download,
+  ExternalLink,
   FileText,
   Layers,
   MemoryStick,
+  Network,
   Package,
   Play,
+  PowerOff,
   RefreshCw,
   RotateCw,
   Search,
@@ -29,10 +32,10 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AppVersionActions } from "./AppVersionActions";
 import { XTermTerminal } from "./XTermTerminal";
-import { PageHeader, Pill, inputCls } from "./ui";
+import { PageHeader, Pill, Table, inputCls } from "./ui";
 import { initialServices, serviceLibrary, type ServiceRecord } from "./service-data";
 import { serviceApi } from "@/api/service.api";
-import type { ManagedService, ServiceActionResult } from "@/types/service.types";
+import type { ManagedService, RunningPortItem, ServiceActionResult } from "@/types/service.types";
 
 const categories = ["All categories", "Web", "Runtime", "Database", "Containers", "Cache"];
 const icons = { Web: ShieldCheck, Runtime: Braces, Database, Containers: Box, Cache: Layers };
@@ -109,6 +112,11 @@ export function ServiceWorkspace() {
   const [pkgTerminal, setPkgTerminal] = useState<{ title: string; command: string }>();
   const [isLive, setIsLive] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [runningPorts, setRunningPorts] = useState<RunningPortItem[]>([]);
+  const [portsLoading, setPortsLoading] = useState(false);
+  const [portQuery, setPortQuery] = useState("");
+  const [portFilter, setPortFilter] = useState<"all" | "no_project" | "project" | "system">("all");
+  const [endingPort, setEndingPort] = useState<RunningPortItem | null>(null);
   const [events, setEvents] = useState<ServiceEvent[]>(
     isTestMode ? [{ id: 0, name: "CrossPanel", action: "Service inventory initialized", time: "Ready" }] : []
   );
@@ -166,9 +174,43 @@ export function ServiceWorkspace() {
     }
   };
 
+  const loadRunningPorts = async () => {
+    if (import.meta.env.MODE === "test") return;
+    setPortsLoading(true);
+    try {
+      const res = await serviceApi.listPorts();
+      if (res && Array.isArray(res.ports)) {
+        setRunningPorts(res.ports);
+      }
+    } catch {
+      // Keep previous list
+    } finally {
+      setPortsLoading(false);
+    }
+  };
+
+  async function handleEndPort(item: RunningPortItem, force = false) {
+    setBusyKey(`port:${item.port}`);
+    try {
+      const res = await serviceApi.endPort(item.port, {
+        ...(item.pid !== null ? { pid: item.pid } : {}),
+        force,
+      });
+      toast.success(res.message || `Ended port :${item.port}`);
+      record(`Port :${item.port}`, `Ended process ${item.process}${item.pid ? ` (PID ${item.pid})` : ""}`);
+      setEndingPort(null);
+      await loadRunningPorts();
+    } catch (e: any) {
+      toast.error((e?.detail as any)?.detail || e?.message || `Failed to end port :${item.port}`);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   useEffect(() => {
     if (import.meta.env.MODE !== "test") {
       loadBackendServices();
+      loadRunningPorts();
     }
   }, []);
 
@@ -327,7 +369,8 @@ export function ServiceWorkspace() {
               size="sm"
               onClick={() => {
                 loadBackendServices();
-                toast.success("Services status refreshed");
+                loadRunningPorts();
+                toast.success("Services & running ports refreshed");
               }}
             >
               <RefreshCw />Refresh
@@ -357,6 +400,9 @@ export function ServiceWorkspace() {
           <TabsTrigger value="installed" className="gap-2">
             <ServerCog className="size-4" />Installed
           </TabsTrigger>
+          <TabsTrigger value="ports" className="gap-2">
+            <Network className="size-4" />Running Ports{!isTestMode && runningPorts.length > 0 ? ` (${runningPorts.length})` : ""}
+          </TabsTrigger>
           <TabsTrigger value="library" className="gap-2">
             <Package className="size-4" />Service Library
           </TabsTrigger>
@@ -364,7 +410,7 @@ export function ServiceWorkspace() {
             <Clock3 className="size-4" />Activity
           </TabsTrigger>
         </TabsList>
-        {tab !== "activity" && (
+        {tab !== "activity" && tab !== "ports" && (
           <div className="mb-5 flex flex-wrap gap-3">
             <label className="relative min-w-0 flex-1 basis-52">
               <Search className="absolute left-3 top-3 size-4 text-muted-foreground" />
@@ -600,6 +646,144 @@ export function ServiceWorkspace() {
             </div>
           )}
         </TabsContent>
+        <TabsContent value="ports">
+          {(() => {
+            const q = portQuery.trim().toLowerCase();
+            const filteredPorts = runningPorts.filter((item) => {
+              if (portFilter === "no_project" && item.owner_type !== "unmanaged") return false;
+              if (portFilter === "project" && !item.has_project) return false;
+              if (portFilter === "system" && item.owner_type !== "service" && item.owner_type !== "panel") return false;
+              if (!q) return true;
+              return `${item.port} ${item.process} ${item.pid ?? ""} ${item.owner_label} ${item.command} ${item.address}`
+                .toLowerCase()
+                .includes(q);
+            });
+            const noProjectCount = runningPorts.filter((p) => p.owner_type === "unmanaged").length;
+            const endableCount = runningPorts.filter((p) => p.can_end).length;
+            const projectCount = runningPorts.filter((p) => p.has_project).length;
+
+            return (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="relative min-w-0 flex-1 basis-52">
+                    <Search className="absolute left-3 top-3 size-4 text-muted-foreground" />
+                    <input
+                      aria-label="Search running ports"
+                      className={`${inputCls} pl-9`}
+                      placeholder="Filter by port, process, PID, or project…"
+                      value={portQuery}
+                      onChange={(e) => setPortQuery(e.target.value)}
+                    />
+                  </label>
+                  <div className="flex flex-wrap rounded-lg border border-border p-0.5 text-xs">
+                    {[
+                      { id: "all" as const, label: `All (${runningPorts.length})` },
+                      { id: "no_project" as const, label: `No Project (${noProjectCount})` },
+                      { id: "project" as const, label: `Projects (${projectCount})` },
+                      { id: "system" as const, label: "Services & Panel" },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setPortFilter(f.id)}
+                        className={`rounded-md px-3 py-1.5 font-medium transition ${
+                          portFilter === f.id
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  <Button size="sm" variant="outline" onClick={loadRunningPorts} disabled={portsLoading}>
+                    <RefreshCw className={portsLoading ? "animate-spin" : ""} />
+                    Scan Ports
+                  </Button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <span>
+                    Showing <strong className="text-foreground">{filteredPorts.length}</strong> listening ports ·{" "}
+                    <strong className="text-warning">{endableCount}</strong> without a project can be ended directly.
+                  </span>
+                  <span>Projects and CrossPanel core ports are protected from accidental termination.</span>
+                </div>
+
+                {filteredPorts.length > 0 ? (
+                  <div className="rounded-xl border border-border bg-card p-3">
+                    <Table
+                      head={["Port", "Process / PID", "Bind / Scope", "Project / Owner", "Action"]}
+                      rows={filteredPorts.map((item) => [
+                        <a
+                          href={`http://localhost:${item.port}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-mono font-semibold text-cyan hover:underline"
+                        >
+                          :{item.port}
+                          <ExternalLink className="size-3" />
+                        </a>,
+                        <div className="min-w-0 max-w-xs" title={item.command || item.process}>
+                          <div className="flex items-center gap-1.5 font-mono text-xs font-semibold">
+                            <span>{item.process}</span>
+                            {item.pid !== null && (
+                              <span className="font-normal text-muted-foreground">PID {item.pid}</span>
+                            )}
+                          </div>
+                          {item.command && (
+                            <p className="truncate font-mono text-[11px] text-muted-foreground">{item.command}</p>
+                          )}
+                        </div>,
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs text-muted-foreground">{item.address}</span>
+                          <Pill tone={item.scope === "Localhost" ? "muted" : "warning"}>{item.scope}</Pill>
+                        </div>,
+                        item.has_project ? (
+                          <Pill tone="success">Project: {item.project_name}</Pill>
+                        ) : item.owner_type === "panel" ? (
+                          <Pill tone="primary">CrossPanel Panel</Pill>
+                        ) : item.owner_type === "service" ? (
+                          <Pill tone="primary">Service: {item.owner_label}</Pill>
+                        ) : (
+                          <Pill tone="warning">No Project</Pill>
+                        ),
+                        item.can_end ? (
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={busyKey === `port:${item.port}`}
+                            onClick={() => setEndingPort(item)}
+                          >
+                            <PowerOff className="size-3.5" />
+                            End Port
+                          </Button>
+                        ) : item.has_project ? (
+                          <a
+                            href="/deployments"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-cyan hover:underline"
+                          >
+                            Deployments
+                            <ExternalLink className="size-3" />
+                          </a>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">
+                            {item.cannot_end_reason || "Protected"}
+                          </span>
+                        ),
+                      ])}
+                    />
+                  </div>
+                ) : (
+                  <p className="py-12 text-center text-sm text-muted-foreground">
+                    {portsLoading ? "Scanning active host ports..." : "No listening ports match your filter."}
+                  </p>
+                )}
+              </div>
+            );
+          })()}
+        </TabsContent>
         <TabsContent value="library">
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {serviceLibrary.filter(matches).map((service) => {
@@ -761,7 +945,7 @@ export function ServiceWorkspace() {
                       const parsedPort = Number(draft.port.trim());
                       try {
                         const res = await serviceApi.saveConfig(c, {
-                          default_port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : undefined,
+                          ...(Number.isFinite(parsedPort) && parsedPort > 0 ? { default_port: parsedPort } : {}),
                           content: draft.config,
                         });
                         toast.success(res.message || `${draft.name} settings updated`);
@@ -849,6 +1033,44 @@ export function ServiceWorkspace() {
               }}
             >
               <Square />{import.meta.env.MODE === "test" ? "Stop preview" : "Stop Service"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={endingPort !== null}
+        onOpenChange={(open) => {
+          if (!open) setEndingPort(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>End process on port :{endingPort?.port}?</DialogTitle>
+            <DialogDescription>
+              This port has no associated CrossPanel project. Ending it will terminate{" "}
+              <strong className="font-mono text-foreground">{endingPort?.process}</strong>
+              {endingPort?.pid ? ` (PID ${endingPort.pid})` : ""} and immediately free port{" "}
+              <strong className="font-mono text-foreground">:{endingPort?.port}</strong>.
+            </DialogDescription>
+          </DialogHeader>
+          {endingPort?.command && (
+            <pre className="max-h-24 overflow-auto rounded-lg border border-border bg-secondary/60 p-2.5 font-mono text-[11px] whitespace-pre-wrap break-all">
+              {endingPort.command}
+            </pre>
+          )}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button variant="outline" onClick={() => setEndingPort(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={!endingPort || busyKey === `port:${endingPort.port}`}
+              onClick={() => {
+                if (endingPort) void handleEndPort(endingPort, false);
+              }}
+            >
+              <PowerOff />
+              {endingPort && busyKey === `port:${endingPort.port}` ? "Ending..." : "End Port"}
             </Button>
           </div>
         </DialogContent>

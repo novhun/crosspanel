@@ -1,5 +1,5 @@
 import { apiClient } from "./client";
-import { ManagedService, ServiceActionResult } from "@/types/service.types";
+import type { ManagedService, RunningPortsResponse, ServiceActionResult } from "@/types/service.types";
 
 export const serviceApi = {
   list: () => apiClient.get<ManagedService[]>("/service/list"),
@@ -45,4 +45,15 @@ export const serviceApi = {
       `/service/${serviceName}/config`,
       payload
     ),
+
+  listPorts: () => apiClient.get<RunningPortsResponse>("/service/ports"),
+
+  endPort: (port: number, payload?: { pid?: number | null; force?: boolean }) =>
+    apiClient.post<{
+      success: boolean;
+      port: number;
+      terminated_pids: number[];
+      warnings?: string[];
+      message: string;
+    }>(`/service/ports/${port}/end`, payload ?? {}),
 };

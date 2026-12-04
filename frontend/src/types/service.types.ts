@@ -44,3 +44,32 @@ export interface ServiceActionResult {
   output?: string;
   details?: Record<string, unknown>;
 }
+
+export interface RunningPortItem {
+  port: number;
+  protocol: string;
+  address: string;
+  scope: "Localhost" | "All Interfaces" | string;
+  process: string;
+  pid: number | null;
+  user: string;
+  command: string;
+  has_project: boolean;
+  project_id: number | null;
+  project_name: string | null;
+  project_domain: string | null;
+  service_name: string | null;
+  owner_type: "project" | "service" | "panel" | "unmanaged" | string;
+  owner_label: string;
+  can_end: boolean;
+  cannot_end_reason: string;
+}
+
+export interface RunningPortsResponse {
+  os_type: string;
+  total_count: number;
+  project_count: number;
+  unmanaged_count: number;
+  endable_count: number;
+  ports: RunningPortItem[];
+}

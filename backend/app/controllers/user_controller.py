@@ -8,9 +8,19 @@ from datetime import datetime
 from app.db.database import get_db
 from app.models.user import User
 from app.services.auth_service import AuthService
+from app.services.totp_service import (
+    build_otpauth_uri,
+    format_secret_human,
+    generate_qr_svg_data_uri,
+    generate_totp_secret,
+    verify_totp_code,
+)
 from app.controllers.auth_controller import get_current_user, require_admin
 
 router = APIRouter(prefix="/users", tags=["User Management"])
+
+class UserVerify2FARequest(BaseModel):
+    code: str
 
 class CreateUserRequest(BaseModel):
     username: str
@@ -173,4 +183,90 @@ async def delete_user(
     return {
         "success": True,
         "message": f"User {user.username} has been deleted."
+    }
+
+
+@router.post("/{user_id}/2fa/setup")
+async def admin_setup_user_2fa(
+    user_id: int,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Generate a TOTP secret & offline QR code for a team user account."""
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    secret = generate_totp_secret()
+    user.two_factor_secret = secret
+    user.updated_at = datetime.utcnow()
+    await db.commit()
+
+    account_label = user.email or user.username
+    otpauth_url = build_otpauth_uri(secret, account_label, issuer="CrossPanel")
+    qr_svg_data_uri = generate_qr_svg_data_uri(otpauth_url)
+
+    return {
+        "success": True,
+        "user": user.to_dict(),
+        "secret": secret,
+        "secret_formatted": format_secret_human(secret),
+        "otpauth_url": otpauth_url,
+        "qr_svg_data_uri": qr_svg_data_uri,
+        "issuer": "CrossPanel",
+        "account": account_label,
+    }
+
+
+@router.post("/{user_id}/2fa/verify")
+async def admin_verify_user_2fa(
+    user_id: int,
+    req: UserVerify2FARequest,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Verify the 6-digit authenticator code and activate 2FA on a user account."""
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not user.two_factor_secret:
+        raise HTTPException(status_code=400, detail="Generate a 2FA QR code for this user first.")
+    if not verify_totp_code(user.two_factor_secret, req.code):
+        raise HTTPException(status_code=400, detail="Invalid 6-digit authenticator code.")
+
+    user.two_factor_enabled = True
+    user.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(user)
+
+    return {
+        "success": True,
+        "two_factor_enabled": True,
+        "user": user.to_dict(),
+        "message": f"2FA enabled for @{user.username}. They will now need a 6-digit code at login.",
+    }
+
+
+@router.post("/{user_id}/2fa/disable")
+async def admin_disable_user_2fa(
+    user_id: int,
+    current_user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reset / disable 2FA for a user account (useful for lost device recovery)."""
+    user = await db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    user.two_factor_enabled = False
+    user.two_factor_secret = None
+    user.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(user)
+
+    return {
+        "success": True,
+        "two_factor_enabled": False,
+        "user": user.to_dict(),
+        "message": f"2FA has been disabled and reset for @{user.username}.",
     }
