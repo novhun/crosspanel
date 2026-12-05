@@ -1,6 +1,7 @@
 import os
 import asyncio
 import shutil
+import subprocess
 from typing import Dict, Any, Optional
 from datetime import datetime
 from app.core.config import settings
@@ -8,7 +9,23 @@ from app.core.config import settings
 class GitService:
     @classmethod
     async def run_cmd(cls, cmd_list: list, cwd: Optional[str] = None) -> Dict[str, Any]:
+        def _sync_run() -> Dict[str, Any]:
+            res = subprocess.run(
+                cmd_list,
+                cwd=cwd,
+                capture_output=True,
+                timeout=120,
+            )
+            return {
+                "success": res.returncode == 0,
+                "stdout": (res.stdout or b"").decode("utf-8", errors="ignore").strip(),
+                "stderr": (res.stderr or b"").decode("utf-8", errors="ignore").strip(),
+                "exit_code": res.returncode,
+            }
+
         try:
+            if os.name == "nt":
+                return await asyncio.to_thread(_sync_run)
             proc = await asyncio.create_subprocess_exec(
                 *cmd_list,
                 cwd=cwd,
@@ -22,8 +39,13 @@ class GitService:
                 "stderr": stderr.decode("utf-8", errors="ignore").strip(),
                 "exit_code": proc.returncode
             }
+        except NotImplementedError:
+            try:
+                return await asyncio.to_thread(_sync_run)
+            except Exception as e:
+                return {"success": False, "stdout": "", "stderr": f"{type(e).__name__}: {e}", "exit_code": -1}
         except Exception as e:
-            return {"success": False, "stdout": "", "stderr": str(e), "exit_code": -1}
+            return {"success": False, "stdout": "", "stderr": f"{type(e).__name__}: {e}", "exit_code": -1}
 
     @classmethod
     async def clone_or_pull(cls, project_name: str, repo_url: str, branch: str = "main") -> Dict[str, Any]:

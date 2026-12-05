@@ -1345,6 +1345,143 @@ def _repair_nitro_server_output(
     return total_copied
 
 
+def _spawn_shell_or_cmd(
+    cmd: Any,
+    cwd: str,
+    env: Dict[str, str],
+    out_fp: Any,
+) -> subprocess.Popen:
+    """Spawn a managed background app process safely across Windows, macOS, and Linux."""
+    popen_kwargs = _detached_popen_kwargs()
+    if os.name == "nt":
+        # Avoid combining DETACHED_PROCESS + CREATE_NO_WINDOW with redirected handles on cmd.exe
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        popen_kwargs["creationflags"] = flags
+        # Unwrap legacy ["cmd", "/c", "..."] so list2cmdline never escapes inner quotes
+        if (
+            isinstance(cmd, list)
+            and len(cmd) == 3
+            and str(cmd[0]).lower() in ("cmd", "cmd.exe")
+            and str(cmd[1]).lower() == "/c"
+        ):
+            cmd = str(cmd[2])
+        if isinstance(cmd, str):
+            return subprocess.Popen(
+                cmd,
+                shell=True,
+                cwd=cwd,
+                env=env,
+                stdout=out_fp,
+                stderr=out_fp,
+                **popen_kwargs,
+            )
+    elif isinstance(cmd, str):
+        cmd = ["/bin/sh", "-c", cmd]
+    return subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=out_fp,
+        stderr=out_fp,
+        **popen_kwargs,
+    )
+
+
+async def _run_shell_step_threaded(
+    cmd: str,
+    cwd: str,
+    proc_env: Dict[str, str],
+    log_lines: List[str],
+    label: str,
+    timeout: float = 180.0,
+) -> bool:
+    """Thread-backed shell runner that streams stdout/stderr live and works on Windows SelectorEventLoop."""
+    import threading
+
+    ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    popen_kwargs: Dict[str, Any] = {
+        "cwd": cwd,
+        "env": proc_env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+    }
+    if os.name == "nt":
+        popen_kwargs["shell"] = True
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        target: Any = cmd
+    else:
+        target = ["/bin/sh", "-c", cmd]
+
+    try:
+        proc = subprocess.Popen(target, **popen_kwargs)
+    except FileNotFoundError as exc:
+        log_lines.append(f"[{label}] FAILED: command not found ({exc})")
+        return False
+    except Exception as exc:
+        log_lines.append(f"[{label}] FAILED: {type(exc).__name__}: {exc}")
+        return False
+
+    state: Dict[str, Any] = {"rc": None, "error": None}
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            pending = b""
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                pending += chunk
+                parts = re.split(rb"\r\n|\n|\r", pending)
+                pending = parts.pop() if parts else b""
+                for raw in parts:
+                    txt = ansi_re.sub("", raw.decode("utf-8", errors="replace")).rstrip()
+                    if txt:
+                        log_lines.append(txt)
+            if pending.strip():
+                log_lines.append(ansi_re.sub("", pending.decode("utf-8", errors="replace")).rstrip())
+            state["rc"] = proc.wait()
+        except Exception as exc:
+            state["error"] = f"{type(exc).__name__}: {exc}"
+
+    worker = threading.Thread(target=_reader, daemon=True)
+    worker.start()
+
+    deadline = time.monotonic() + timeout
+    while worker.is_alive():
+        if time.monotonic() >= deadline:
+            try:
+                if os.name == "nt":
+                    subprocess.call(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    proc.kill()
+            except Exception:
+                pass
+            log_lines.append(f"[{label}] FAILED: timed out after {int(timeout)}s")
+            return False
+        await asyncio.sleep(0.05)
+
+    if state["error"]:
+        log_lines.append(f"[{label}] FAILED: {state['error']}")
+        return False
+
+    rc = state["rc"] if state["rc"] is not None else proc.poll()
+    if rc != 0:
+        log_lines.append(f"[{label}] FAILED (exit code {rc})")
+        return False
+    log_lines.append(f"[{label}] ✓ completed")
+    return True
+
+
 async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_lines: List[str], label: str, timeout: float = 180.0) -> bool:
     """Run a build step and stream stdout/stderr line-by-line into the live build log."""
     if not cmd or not cmd.strip():
@@ -1354,7 +1491,13 @@ async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_line
     proc_env.setdefault("CI", "true")
     proc_env.setdefault("FORCE_COLOR", "0")
     proc_env.setdefault("PYTHONUNBUFFERED", "1")
-    shell_cmd = ["cmd", "/c", cmd] if os.name == "nt" else ["/bin/sh", "-c", cmd]
+
+    # On Windows, use shell=True in a worker thread to avoid both SelectorEventLoop
+    # NotImplementedError (uvicorn --reload) and cmd /c double-quote escaping issues.
+    if os.name == "nt":
+        return await _run_shell_step_threaded(cmd, cwd, proc_env, log_lines, label, timeout=timeout)
+
+    shell_cmd = ["/bin/sh", "-c", cmd]
     try:
         proc = await asyncio.create_subprocess_exec(
             *shell_cmd,
@@ -1363,11 +1506,13 @@ async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_line
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
+    except NotImplementedError:
+        return await _run_shell_step_threaded(cmd, cwd, proc_env, log_lines, label, timeout=timeout)
     except FileNotFoundError as exc:
         log_lines.append(f"[{label}] FAILED: command not found ({exc})")
         return False
     except Exception as exc:
-        log_lines.append(f"[{label}] FAILED: {exc}")
+        log_lines.append(f"[{label}] FAILED: {type(exc).__name__}: {exc}")
         return False
 
     ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2186,13 +2331,11 @@ async def _execute_deployment_build(
                             else:
                                 log_lines.append(f"[start] Retrying launch (attempt {launch_attempt}) after Nitro module repair...")
                             with open(runtime_log_path, "wb") as out_fp:
-                                proc = subprocess.Popen(
-                                    shell_cmd,
+                                proc = _spawn_shell_or_cmd(
+                                    start_cmd_str if os.name == "nt" else shell_cmd,
                                     cwd=work_dir,
                                     env=_build_runtime_env(run_env, work_dir=work_dir),
-                                    stdout=out_fp,
-                                    stderr=out_fp,
-                                    start_new_session=True,
+                                    out_fp=out_fp,
                                 )
                             with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
                                 pf.write(str(proc.pid))
@@ -4212,7 +4355,12 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                     last_err_full = ""
                     for _attempt in range(3):
                         with open(runtime_log, "wb") as out_fp:
-                            proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map, work_dir=work_dir), stdout=out_fp, stderr=out_fp, **_detached_popen_kwargs())
+                            proc = _spawn_shell_or_cmd(
+                                cmd,
+                                cwd=work_dir,
+                                env=_build_runtime_env(env_map, work_dir=work_dir),
+                                out_fp=out_fp,
+                            )
                         with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
                             f.write(str(proc.pid))
                         await asyncio.sleep(0.75)
