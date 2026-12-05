@@ -3,13 +3,20 @@
 # CrossPanel VPS & Production Deployment Script (Linux / macOS)
 # ==============================================================================
 # Supports:
-#   1. Remote VPS deployment over SSH (Docker Compose or Native Systemd + Nginx)
-#   2. Direct on-VPS / local production deployment via Docker Compose
-#   3. Direct on-VPS native Linux deployment via Systemd + Nginx + Certbot SSL
+#   1. Automatic software checks & installation (Git, Python 3.10+, Node.js 18+, Docker, Nginx)
+#   2. Standalone download/bootstrap from Git (https://github.com/novhun/crosspanel.git) & deploy
+#   3. Remote VPS deployment over SSH (Docker Compose or Native Systemd + Nginx)
+#   4. Direct on-VPS / local production deployment via Docker Compose
+#   5. Direct on-VPS native Linux deployment via Systemd + Nginx + Certbot SSL
 # ==============================================================================
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
+    ROOT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+else
+    ROOT_DIR="$(pwd)"
+fi
 cd "$ROOT_DIR"
 
 # Colors
@@ -36,12 +43,23 @@ VPS_HOST="${VPS_HOST:-}"
 SSH_PORT="${SSH_PORT:-22}"
 SSH_KEY="${SSH_KEY:-}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/crosspanel}"
+INSTALL_DIR_SET=false
 DEPLOY_MODE="${DEPLOY_MODE:-docker}"
+DEPLOY_MODE_SET=false
 DOMAIN="${DOMAIN:-}"
 ENABLE_SSL=false
 CONFIGURE_FIREWALL=true
 BACKEND_PORT="${BACKEND_PORT:-8000}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+REPO_URL="${REPO_URL:-https://github.com/novhun/crosspanel.git}"
+BRANCH="${BRANCH:-master}"
+BRANCH_SET=false
+RELEASE_VERSION="${RELEASE_VERSION:-}"
+RESOLVED_REF=""
+RESOLVED_REF_TYPE="branch"
+FROM_GIT=false
+AUTO_INSTALL=true
+GIT_BIN=""
 PYTHON_BIN=""
 PYTHON_VERSION_FALLBACK="3.12.10"
 NODE_BIN=""
@@ -61,51 +79,73 @@ show_help() {
 Usage: ./deploy.sh <command> [options]
 
 Commands:
+  git, bootstrap  Check/install Git, select/download release or latest from Git, and deploy
+  releases, versions
+                  List available GitHub Releases and Git tags for deployment
+  check, doctor   Check required software (Git, Python, Node, Docker, Nginx) & install missing tools
   vps, remote     Deploy CrossPanel from this machine to a remote Linux VPS via SSH
   docker          Deploy/update on current host/VPS using Docker Compose
   native          Deploy/update natively on Linux VPS (Systemd + optional Nginx/SSL)
   status          Check deployment status (local or remote with --host)
   logs            Stream deployment logs (local or remote with --host)
-  update          Check, download, and apply updates from GitHub (novhun/crosspanel.git)
+  update          Ensure Git, download latest or selected release from GitHub, and redeploy
+  install-git     Ensure Git is installed on this host
   install-python  Ensure Python 3.10+ (with venv & pip) is installed on this host
   install-node    Ensure Node.js 18+ (with npm) is installed on this host
   help            Show this help message
 
 Options:
+  --version <ver>, --release <ver>
+                        Release version/tag to download & deploy:
+                        'latest' (or 'last'), 'select' (interactive menu),
+                        a specific tag (e.g. v1.2.0), or a branch (e.g. master)
+  --repo <url>          Git repository URL (default: https://github.com/novhun/crosspanel.git)
+  --branch <branch>     Git branch to clone/pull (default: master)
+  --from-git            Clone or pull latest from Git before deploying
+  --dir <path>          Install directory (local Git clone or remote VPS dir, default: /opt/crosspanel)
+  --mode <docker|native>
+                        Deployment mode for git/vps commands (default: auto/docker)
   --host <user@ip>      Remote VPS SSH target (e.g. root@203.0.113.10)
   --port <port>         Remote SSH port (default: 22)
   --key <path>          Path to SSH private key (.pem / id_ed25519)
-  --dir <path>          Remote install directory on VPS (default: /opt/crosspanel)
-  --mode <docker|native>
-                        Deployment mode on VPS (default: docker)
   --domain <domain>     Domain name for Nginx reverse proxy (native mode)
   --ssl                 Provision Let's Encrypt SSL via Certbot (requires --domain)
   --no-firewall         Skip UFW firewall rule configuration
+  --no-install          For 'check'/'doctor': audit software only without auto-installing
 
 Examples:
-  # 1. Interactive remote VPS deployment
-  ./deploy.sh vps
+  # 1. List all available release versions & tags
+  ./deploy.sh releases
 
-  # 2. Deploy to remote VPS using Docker Compose
-  ./deploy.sh vps --host root@203.0.113.10 --mode docker
+  # 2. One-line fresh VPS install of the latest release from Git
+  curl -fsSL https://raw.githubusercontent.com/novhun/crosspanel/master/deploy.sh | bash -s -- git --version latest --mode native
 
-  # 3. Deploy to remote VPS natively with Systemd, Nginx, and HTTPS SSL
-  ./deploy.sh vps --host root@203.0.113.10 --mode native --domain panel.example.com --ssl
+  # 3. Interactive release version selector + deploy
+  ./deploy.sh git --version select --mode native
 
-  # 4. Run directly on the VPS itself (Docker Compose)
-  ./deploy.sh docker
+  # 4. Deploy a specific release tag (e.g. v1.2.0) or latest release
+  ./deploy.sh git --version v1.2.0 --mode docker
+  ./deploy.sh native --version latest --domain panel.example.com --ssl
 
-  # 5. Run directly on a Linux VPS natively (Systemd + Nginx)
-  sudo ./deploy.sh native --domain panel.example.com --ssl
+  # 5. Update an existing deployment to latest release or specific version
+  ./deploy.sh update --version latest
+  ./deploy.sh update --version v1.2.0
 
-  # 6. Check remote VPS status or logs
-  ./deploy.sh status --host root@203.0.113.10
-  ./deploy.sh logs --host root@203.0.113.10
+  # 6. Check & auto-install required software (Git, Python 3.10+, Node.js 18+)
+  ./deploy.sh check
 EOF
 }
 
 parse_args() {
     if [ $# -eq 0 ]; then
+        if ! is_crosspanel_repo "$ROOT_DIR"; then
+            ACTION="git"
+            return 0
+        fi
+        if [ -t 0 ]; then
+            ACTION="menu"
+            return 0
+        fi
         show_help
         exit 0
     fi
@@ -115,7 +155,7 @@ parse_args() {
             show_help
             exit 0
             ;;
-        vps|remote|docker|native|systemd|status|logs|update|install-python|install-node)
+        git|bootstrap|releases|versions|check|doctor|vps|remote|docker|native|systemd|status|logs|update|install-git|install-python|install-node)
             ACTION="$1"
             shift
             ;;
@@ -128,6 +168,24 @@ parse_args() {
 
     while [ $# -gt 0 ]; do
         case "$1" in
+            --repo)
+                REPO_URL="${2:-https://github.com/novhun/crosspanel.git}"
+                shift 2
+                ;;
+            --branch)
+                BRANCH="${2:-master}"
+                BRANCH_SET=true
+                shift 2
+                ;;
+            --version|--release)
+                RELEASE_VERSION="${2:-latest}"
+                FROM_GIT=true
+                shift 2
+                ;;
+            --from-git)
+                FROM_GIT=true
+                shift
+                ;;
             --host)
                 VPS_HOST="${2:-}"
                 shift 2
@@ -142,10 +200,12 @@ parse_args() {
                 ;;
             --dir)
                 REMOTE_DIR="${2:-/opt/crosspanel}"
+                INSTALL_DIR_SET=true
                 shift 2
                 ;;
             --mode)
                 DEPLOY_MODE="${2:-docker}"
+                DEPLOY_MODE_SET=true
                 shift 2
                 ;;
             --domain)
@@ -158,6 +218,10 @@ parse_args() {
                 ;;
             --no-firewall)
                 CONFIGURE_FIREWALL=false
+                shift
+                ;;
+            --no-install)
+                AUTO_INSTALL=false
                 shift
                 ;;
             --help|-h)
@@ -226,12 +290,10 @@ get_compose_cmd() {
 
 deploy_docker_local() {
     show_banner
+    ensure_repo_from_git "$FROM_GIT"
     log_info "Deploying CrossPanel via Docker Compose..."
 
-    if ! command -v docker >/dev/null 2>&1; then
-        log_error "Docker is not installed. Install Docker first or run with --mode native."
-        exit 1
-    fi
+    ensure_docker
 
     local compose_cmd
     compose_cmd="$(get_compose_cmd)"
@@ -266,9 +328,9 @@ deploy_docker_local() {
     else
         log_warn "Containers started, but backend health check did not respond within 40s. Check '$compose_cmd logs'."
     fi
-    echo " * Web UI:       http://localhost:${FRONTEND_PORT}"
-    echo " * Backend API:  http://localhost:${BACKEND_PORT}"
-    echo " * Swagger Docs: http://localhost:${BACKEND_PORT}/docs"
+    echo " * Built-in Web UI (Single-Port): http://localhost:${BACKEND_PORT}/"
+    echo " * Frontend SSR Web UI:           http://localhost:${FRONTEND_PORT}"
+    echo " * Backend API & Docs:            http://localhost:${BACKEND_PORT}/docs"
 }
 
 run_privileged() {
@@ -292,6 +354,645 @@ try_privileged() {
     else
         return 1
     fi
+}
+
+# ==============================================================================
+# Software Detection & Auto-Installation Helpers (Git, curl, Docker, Nginx)
+# ==============================================================================
+ensure_curl() {
+    if command -v curl >/dev/null 2>&1; then
+        return 0
+    fi
+    local os_name
+    os_name="$(uname -s)"
+    log_warn "curl was not found. Attempting automatic installation..."
+    if [ "$os_name" = "Linux" ]; then
+        if command -v apt-get >/dev/null 2>&1; then
+            try_privileged apt-get update -y || true
+            try_privileged apt-get install -y curl ca-certificates || true
+        elif command -v dnf >/dev/null 2>&1; then
+            try_privileged dnf install -y curl ca-certificates || true
+        elif command -v yum >/dev/null 2>&1; then
+            try_privileged yum install -y curl ca-certificates || true
+        elif command -v pacman >/dev/null 2>&1; then
+            try_privileged pacman -Sy --noconfirm curl ca-certificates || true
+        elif command -v zypper >/dev/null 2>&1; then
+            try_privileged zypper --non-interactive install curl ca-certificates || true
+        elif command -v apk >/dev/null 2>&1; then
+            try_privileged apk add --no-cache curl ca-certificates || true
+        fi
+    elif [ "$os_name" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
+        brew install curl || true
+    fi
+    command -v curl >/dev/null 2>&1
+}
+
+git_is_usable() {
+    local cmd="$1"
+    command -v "$cmd" >/dev/null 2>&1 || [ -x "$cmd" ] || return 1
+    "$cmd" --version >/dev/null 2>&1
+}
+
+find_git() {
+    local cmd resolved
+    for cmd in git /opt/homebrew/bin/git /usr/local/bin/git /usr/bin/git "$HOME/.local/bin/git"; do
+        if git_is_usable "$cmd"; then
+            resolved="$(command -v "$cmd" 2>/dev/null || echo "$cmd")"
+            echo "$resolved"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_git() {
+    local os_name
+    os_name="$(uname -s)"
+    log_warn "Git was not found. Attempting automatic installation..."
+
+    if [ "$os_name" = "Darwin" ]; then
+        local brew_bin=""
+        if command -v brew >/dev/null 2>&1; then
+            brew_bin="brew"
+        elif [ -x /opt/homebrew/bin/brew ]; then
+            brew_bin="/opt/homebrew/bin/brew"
+        elif [ -x /usr/local/bin/brew ]; then
+            brew_bin="/usr/local/bin/brew"
+        fi
+
+        if [ -n "$brew_bin" ]; then
+            log_info "Installing Git via Homebrew..."
+            "$brew_bin" install git || true
+            export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+        elif command -v xcode-select >/dev/null 2>&1; then
+            log_info "Triggering Xcode Command Line Tools installation for Git..."
+            xcode-select --install 2>/dev/null || true
+            log_warn "Complete the Xcode Command Line Tools dialog if prompted, then re-run this script."
+        fi
+    elif [ "$os_name" = "Linux" ]; then
+        if command -v apt-get >/dev/null 2>&1; then
+            log_info "Installing Git via apt-get..."
+            try_privileged apt-get update -y || true
+            try_privileged apt-get install -y git ca-certificates curl || true
+        elif command -v dnf >/dev/null 2>&1; then
+            log_info "Installing Git via dnf..."
+            try_privileged dnf install -y git ca-certificates curl || true
+        elif command -v yum >/dev/null 2>&1; then
+            log_info "Installing Git via yum..."
+            try_privileged yum install -y git ca-certificates curl || true
+        elif command -v pacman >/dev/null 2>&1; then
+            log_info "Installing Git via pacman..."
+            try_privileged pacman -Sy --noconfirm git ca-certificates curl || true
+        elif command -v zypper >/dev/null 2>&1; then
+            log_info "Installing Git via zypper..."
+            try_privileged zypper --non-interactive install git ca-certificates curl || true
+        elif command -v apk >/dev/null 2>&1; then
+            log_info "Installing Git via apk..."
+            try_privileged apk add --no-cache git ca-certificates curl || true
+        fi
+    fi
+}
+
+ensure_git() {
+    GIT_BIN="$(find_git 2>/dev/null || true)"
+    if [ -z "$GIT_BIN" ]; then
+        install_git
+        GIT_BIN="$(find_git 2>/dev/null || true)"
+    fi
+
+    if [ -z "$GIT_BIN" ]; then
+        log_error "Unable to find or install Git."
+        log_error "Install Git manually (https://git-scm.com/downloads) and retry."
+        exit 1
+    fi
+
+    export PATH="$(dirname "$GIT_BIN"):$PATH"
+    log_info "Using Git: ${GIT_BIN} ($("$GIT_BIN" --version 2>&1))"
+}
+
+ensure_docker() {
+    local compose_cmd
+    compose_cmd="$(get_compose_cmd)"
+    if command -v docker >/dev/null 2>&1 && [ -n "$compose_cmd" ]; then
+        return 0
+    fi
+
+    local os_name
+    os_name="$(uname -s)"
+    if [ "$os_name" = "Linux" ]; then
+        log_warn "Docker (with Compose) was not found. Attempting automatic installation..."
+        ensure_curl || true
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL https://get.docker.com | try_privileged sh || true
+        elif command -v apt-get >/dev/null 2>&1; then
+            try_privileged apt-get update -y || true
+            try_privileged apt-get install -y docker.io docker-compose-plugin || try_privileged apt-get install -y docker.io docker-compose || true
+        elif command -v dnf >/dev/null 2>&1; then
+            try_privileged dnf install -y docker docker-compose-plugin || true
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            try_privileged systemctl enable --now docker >/dev/null 2>&1 || true
+        fi
+        if [ "$(id -u)" -ne 0 ] && command -v usermod >/dev/null 2>&1; then
+            try_privileged usermod -aG docker "$(whoami)" >/dev/null 2>&1 || true
+        fi
+    else
+        log_error "Docker is not installed on ${os_name}."
+        log_error "Install Docker Desktop (or Colima/OrbStack) or deploy with '--mode native'."
+        exit 1
+    fi
+
+    compose_cmd="$(get_compose_cmd)"
+    if ! command -v docker >/dev/null 2>&1 || [ -z "$compose_cmd" ]; then
+        log_error "Docker (with Compose) is still unavailable. Install Docker manually or use '--mode native'."
+        exit 1
+    fi
+    log_success "Docker is ready: $(docker --version 2>&1)"
+}
+
+ensure_nginx_and_certbot() {
+    local os_name
+    os_name="$(uname -s)"
+    if [ "$os_name" != "Linux" ]; then
+        return 0
+    fi
+
+    if [ -n "$DOMAIN" ] && ! command -v nginx >/dev/null 2>&1; then
+        log_warn "Nginx was not found (requested --domain ${DOMAIN}). Attempting automatic installation..."
+        if command -v apt-get >/dev/null 2>&1; then
+            try_privileged apt-get update -y || true
+            try_privileged apt-get install -y nginx || true
+        elif command -v dnf >/dev/null 2>&1; then
+            try_privileged dnf install -y nginx || true
+        elif command -v yum >/dev/null 2>&1; then
+            try_privileged yum install -y nginx || true
+        elif command -v pacman >/dev/null 2>&1; then
+            try_privileged pacman -Sy --noconfirm nginx || true
+        elif command -v zypper >/dev/null 2>&1; then
+            try_privileged zypper --non-interactive install nginx || true
+        elif command -v apk >/dev/null 2>&1; then
+            try_privileged apk add --no-cache nginx || true
+        fi
+    fi
+
+    if [ "$ENABLE_SSL" = true ] && [ -n "$DOMAIN" ] && ! command -v certbot >/dev/null 2>&1; then
+        log_warn "Certbot was not found (requested --ssl). Attempting automatic installation..."
+        if command -v apt-get >/dev/null 2>&1; then
+            try_privileged apt-get update -y || true
+            try_privileged apt-get install -y certbot python3-certbot-nginx || true
+        elif command -v dnf >/dev/null 2>&1; then
+            try_privileged dnf install -y certbot python3-certbot-nginx || true
+        elif command -v yum >/dev/null 2>&1; then
+            try_privileged yum install -y certbot python3-certbot-nginx || true
+        elif command -v pacman >/dev/null 2>&1; then
+            try_privileged pacman -Sy --noconfirm certbot certbot-nginx || true
+        fi
+    fi
+}
+
+is_crosspanel_repo() {
+    local dir="$1"
+    [ -f "$dir/backend/app/main.py" ] && [ -f "$dir/frontend/package.json" ]
+}
+
+# ==============================================================================
+# Release Version Discovery & Selection (GitHub Releases + Git Tags + Branches)
+# ==============================================================================
+get_github_repo_slug() {
+    local url="$1"
+    local slug=""
+    if [[ "$url" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
+        slug="${BASH_REMATCH[1]}"
+    fi
+    echo "$slug"
+}
+
+fetch_github_releases() {
+    local slug
+    slug="$(get_github_repo_slug "$REPO_URL")"
+    [ -n "$slug" ] || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+
+    local api_url="https://api.github.com/repos/${slug}/releases?per_page=25"
+    local curl_args=(-fsSL --connect-timeout 8 --max-time 15 -H "Accept: application/vnd.github+json" -H "User-Agent: CrossPanel-Deploy")
+    local token="${GITHUB_TOKEN:-${CROSSPANEL_GITHUB_TOKEN:-}}"
+    if [ -n "$token" ]; then
+        curl_args+=(-H "Authorization: Bearer ${token}")
+    fi
+
+    local json
+    json="$(curl "${curl_args[@]}" "$api_url" 2>/dev/null || true)"
+    [ -n "$json" ] || return 0
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    if isinstance(data, list):
+        for rel in data:
+            tag = (rel.get("tag_name") or "").strip()
+            if tag and not rel.get("draft"):
+                print(tag)
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null || true
+    else
+        echo "$json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)"/\1/' || true
+    fi
+}
+
+fetch_remote_tags() {
+    local git_cmd="${GIT_BIN:-$(find_git 2>/dev/null || true)}"
+    [ -n "$git_cmd" ] || return 0
+    "$git_cmd" ls-remote --tags --refs --sort=-v:refname "$REPO_URL" 2>/dev/null \
+        | awk '{print $2}' \
+        | sed 's|^refs/tags/||' || true
+}
+
+fetch_remote_versions() {
+    {
+        fetch_github_releases
+        fetch_remote_tags
+    } | awk 'NF && !seen[$0]++'
+}
+
+get_latest_release_tag() {
+    local slug
+    slug="$(get_github_repo_slug "$REPO_URL")"
+    if [ -n "$slug" ] && command -v curl >/dev/null 2>&1; then
+        local curl_args=(-fsSL --connect-timeout 8 --max-time 15 -H "Accept: application/vnd.github+json" -H "User-Agent: CrossPanel-Deploy")
+        local token="${GITHUB_TOKEN:-${CROSSPANEL_GITHUB_TOKEN:-}}"
+        if [ -n "$token" ]; then
+            curl_args+=(-H "Authorization: Bearer ${token}")
+        fi
+        local json
+        json="$(curl "${curl_args[@]}" "https://api.github.com/repos/${slug}/releases/latest" 2>/dev/null || true)"
+        if [ -n "$json" ]; then
+            local tag=""
+            if command -v python3 >/dev/null 2>&1; then
+                tag="$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print((d.get("tag_name") or "").strip())
+except Exception:
+    pass
+' <<< "$json" 2>/dev/null || true)"
+            else
+                tag="$(echo "$json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)"/\1/' || true)"
+            fi
+            if [ -n "$tag" ]; then
+                echo "$tag"
+                return 0
+            fi
+        fi
+    fi
+
+    # Fallback: highest semver Git tag from remote
+    fetch_remote_tags | head -n 1
+}
+
+list_versions_cmd() {
+    show_banner
+    ensure_git
+    log_info "Fetching available releases & tags from ${REPO_URL}..."
+    echo ""
+
+    local latest_tag
+    latest_tag="$(get_latest_release_tag)"
+    local versions=()
+    while IFS= read -r line; do
+        [ -n "$line" ] && versions+=("$line")
+    done < <(fetch_remote_versions)
+
+    if [ -n "$latest_tag" ]; then
+        log_success "Latest release: ${latest_tag}  (use '--version latest' or '--version ${latest_tag}')"
+    else
+        log_info "Latest release: no release tags published yet — '--version latest' uses branch '${BRANCH}'."
+    fi
+
+    echo ""
+    echo "Available versions:"
+    if [ -n "$latest_tag" ]; then
+        echo "  * latest    -> ${latest_tag} (Latest stable release)"
+    else
+        echo "  * latest    -> ${BRANCH} (Latest commit on ${BRANCH})"
+    fi
+    echo "  * ${BRANCH}      -> Latest development branch commit"
+
+    if [ "${#versions[@]}" -gt 0 ]; then
+        echo ""
+        echo "Published release tags:"
+        local count=0
+        for v in "${versions[@]}"; do
+            count=$((count + 1))
+            if [ "$v" = "$latest_tag" ]; then
+                echo "  [${count}] ${v}  (latest)"
+            else
+                echo "  [${count}] ${v}"
+            fi
+            [ "$count" -ge 20 ] && break
+        done
+    fi
+
+    echo ""
+    echo "Deploy a specific version:"
+    echo "  ./deploy.sh git --version latest --mode native"
+    echo "  ./deploy.sh git --version select --mode native"
+    if [ -n "$latest_tag" ]; then
+        echo "  ./deploy.sh git --version ${latest_tag} --mode native"
+    fi
+}
+
+select_version_interactive() {
+    local latest_tag
+    latest_tag="$(get_latest_release_tag)"
+    local versions=()
+    while IFS= read -r line; do
+        [ -n "$line" ] && versions+=("$line")
+    done < <(fetch_remote_versions)
+
+    echo ""
+    echo -e "${CYAN}${BOLD}Select CrossPanel version to download & deploy:${RESET}"
+    if [ -n "$latest_tag" ]; then
+        echo "  [1] latest  -> ${latest_tag} (Latest Release — recommended)"
+    else
+        echo "  [1] latest  -> ${BRANCH} (Latest commit — no release tags found yet)"
+    fi
+    echo "  [2] ${BRANCH}   -> Latest development branch (${BRANCH})"
+
+    local idx=2
+    local menu_items=("latest" "$BRANCH")
+    if [ "${#versions[@]}" -gt 0 ]; then
+        for v in "${versions[@]}"; do
+            idx=$((idx + 1))
+            menu_items+=("$v")
+            if [ "$v" = "$latest_tag" ]; then
+                echo "  [${idx}] ${v}  (Latest Release)"
+            else
+                echo "  [${idx}] ${v}"
+            fi
+            [ "$idx" -ge 17 ] && break
+        done
+    fi
+
+    echo ""
+    local choice=""
+    read -rp "Choose version [1-${idx}] or enter a tag/branch name [1]: " choice
+    choice="${choice:-1}"
+
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#menu_items[@]}" ]; then
+        RELEASE_VERSION="${menu_items[$((choice - 1))]}"
+    else
+        RELEASE_VERSION="$choice"
+    fi
+    log_info "Selected version: ${RELEASE_VERSION}"
+}
+
+resolve_release_ref() {
+    local requested="${RELEASE_VERSION:-}"
+    local req_lower
+    req_lower="$(echo "$requested" | tr '[:upper:]' '[:lower:]')"
+
+    if [ "$req_lower" = "select" ] || [ "$req_lower" = "prompt" ] || [ "$req_lower" = "choose" ]; then
+        if [ -t 0 ]; then
+            select_version_interactive
+            requested="${RELEASE_VERSION:-latest}"
+            req_lower="$(echo "$requested" | tr '[:upper:]' '[:lower:]')"
+        else
+            log_warn "Non-interactive shell detected; using 'latest' instead of interactive selection."
+            requested="latest"
+            req_lower="latest"
+        fi
+    fi
+
+    if [ -z "$requested" ]; then
+        RESOLVED_REF="$BRANCH"
+        RESOLVED_REF_TYPE="branch"
+        return 0
+    fi
+
+    if [ "$req_lower" = "latest" ] || [ "$req_lower" = "last" ]; then
+        log_info "Resolving latest release from ${REPO_URL}..."
+        local latest_tag
+        latest_tag="$(get_latest_release_tag)"
+        if [ -n "$latest_tag" ]; then
+            RESOLVED_REF="$latest_tag"
+            RESOLVED_REF_TYPE="tag"
+            log_success "Resolved 'latest' -> release tag '${RESOLVED_REF}'."
+        else
+            RESOLVED_REF="$BRANCH"
+            RESOLVED_REF_TYPE="branch"
+            log_info "No GitHub Releases or tags found yet; using latest commit on branch '${RESOLVED_REF}'."
+        fi
+        return 0
+    fi
+
+    # Check if requested matches a remote tag (exact or v-prefixed semver)
+    local all_tags
+    all_tags="$(fetch_remote_versions)"
+    if echo "$all_tags" | grep -Fxq "$requested"; then
+        RESOLVED_REF="$requested"
+        RESOLVED_REF_TYPE="tag"
+        log_info "Resolved release tag: ${RESOLVED_REF}"
+        return 0
+    fi
+    if [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && echo "$all_tags" | grep -Fxq "v${requested}"; then
+        RESOLVED_REF="v${requested}"
+        RESOLVED_REF_TYPE="tag"
+        log_info "Resolved release tag: ${RESOLVED_REF}"
+        return 0
+    fi
+
+    # Otherwise treat as branch / commit ref
+    RESOLVED_REF="$requested"
+    RESOLVED_REF_TYPE="branch"
+    log_info "Using Git ref/branch: ${RESOLVED_REF}"
+}
+
+ensure_repo_from_git() {
+    local force_sync="${1:-false}"
+    local target_dir=""
+
+    if [ "$INSTALL_DIR_SET" = true ] && [ "$ACTION" != "vps" ] && [ "$ACTION" != "remote" ]; then
+        target_dir="$REMOTE_DIR"
+    elif is_crosspanel_repo "$ROOT_DIR"; then
+        target_dir="$ROOT_DIR"
+    elif [ "$(id -u)" -eq 0 ]; then
+        target_dir="$REMOTE_DIR"
+    elif [ -w "$ROOT_DIR" ]; then
+        target_dir="${ROOT_DIR}/crosspanel"
+    else
+        target_dir="${HOME}/crosspanel"
+    fi
+
+    if [ "$force_sync" != true ] && is_crosspanel_repo "$target_dir"; then
+        ROOT_DIR="$target_dir"
+        cd "$ROOT_DIR"
+        return 0
+    fi
+
+    ensure_git
+    resolve_release_ref
+    log_info "Preparing CrossPanel source from Git (${REPO_URL}, ${RESOLVED_REF_TYPE}: ${RESOLVED_REF})..."
+
+    if [ -d "$target_dir/.git" ]; then
+        log_info "Existing Git repository found at ${target_dir}. Syncing ${RESOLVED_REF_TYPE} '${RESOLVED_REF}'..."
+        "$GIT_BIN" -C "$target_dir" fetch --tags --force "$REPO_URL" || "$GIT_BIN" -C "$target_dir" fetch --tags --force origin || true
+        if [ "$RESOLVED_REF_TYPE" = "tag" ]; then
+            if ! "$GIT_BIN" -C "$target_dir" checkout -f "tags/${RESOLVED_REF}" 2>/dev/null; then
+                "$GIT_BIN" -C "$target_dir" checkout -f "$RESOLVED_REF"
+            fi
+        else
+            "$GIT_BIN" -C "$target_dir" fetch "$REPO_URL" "$RESOLVED_REF" || "$GIT_BIN" -C "$target_dir" fetch origin "$RESOLVED_REF" || true
+            if "$GIT_BIN" -C "$target_dir" rev-parse --verify "$RESOLVED_REF" >/dev/null 2>&1; then
+                "$GIT_BIN" -C "$target_dir" checkout "$RESOLVED_REF" >/dev/null 2>&1 || true
+            elif "$GIT_BIN" -C "$target_dir" rev-parse --verify "origin/${RESOLVED_REF}" >/dev/null 2>&1; then
+                "$GIT_BIN" -C "$target_dir" checkout -B "$RESOLVED_REF" "origin/${RESOLVED_REF}" >/dev/null 2>&1 || true
+            fi
+            if ! "$GIT_BIN" -C "$target_dir" pull --ff-only "$REPO_URL" "$RESOLVED_REF"; then
+                log_warn "Fast-forward pull skipped (local modifications or branch mismatch); keeping existing checkout."
+            fi
+        fi
+    elif [ -e "$target_dir" ] && [ -n "$(ls -A "$target_dir" 2>/dev/null || true)" ] && ! is_crosspanel_repo "$target_dir"; then
+        log_error "Target directory '${target_dir}' exists and is not empty or a CrossPanel repo. Specify another path with --dir."
+        exit 1
+    else
+        local parent_dir
+        parent_dir="$(dirname "$target_dir")"
+        if [ ! -d "$parent_dir" ]; then
+            mkdir -p "$parent_dir" 2>/dev/null || run_privileged mkdir -p "$parent_dir"
+        fi
+        if [ ! -w "$parent_dir" ] && [ "$(id -u)" -ne 0 ]; then
+            run_privileged mkdir -p "$target_dir"
+            run_privileged chown -R "$(whoami)" "$target_dir"
+        fi
+        log_info "Cloning CrossPanel (${RESOLVED_REF_TYPE}: ${RESOLVED_REF}) from ${REPO_URL} into ${target_dir}..."
+        if ! "$GIT_BIN" clone --branch "$RESOLVED_REF" "$REPO_URL" "$target_dir"; then
+            log_warn "Ref '${RESOLVED_REF}' not directly cloneable; cloning default branch..."
+            "$GIT_BIN" clone "$REPO_URL" "$target_dir"
+            if [ "$RESOLVED_REF_TYPE" = "tag" ]; then
+                "$GIT_BIN" -C "$target_dir" fetch --tags --force "$REPO_URL" || true
+                "$GIT_BIN" -C "$target_dir" checkout -f "tags/${RESOLVED_REF}" 2>/dev/null || "$GIT_BIN" -C "$target_dir" checkout -f "$RESOLVED_REF"
+            fi
+        fi
+    fi
+
+    if ! is_crosspanel_repo "$target_dir"; then
+        log_error "Downloaded directory '${target_dir}' does not contain CrossPanel (backend/app/main.py missing)."
+        exit 1
+    fi
+
+    ROOT_DIR="$(cd "$target_dir" && pwd)"
+    cd "$ROOT_DIR"
+    chmod +x deploy.sh run.sh desktop.sh backend/run.sh frontend/run.sh 2>/dev/null || true
+    local checked_out_commit
+    checked_out_commit="$("$GIT_BIN" -C "$ROOT_DIR" describe --tags --always 2>/dev/null || echo "$RESOLVED_REF")"
+    log_success "CrossPanel source is ready at: ${ROOT_DIR} (${checked_out_commit})"
+}
+
+check_software() {
+    show_banner
+    log_info "Checking CrossPanel software prerequisites (OS: $(uname -s) / $(uname -m))..."
+    echo ""
+
+    local found_git found_py found_node found_compose
+    found_git="$(find_git 2>/dev/null || true)"
+    found_py="$(find_python 2>/dev/null || true)"
+    found_node="$(find_node 2>/dev/null || true)"
+    found_compose="$(get_compose_cmd)"
+
+    if [ -n "$found_git" ]; then
+        log_success "Git:        $("$found_git" --version 2>&1) (${found_git})"
+    else
+        log_warn    "Git:        NOT INSTALLED"
+        if [ "$AUTO_INSTALL" = true ]; then
+            ensure_git
+        fi
+    fi
+
+    if command -v curl >/dev/null 2>&1; then
+        log_success "curl:       $(curl --version 2>&1 | head -n 1)"
+    else
+        log_warn    "curl:       NOT INSTALLED"
+        if [ "$AUTO_INSTALL" = true ]; then
+            ensure_curl || true
+        fi
+    fi
+
+    if [ -n "$found_py" ]; then
+        log_success "Python 3+:  $("$found_py" --version 2>&1) (${found_py})"
+    else
+        log_warn    "Python 3+:  NOT INSTALLED (requires 3.10+ with venv & pip)"
+        if [ "$AUTO_INSTALL" = true ]; then
+            ensure_python
+        fi
+    fi
+
+    if [ -n "$found_node" ]; then
+        log_success "Node.js:    $("$found_node" --version 2>&1) (${found_node})"
+    else
+        log_warn    "Node.js:    NOT INSTALLED (requires 18+ with npm)"
+        if [ "$AUTO_INSTALL" = true ]; then
+            ensure_node
+        fi
+    fi
+
+    if command -v docker >/dev/null 2>&1; then
+        log_success "Docker:     $(docker --version 2>&1) (Compose: ${found_compose:-missing})"
+    else
+        log_info    "Docker:     not installed (optional; required only for './deploy.sh docker')"
+    fi
+
+    if command -v nginx >/dev/null 2>&1; then
+        log_success "Nginx:      $(nginx -v 2>&1)"
+    else
+        log_info    "Nginx:      not installed (optional; auto-installed when using --domain on Linux)"
+    fi
+
+    echo ""
+    log_success "Software check completed."
+}
+
+bootstrap_from_git() {
+    show_banner
+    log_info "Bootstrapping CrossPanel from Git and deploying..."
+    if [ -z "$RELEASE_VERSION" ] && [ "$BRANCH_SET" != true ]; then
+        if [ -t 0 ]; then
+            RELEASE_VERSION="select"
+        else
+            RELEASE_VERSION="latest"
+        fi
+    fi
+    ensure_repo_from_git true
+
+    local mode="$DEPLOY_MODE"
+    if [ "$DEPLOY_MODE_SET" != true ]; then
+        if [ "$(uname -s)" = "Linux" ] && ! command -v docker >/dev/null 2>&1; then
+            mode="native"
+            log_info "Docker not detected on Linux; defaulting deployment mode to 'native'. (Pass --mode docker to auto-install Docker.)"
+        else
+            mode="docker"
+        fi
+    fi
+
+    FROM_GIT=false
+    case "$mode" in
+        docker)
+            deploy_docker_local
+            ;;
+        native|systemd)
+            deploy_native_local
+            ;;
+        vps|remote)
+            deploy_remote_vps
+            ;;
+        *)
+            log_error "Unsupported --mode '${mode}'. Use 'docker' or 'native'."
+            exit 1
+            ;;
+    esac
 }
 
 python_is_supported() {
@@ -659,12 +1360,14 @@ EOF
 
 deploy_native_local() {
     show_banner
+    ensure_repo_from_git "$FROM_GIT"
     if [ "$(uname -s)" != "Linux" ]; then
         log_error "Native systemd VPS deployment is only supported on Linux. Use './deploy.sh vps' from macOS to deploy to a remote Linux VPS."
         exit 1
     fi
 
     log_info "Deploying CrossPanel natively on Linux VPS..."
+    ensure_git
     ensure_env_file
     mkdir -p "$ROOT_DIR/data/projects" "$ROOT_DIR/data/playbooks"
 
@@ -754,6 +1457,7 @@ EOF
     fi
 
     # 4. Optional Nginx & UFW
+    ensure_nginx_and_certbot
     if [ -n "$DOMAIN" ] || command -v nginx >/dev/null 2>&1; then
         configure_nginx
     fi
@@ -762,12 +1466,13 @@ EOF
     echo ""
     log_success "Native VPS deployment completed!"
     if [ -n "$DOMAIN" ]; then
-        echo " * Panel URL:    http://${DOMAIN}"
+        echo " * Panel URL:                     http://${DOMAIN}"
     else
-        echo " * Web UI:       http://localhost:${FRONTEND_PORT}"
+        echo " * Built-in Web UI (Single-Port): http://localhost:${BACKEND_PORT}/"
+        echo " * Frontend SSR Web UI:           http://localhost:${FRONTEND_PORT}"
     fi
-    echo " * Backend API:  http://localhost:${BACKEND_PORT}"
-    echo " * Service Logs: sudo journalctl -u crosspanel-backend -u crosspanel-frontend -f"
+    echo " * Backend API & Docs:            http://localhost:${BACKEND_PORT}/docs"
+    echo " * Service Logs:                  sudo journalctl -u crosspanel-backend -u crosspanel-frontend -f"
 }
 
 prompt_vps_details_if_needed() {
@@ -791,6 +1496,7 @@ prompt_vps_details_if_needed() {
 
 deploy_remote_vps() {
     show_banner
+    ensure_repo_from_git "$FROM_GIT"
     prompt_vps_details_if_needed
     build_ssh_opts
 
@@ -914,25 +1620,29 @@ stream_logs() {
 
 update_deployment() {
     show_banner
-    local repo_url="https://github.com/novhun/crosspanel.git"
+    local repo_url="${REPO_URL:-https://github.com/novhun/crosspanel.git}"
     if [ -n "$VPS_HOST" ]; then
         build_ssh_opts
+        local ver_flag=""
+        if [ -n "$RELEASE_VERSION" ]; then
+            ver_flag=" --version '${RELEASE_VERSION}'"
+        fi
         log_info "Updating CrossPanel on remote VPS ${VPS_HOST} from ${repo_url}..."
-        ssh -t "${SSH_OPTS[@]}" "$VPS_HOST" "cd '$REMOTE_DIR' && ./deploy.sh update --mode '${DEPLOY_MODE}'"
+        ssh -t "${SSH_OPTS[@]}" "$VPS_HOST" "cd '$REMOTE_DIR' && ./deploy.sh update --mode '${DEPLOY_MODE}' --repo '${repo_url}' --branch '${BRANCH}'${ver_flag}"
         return 0
     fi
 
     log_info "Checking & downloading updates from ${repo_url}..."
-    if [ -d "$ROOT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
-        local branch
-        branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'master')"
-        [ "$branch" = "HEAD" ] && branch="master"
-        git fetch "$repo_url" "$branch"
-        git pull --ff-only "$repo_url" "$branch"
+    ensure_git
+    if [ -n "$RELEASE_VERSION" ] || [ -d "$ROOT_DIR/.git" ] || ! is_crosspanel_repo "$ROOT_DIR"; then
+        if [ -z "$RELEASE_VERSION" ] && [ "$BRANCH_SET" != true ]; then
+            RELEASE_VERSION="latest"
+        fi
+        ensure_repo_from_git true
     elif ensure_python; then
         PYTHONPATH="$ROOT_DIR/backend" "$PYTHON_BIN" -c "from app.services.update_service import UpdateService; print(UpdateService.apply_update())"
     else
-        log_error "Neither git nor Python 3.10+ is available to download update."
+        log_error "Unable to download update from ${repo_url}."
         exit 1
     fi
 
@@ -947,9 +1657,50 @@ update_deployment() {
     fi
 }
 
+interactive_deploy_menu() {
+    show_banner
+    echo -e "${CYAN}${BOLD}Choose a deployment action:${RESET}"
+    echo "  [1] Download / Update from Git (select release version or latest) & Deploy"
+    echo "  [2] Deploy Locally (Native)"
+    echo "  [3] Deploy Locally (Docker Compose)"
+    echo "  [4] Deploy to Remote Linux VPS via SSH"
+    echo "  [5] Check & Auto-Install Required Software (Git, Python, Node)"
+    echo "  [6] List Available Releases & Tags"
+    echo "  [7] Show CLI Help"
+    echo ""
+    local choice=""
+    read -rp "Select option [1-7] [1]: " choice
+    choice="${choice:-1}"
+    case "$choice" in
+        1) bootstrap_from_git ;;
+        2) deploy_native_local ;;
+        3) deploy_docker_local ;;
+        4) deploy_remote_vps ;;
+        5) check_software ;;
+        6) list_versions_cmd ;;
+        7) show_help ;;
+        *)
+            log_error "Invalid selection: $choice"
+            exit 1
+            ;;
+    esac
+}
+
 parse_args "$@"
 
 case "$ACTION" in
+    menu)
+        interactive_deploy_menu
+        ;;
+    git|bootstrap)
+        bootstrap_from_git
+        ;;
+    releases|versions)
+        list_versions_cmd
+        ;;
+    check|doctor)
+        check_software
+        ;;
     vps|remote)
         deploy_remote_vps
         ;;
@@ -967,6 +1718,11 @@ case "$ACTION" in
         ;;
     update)
         update_deployment
+        ;;
+    install-git)
+        show_banner
+        ensure_git
+        log_success "Git is ready: ${GIT_BIN}"
         ;;
     install-python)
         show_banner

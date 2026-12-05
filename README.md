@@ -117,10 +117,10 @@ crosspanel/
 │   └── version_notes.py                 # Release notes generator (agy CLI -> zero-dependency Python fallback)
 ├── version_feature/                     # Versioned release notes (`vX.Y.Z.md`) & cumulative `HISTORY.md`
 ├── desktop.py                           # PyWebView native desktop wrapper
-├── desktop.sh / desktop.cmd             # Native desktop launchers (auto-installs Python/Node if missing)
+├── desktop.sh / desktop.cmd             # Native desktop & bootstrapper (auto-installs Git/Python/Node & clones from Git)
 ├── run.sh / run.cmd                     # 1-click dev launcher (auto-installs Python/Node; Backend :8000 + Vite :5173)
 ├── build.sh / build.cmd                 # Full-stack & local multi-OS release build scripts (`release_dist/`)
-├── deploy.sh / deploy.cmd               # VPS deployment & update scripts
+├── deploy.sh / deploy.cmd               # Standalone Git bootstrapper, software auto-installer, release selector & VPS deploy
 ├── version.sh / version.cmd             # Semantic version bumper + feature/fix history generator
 └── docker-compose.yml                   # Multi-container stack
 ```
@@ -129,7 +129,62 @@ crosspanel/
 
 ## Quick Start
 
-### 1. 1-Click Launcher (Recommended)
+### 1. Direct Download & Deploy (No Git Clone Needed)
+Both [`deploy.sh`](./deploy.sh) and [`deploy.cmd`](./deploy.cmd) automatically check and install missing software (**Git**, **Python 3.10+**, **Node.js 18+**, and optional Docker/Nginx), let you **select a release version or `latest`**, download CrossPanel from GitHub, and run deployment immediately.
+
+#### Download and Run `deploy.sh` Directly (Linux / macOS)
+Download the raw script with `curl` or `wget`, inspect it if needed, and run it with `bash`:
+
+```bash
+RAW_URL="https://raw.githubusercontent.com/novhun/crosspanel/master/deploy.sh"
+if [ -f /usr/bin/curl ]; then
+  curl -fsSL "$RAW_URL" -o deploy.sh
+else
+  wget -qO deploy.sh "$RAW_URL"
+fi
+chmod +x deploy.sh
+bash deploy.sh
+```
+
+> **Tip — Non-Interactive / Version-Pinned Deploy (Linux / macOS):**
+> ```bash
+> bash deploy.sh releases                                      # List published GitHub Releases & tags
+> bash deploy.sh git --version latest --mode native            # Auto-install software, pull latest release & deploy natively
+> bash deploy.sh git --version select --mode native            # Interactive release version picker + deploy
+> bash deploy.sh git --version v1.2.0 --mode docker            # Deploy a specific release tag with Docker Compose
+> bash deploy.sh check                                         # Check & auto-install Git, Python 3.10+, Node.js 18+
+> ```
+
+#### One-Line Download & Run in PowerShell (Windows)
+
+1. **Open PowerShell as Administrator**  
+   Press the **Windows** key, type `PowerShell`, right-click **Windows PowerShell**, and select **Run as administrator**.  
+   *Verification*: The PowerShell window title bar reads `Administrator: Windows PowerShell`.
+
+2. **Download and Execute `deploy.cmd`**  
+   Paste and run this single command:
+
+   ```powershell
+   $URL="https://raw.githubusercontent.com/novhun/crosspanel/master/deploy.cmd"; Invoke-WebRequest -Uri $URL -OutFile "deploy.cmd"; .\deploy.cmd
+   ```
+
+   *Verification*: PowerShell downloads `deploy.cmd` into your current folder and immediately starts executing the deployment steps (checking/installing Git, Python, Node.js, selecting a release version or `latest`, downloading from Git, and deploying) without HTML syntax errors.
+
+> **Tip — Release Selection & Desktop Bootstrapper on Windows:**
+> ```powershell
+> .\deploy.cmd releases                                        # List available releases & tags
+> .\deploy.cmd git --version latest --mode native              # Deploy latest release natively on Windows
+> .\deploy.cmd git --version select --mode native              # Interactive release selector + deploy
+> .\deploy.cmd git --version v1.2.0 --mode docker              # Deploy a specific release tag via Docker
+> .\deploy.cmd check                                           # Check & auto-install Git, Python 3.10+, Node.js 18+
+>
+> # Standalone Windows Desktop App bootstrapper (auto-installs Git/Python/Node & downloads from Git)
+> $URL="https://raw.githubusercontent.com/novhun/crosspanel/master/desktop.cmd"; Invoke-WebRequest -Uri $URL -OutFile "desktop.cmd"; .\desktop.cmd --version latest
+> ```
+
+---
+
+### 2. 1-Click Local Dev Launcher (Inside Cloned Repo)
 Automatically detects and installs **Python 3.10+** (with `venv` & `pip`) and **Node.js 18+** (with `npm`) if missing on your OS:
 - **Linux / macOS**:
   ```bash
@@ -144,7 +199,7 @@ Automatically detects and installs **Python 3.10+** (with `venv` & `pip`) and **
 - **Vite Dev UI (Hot Reload)**: `http://localhost:5173/`
 - **Swagger API Docs**: `http://localhost:8000/docs`
 
-### 2. Single-Port Backend-Only Mode (No Node Runtime Needed)
+### 3. Single-Port Backend-Only Mode (No Node Runtime Needed)
 ```bash
 # Build frontend once (outputs to frontend/.output/public)
 cd frontend && npm install --legacy-peer-deps && npm run build && cd ..
@@ -154,11 +209,11 @@ cd backend && ./run.sh
 # Open http://localhost:8000/
 ```
 
-### 3. Native Desktop App (`pywebview`)
+### 4. Native Desktop App (`pywebview`)
 - **Linux / macOS**: `./desktop.sh`
-- **Windows**: `.\desktop.cmd`
+- **Windows**: `.\desktop.cmd` (supports `--version latest`, `--version select`, `--version vX.Y.Z`, `--deploy-native`, `--deploy-docker`, `--check`)
 
-### 4. Local Native Installers (`.exe`, `.dmg`, `.deb`) & Multi-OS Bundles (`release_dist/`)
+### 5. Local Native Installers (`.exe`, `.dmg`, `.deb`) & Multi-OS Bundles (`release_dist/`)
 Build standalone native desktop + embedded FastAPI installers (no Python or Node.js required on the target PC) or portable archives directly into `release_dist/`:
 
 - **Windows (`build.cmd`)**:
@@ -185,7 +240,7 @@ Build standalone native desktop + embedded FastAPI installers (no Python or Node
   ./build.sh release                # Build portable Linux, macOS, and Windows bundles into release_dist/
   ```
   > Note: Native binary installers must be compiled on their matching OS (`.exe` on Windows, `.dmg` on macOS, `.deb` on Linux). To produce **all three native installers (`.exe` + Setup `.exe`, `.dmg`, and `.deb`) at once from any PC**, push a version tag (`.\version.cmd patch --commit --tag --push`) so GitHub Actions builds them in parallel across Windows, macOS, and Linux runners.
-- **VPS Deploy**: `./deploy.sh` (Linux/macOS) or `.\deploy.cmd` (Windows)
+- **VPS Deploy**: `./deploy.sh` (Linux/macOS) or `.\deploy.cmd` (Windows) — supports direct remote SSH deployment (`vps --host user@ip --mode native --domain panel.example.com --ssl`) and release updates (`update --version latest`).
 
 ---
 
