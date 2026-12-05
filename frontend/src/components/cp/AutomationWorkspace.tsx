@@ -36,6 +36,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageHeader, Panel, Pill, Table, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
+import { confirmAction } from "./ConfirmActionDialog";
 import {
   automationRuns,
   automationSchedule,
@@ -297,6 +298,26 @@ export function AutomationWorkspace() {
 
   async function handleTerraformAction(task: AutomationTask, action: "init" | "validate" | "plan" | "apply" | "destroy" | "state") {
     if (isTestMode) return;
+    if (action === "apply" || action === "destroy") {
+      const isDestroy = action === "destroy";
+      const confirmed = await confirmAction({
+        title: isDestroy
+          ? `Destroy Terraform Infrastructure for "${task.name}"?`
+          : `Apply Terraform Changes for "${task.name}"?`,
+        description: isDestroy
+          ? `Confirm executing "terraform destroy" in workspace "${task.name}" (${task.target}).`
+          : `Confirm executing "terraform apply" to provision or modify real infrastructure defined by "${task.name}".`,
+        target: `${task.name} · terraform ${action}`,
+        category: isDestroy ? "Destructive Infrastructure Action" : "Infrastructure Provisioning",
+        impact: isDestroy
+          ? "CRITICAL: All cloud and server resources managed by this Terraform state will be permanently destroyed."
+          : "Real cloud infrastructure and host configurations will be created, modified, or replaced immediately.",
+        tone: isDestroy ? "danger" : "warning",
+        confirmLabel: isDestroy ? "Yes, Destroy Infrastructure" : "Yes, Apply Terraform",
+        ...(isDestroy ? { requireText: "DESTROY" } : {}),
+      });
+      if (!confirmed) return;
+    }
     setRunningTaskId(task.id);
     try {
       const res = await automationApi.runTerraform(task.id, action);
@@ -313,6 +334,25 @@ export function AutomationWorkspace() {
 
   async function handleK8sManifestAction(task: AutomationTask, action: "apply" | "diff" | "delete") {
     if (isTestMode) return;
+    if (action === "apply" || action === "delete") {
+      const isDelete = action === "delete";
+      const confirmed = await confirmAction({
+        title: isDelete
+          ? `Delete Kubernetes Resources for "${task.name}"?`
+          : `Apply Kubernetes Manifest "${task.name}"?`,
+        description: isDelete
+          ? `Confirm running "kubectl delete" against cluster target "${task.target}" for manifest "${task.name}".`
+          : `Confirm running "kubectl apply" to deploy or update Kubernetes resources for "${task.name}".`,
+        target: `${task.name} · kubectl ${action}`,
+        category: "Kubernetes Cluster Control",
+        impact: isDelete
+          ? "Kubernetes deployments, services, or pods declared in this manifest will be terminated immediately."
+          : "Live cluster resources will be created or patched according to this manifest.",
+        tone: isDelete ? "danger" : "warning",
+        confirmLabel: isDelete ? "Yes, Delete Resources" : "Yes, Apply Manifest",
+      });
+      if (!confirmed) return;
+    }
     setRunningTaskId(task.id);
     try {
       const res = await automationApi.runK8sManifest(task.id, action);
@@ -338,6 +378,16 @@ export function AutomationWorkspace() {
   }
 
   async function handleRestartDeployment(namespace: string, name: string) {
+    const confirmed = await confirmAction({
+      title: `Rollout Restart Deployment "${name}"?`,
+      description: `Confirm triggering a Kubernetes rollout restart for deployment "${name}" in namespace "${namespace}".`,
+      target: `${namespace}/${name}`,
+      category: "Kubernetes Rollout",
+      impact: "Pods in this deployment will be cycled and replaced according to its rollout strategy.",
+      tone: "warning",
+      confirmLabel: "Yes, Restart Deployment",
+    });
+    if (!confirmed) return;
     try {
       await automationApi.restartK8sDeployment(namespace, name);
       toast.success(`Rollout restart triggered for ${namespace}/${name}`);
@@ -348,9 +398,23 @@ export function AutomationWorkspace() {
   }
 
   async function handleScaleDeployment(namespace: string, name: string, replicas: number) {
+    const safeReplicas = Math.max(0, replicas);
+    const confirmed = await confirmAction({
+      title: `Scale Deployment "${name}" to ${safeReplicas} Replica(s)?`,
+      description: `Confirm scaling Kubernetes deployment "${namespace}/${name}" to ${safeReplicas} pod replica(s).`,
+      target: `${namespace}/${name} -> ${safeReplicas} replicas`,
+      category: "Kubernetes Scaling",
+      impact:
+        safeReplicas === 0
+          ? "Scaling to 0 replicas will take all pods for this workload offline immediately."
+          : "Kubernetes will immediately schedule or terminate pods to match the requested replica count.",
+      tone: safeReplicas === 0 ? "danger" : "warning",
+      confirmLabel: `Yes, Scale to ${safeReplicas}`,
+    });
+    if (!confirmed) return;
     try {
-      await automationApi.scaleK8sDeployment(namespace, name, Math.max(0, replicas));
-      toast.success(`Scaled ${namespace}/${name} to ${Math.max(0, replicas)} replicas`);
+      await automationApi.scaleK8sDeployment(namespace, name, safeReplicas);
+      toast.success(`Scaled ${namespace}/${name} to ${safeReplicas} replicas`);
       await loadK8s(k8sNamespace);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Scale failed");
@@ -374,6 +438,21 @@ export function AutomationWorkspace() {
 
   async function handleToolInstall(tool: "terraform" | "kubectl" | "helm" | "ansible", action: "install" | "uninstall") {
     if (isTestMode) return;
+    const isUninstall = action === "uninstall";
+    const confirmed = await confirmAction({
+      title: isUninstall ? `Uninstall ${tool} CLI?` : `Install ${tool} CLI?`,
+      description: isUninstall
+        ? `Confirm removing "${tool}" from this host's DevOps automation toolchain.`
+        : `Confirm installing "${tool}" onto this host for DevOps automation workflows.`,
+      target: tool,
+      category: "DevOps Toolchain",
+      impact: isUninstall
+        ? "Existing automation tasks or playbooks requiring this CLI will fail until reinstalled."
+        : "The package manager will download and install this CLI binary.",
+      tone: isUninstall ? "danger" : "info",
+      confirmLabel: isUninstall ? `Yes, Uninstall ${tool}` : `Yes, Install ${tool}`,
+    });
+    if (!confirmed) return;
     setInstallingTool(`${tool}:${action}`);
     try {
       const res =

@@ -26,6 +26,7 @@ import { Btn, Panel, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "./ConfirmActionDialog";
 
 interface GitProvidersPanelProps {
   connections: GitConnectionItem[];
@@ -262,14 +263,25 @@ export function GitProvidersPanel({
   }
 
   async function handleDisconnect(conn: GitConnectionItem) {
+    const providerLabel = conn.provider === "gitlab" ? "GitLab" : "GitHub";
+    const confirmed = await confirmAction({
+      title: `Disconnect ${providerLabel} Account @${conn.account_login}?`,
+      description: `Confirm disconnecting ${providerLabel} account @${conn.account_login} from CrossPanel Deployments.`,
+      target: `${providerLabel} · @${conn.account_login}`,
+      category: "Credential Disconnection",
+      impact: "Private repositories linked to this account will no longer be able to pull updates or auto-deploy until reconnected.",
+      tone: "danger",
+      confirmLabel: "Yes, Disconnect Account",
+    });
+    if (!confirmed) return;
     if (isTestMode) return;
     setBusyKey(`disconnect:${conn.id}`);
     try {
       const res = await deployApi.disconnectGitProvider(conn.id);
-      toast.success(res.message);
+      toast.success(res.message || `Disconnected ${providerLabel} account @${conn.account_login}.`);
       onRefresh();
     } catch (err: any) {
-      toast.error((err?.detail as any)?.detail || err?.message || "Failed to disconnect account");
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to disconnect account.");
     } finally {
       setBusyKey(null);
     }

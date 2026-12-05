@@ -31,6 +31,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Panel, Pill, inputCls } from "@/components/cp/ui";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 import {
   systemApi,
   type MetricPoint,
@@ -194,6 +195,19 @@ export function MetricsMonitorPanel({ onDataChanged }: MetricsMonitorPanelProps)
   };
 
   const handleCleanMonitor = async (olderThanDays: number | null) => {
+    const isAll = olderThanDays === null;
+    const confirmed = await confirmAction({
+      title: isAll ? "Clear All Telemetry Monitor History?" : `Prune Telemetry Older Than ${olderThanDays} Days?`,
+      description: isAll
+        ? "Confirm permanently deleting all stored historical CPU, RAM, Disk, and Network telemetry samples."
+        : `Confirm permanently deleting resource monitor telemetry records older than ${olderThanDays} day(s).`,
+      target: isAll ? "All Monitor History" : `Telemetry > ${olderThanDays}d`,
+      category: "Telemetry Cleanup",
+      impact: "Purged performance charts and historical metrics cannot be recovered. Export CSV first if needed.",
+      tone: isAll ? "danger" : "warning",
+      confirmLabel: isAll ? "Yes, Clear All History" : "Yes, Prune History",
+    });
+    if (!confirmed) return;
     const key = olderThanDays === null ? "all" : `prune-${olderThanDays}`;
     setCleanBusy(key);
     try {

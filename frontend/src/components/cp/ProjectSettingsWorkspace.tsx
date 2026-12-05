@@ -30,6 +30,7 @@ import type { InstalledRuntimeItem, PortCheckResult } from "@/types/deploy.types
 import { broadcastSync } from "@/lib/sync";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "./ConfirmActionDialog";
 
 const sections = [
   { name: "General", icon: Settings2 },
@@ -325,9 +326,23 @@ export function ProjectSettingsWorkspace({
                       size="sm"
                       variant="outline"
                       onClick={async () => {
+                        const confirmed = await confirmAction({
+                          title: webhookUrl ? "Rotate Deploy Webhook URL?" : "Generate Deploy Webhook URL?",
+                          description: webhookUrl
+                            ? `Confirm rotating the deploy trigger webhook secret for "${project.name}".`
+                            : `Confirm generating a new automated deploy webhook endpoint for "${project.name}".`,
+                          target: project.name,
+                          category: "Webhook Security",
+                          impact: webhookUrl
+                            ? "The previous webhook URL will be immediately invalidated. Update GitHub, GitLab, or CI/CD integrations with the new URL."
+                            : "Anyone holding the generated secret URL can trigger a production rebuild and deployment.",
+                          tone: webhookUrl ? "warning" : "info",
+                          confirmLabel: webhookUrl ? "Yes, Rotate Webhook" : "Yes, Generate Webhook",
+                        });
+                        if (!confirmed) return;
                         const res = await deployApi.rotateWebhook(project.id);
                         setWebhookUrl(res.webhook_url);
-                        toast.success("Generated fresh deploy webhook URL");
+                        toast.success("Deploy webhook URL rotated securely.");
                       }}
                     >
                       <RefreshCw className="mr-1 h-3.5 w-3.5" />

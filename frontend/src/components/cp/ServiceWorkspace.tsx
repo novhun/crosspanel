@@ -32,6 +32,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AppVersionActions } from "./AppVersionActions";
 import { XTermTerminal } from "./XTermTerminal";
+import { confirmAction, isConfirmDialogMounted } from "./ConfirmActionDialog";
 import { PageHeader, Pill, Table, inputCls } from "./ui";
 import { initialServices, serviceLibrary, type ServiceRecord } from "./service-data";
 import { serviceApi } from "@/api/service.api";
@@ -228,6 +229,24 @@ export function ServiceWorkspace() {
   }
 
   async function act(name: string, action: "start" | "stop" | "restart", modeOverride?: "native" | "docker") {
+    if (action !== "stop" && (import.meta.env.MODE !== "test" || isConfirmDialogMounted())) {
+      const confirmed = await confirmAction({
+        title: action === "restart" ? `Restart Service "${name}"?` : `Start Service "${name}"?`,
+        description:
+          action === "restart"
+            ? `Confirm restarting the "${name}" service${modeOverride ? ` (${modeOverride})` : ""} to reload its runtime configuration.`
+            : `Confirm starting the "${name}" service${modeOverride ? ` (${modeOverride})` : ""} on this host.`,
+        target: `${name}${modeOverride ? ` (${modeOverride})` : ""}`,
+        category: "Service Control",
+        impact:
+          action === "restart"
+            ? "Active network connections to this daemon will briefly drop while it restarts."
+            : "The daemon will start and bind to its configured port.",
+        tone: action === "restart" ? "warning" : "info",
+        confirmLabel: action === "restart" ? "Yes, Restart Service" : "Yes, Start Service",
+      });
+      if (!confirmed) return;
+    }
     if (import.meta.env.MODE === "test") {
       setServices((current) =>
         current.map((service) =>
@@ -264,6 +283,16 @@ export function ServiceWorkspace() {
   }
 
   async function installService(displayName: string, mode: "native" | "docker", version: string) {
+    const confirmed = await confirmAction({
+      title: `Install Service "${displayName}" (${mode === "docker" ? "Docker" : "Native OS"})?`,
+      description: `Confirm installing "${displayName}"${version ? ` version ${version}` : ""} in ${mode === "docker" ? "Docker" : "Native OS"} mode.`,
+      target: `${displayName}${version ? ` ${version}` : ""} (${mode})`,
+      category: "Service Installation",
+      impact: "Packages or container images will be downloaded and configured on this server.",
+      tone: "info",
+      confirmLabel: `Yes, Install ${displayName}`,
+    });
+    if (!confirmed) return;
     const canon = getCanonicalServiceName(displayName);
     setBusyKey(`${canon}:install`);
     try {
@@ -327,11 +356,21 @@ export function ServiceWorkspace() {
   }
 
   async function switchMode(service: ExtendedServiceRecord, mode: "native" | "docker") {
+    const confirmed = await confirmAction({
+      title: `Switch "${service.name}" to ${mode === "docker" ? "Docker" : "Native OS"} Mode?`,
+      description: `Confirm changing the active runtime engine for "${service.name}" to ${mode === "docker" ? "Docker containers" : "Native OS services"}.`,
+      target: `${service.name} -> ${mode}`,
+      category: "Runtime Mode Change",
+      impact: "CrossPanel will manage lifecycle commands, ports, and logs using the selected execution mode.",
+      tone: "warning",
+      confirmLabel: `Yes, Switch to ${mode === "docker" ? "Docker" : "Native"}`,
+    });
+    if (!confirmed) return;
     const canon = service.canonicalName || getCanonicalServiceName(service.name);
     try {
       const res = await serviceApi.updateMode(canon, mode);
       if (res.success) {
-        toast.success(res.message || `${service.name} switched to ${mode}`);
+        toast.success(res.message || `${service.name} switched to ${mode} mode.`);
         await loadBackendServices();
       } else {
         toast.error(res.message || "Failed to switch mode");

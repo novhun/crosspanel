@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Pill } from "./ui";
 import { tasksApi, type QueueTask } from "@/api/tasks.api";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "./ConfirmActionDialog";
 
 export function TaskQueueModal({
   open,
@@ -40,6 +41,16 @@ export function TaskQueueModal({
   }, [open, selectedTask?.logs.length]);
 
   const handleClear = async () => {
+    const confirmed = await confirmAction({
+      title: "Clear Finished Task Queue History?",
+      description: `Confirm clearing all completed and failed background task records in the "${activeQueue}" queue.`,
+      target: `Queue: ${activeQueue}`,
+      category: "Task History Cleanup",
+      impact: "Historical execution logs for finished tasks will be removed from the queue monitor. Currently running tasks will not be affected.",
+      tone: "warning",
+      confirmLabel: "Yes, Clear Finished",
+    });
+    if (!confirmed) return;
     try {
       await tasksApi.clear(activeQueue);
       onRefresh();

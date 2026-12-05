@@ -1,7 +1,13 @@
 import { apiClient } from "./client";
 
 export interface DockerStatus {
+  is_installed?: boolean;
   is_running: boolean;
+  os_type?: string;
+  package_manager?: string;
+  install_command?: string;
+  uninstall_command?: string;
+  binary_path?: string;
   version: string;
   api_version: string;
   go_version: string;
@@ -16,6 +22,17 @@ export interface DockerStatus {
   images_count: number;
   volumes_count: number;
   networks_count: number;
+}
+
+export interface DockerLifecycleResponse {
+  success: boolean;
+  task_id?: string;
+  requires_terminal?: boolean;
+  command?: string;
+  output?: string;
+  installed?: boolean;
+  version?: string;
+  message: string;
 }
 
 export interface DockerContainer {
@@ -151,6 +168,15 @@ export const dockerApi = {
   updateSettings: (payload: Partial<DockerSettings>) =>
     apiClient.post<{ success: boolean; message: string; settings?: any; daemon_json?: string }>("/docker/settings", payload),
 
-  daemonAction: (action: "start" | "restart" | "repair") =>
+  daemonAction: (action: "start" | "stop" | "restart" | "repair") =>
     apiClient.post<{ success: boolean; message: string }>(`/docker/daemon/${action}`),
+
+  installDocker: () =>
+    apiClient.post<DockerLifecycleResponse>("/docker/install", undefined, { timeoutMs: 600000 }),
+
+  upgradeDocker: () =>
+    apiClient.post<DockerLifecycleResponse>("/docker/upgrade", undefined, { timeoutMs: 600000 }),
+
+  uninstallDocker: () =>
+    apiClient.post<DockerLifecycleResponse>("/docker/uninstall", undefined, { timeoutMs: 300000 }),
 };

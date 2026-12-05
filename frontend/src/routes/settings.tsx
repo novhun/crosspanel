@@ -36,6 +36,7 @@ import { serviceApi } from "@/api/service.api";
 import { systemApi, type UpdateCheckResponse } from "@/api/system.api";
 import type { ManagedService } from "@/types/service.types";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export const Route = createFileRoute("/settings")({
   head: () => meta("Settings", "CrossPanel preferences, 2FA security, API tokens, updates and managed services."),
@@ -167,6 +168,17 @@ function Page() {
   };
 
   const handleApplyUpdate = async (tag?: string, source: "auto" | "release" | "branch" = "auto") => {
+    const label = tag || (source === "branch" ? "Branch HEAD" : "Latest Release");
+    const confirmed = await confirmAction({
+      title: `Install CrossPanel Update (${label})?`,
+      description: `Confirm downloading and installing CrossPanel ${label} on this server.`,
+      target: label,
+      category: "System Update",
+      impact: "Application files and compiled UI assets will be replaced. Restart CrossPanel after completion to activate the new version.",
+      tone: "warning",
+      confirmLabel: `Yes, Install ${label}`,
+    });
+    if (!confirmed) return;
     setApplyingUpdate(true);
     setInstallingTag(tag || (source === "branch" ? "branch" : "latest"));
     setUpdateSteps([]);
@@ -179,13 +191,13 @@ function Page() {
         setUpdateSteps(res.steps);
       }
       if (res.success) {
-        toast.success(res.message || "Update downloaded and installed. Restart panel to apply.");
+        toast.success(res.message || "Update downloaded and installed. Restart the panel to apply.");
         await handleCheckUpdate(true);
       } else {
-        toast.error(res.message || "Update finished with warnings");
+        toast.error(res.message || "Update finished with warnings. Review the log output.");
       }
     } catch (e: any) {
-      toast.error(e?.message || "Failed to download and install update");
+      toast.error(e?.message || "Failed to download and install update.");
     } finally {
       setApplyingUpdate(false);
       setInstallingTag(null);
@@ -193,12 +205,22 @@ function Page() {
   };
 
   const handleRestartPanel = async () => {
+    const confirmed = await confirmAction({
+      title: "Restart CrossPanel Server?",
+      description: "Are you sure you want to restart the CrossPanel backend process right now?",
+      target: `CrossPanel (Port ${savedForm.panel_port || "8000"})`,
+      category: "System Control",
+      impact: "All active dashboard sessions and API requests will briefly disconnect while CrossPanel reloads.",
+      tone: "warning",
+      confirmLabel: "Yes, Restart Panel",
+    });
+    if (!confirmed) return;
     setRestartingPanel(true);
     try {
       const res = await systemApi.restartPanel();
-      toast.success(res.message || "CrossPanel restart initiated");
+      toast.success(res.message || "CrossPanel restart initiated. Please allow a few seconds to reconnect.");
     } catch (e: any) {
-      toast.error(e?.message || "Failed to restart panel");
+      toast.error(e?.message || "Failed to restart panel.");
     } finally {
       setRestartingPanel(false);
     }
@@ -263,15 +285,45 @@ function Page() {
   };
 
   const handleServiceAction = async (serviceName: string, action: "start" | "stop" | "restart") => {
+    const metaByAction =
+      action === "stop"
+        ? {
+            title: `Stop Service "${serviceName}"?`,
+            description: `Confirm stopping the system service "${serviceName}".`,
+            impact: "Any websites, databases, or applications depending on this service will go offline until started again.",
+            tone: "danger" as const,
+            confirmLabel: "Yes, Stop Service",
+          }
+        : action === "restart"
+        ? {
+            title: `Restart Service "${serviceName}"?`,
+            description: `Confirm restarting "${serviceName}" to reload its runtime configuration.`,
+            impact: "Active network connections to this service will briefly drop during restart.",
+            tone: "warning" as const,
+            confirmLabel: "Yes, Restart Service",
+          }
+        : {
+            title: `Start Service "${serviceName}"?`,
+            description: `Confirm starting the "${serviceName}" service on this host.`,
+            impact: "The daemon will launch and bind to its configured listening port.",
+            tone: "info" as const,
+            confirmLabel: "Yes, Start Service",
+          };
+    const confirmed = await confirmAction({
+      ...metaByAction,
+      category: "Managed Services",
+      target: serviceName,
+    });
+    if (!confirmed) return;
     setOperatingSvc(`${serviceName}-${action}`);
     try {
       if (action === "start") await serviceApi.start(serviceName);
       else if (action === "stop") await serviceApi.stop(serviceName);
       else if (action === "restart") await serviceApi.restart(serviceName);
-      toast.success(`Service ${serviceName} ${action}ed`);
+      toast.success(`Service "${serviceName}" ${action === "stop" ? "stopped" : `${action}ed`} successfully.`);
       await loadServices();
     } catch (err: any) {
-      toast.error(err?.message || `Failed to ${action} ${serviceName}`);
+      toast.error(err?.message || `Failed to ${action} service "${serviceName}".`);
     } finally {
       setOperatingSvc(null);
     }

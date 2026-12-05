@@ -44,6 +44,7 @@ const SKILL_ICON_MAP: Record<string, string> = {
   ruby: "ruby",
   rust: "rust",
   flutter: "flutter",
+  "flutter sdk": "flutter",
   "flutter web": "flutter",
   "flutter-web": "flutter",
   dart: "dart",

@@ -1,21 +1,32 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, type FormEvent } from "react";
 import {
   Box,
   Boxes,
+  CheckCircle2,
   Cpu,
+  ExternalLink,
   FileCode2,
   FileText,
+  Globe,
   Info,
+  Layers,
   Link2,
+  Loader2,
+  Lock,
   Package,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
   Search,
   Server,
+  Settings2,
+  ShieldCheck,
   Square,
   SquareTerminal,
+  Star,
   Trash2,
+  AlertTriangle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -23,12 +34,31 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { cn } from "@/lib/utils";
 import { AppVersionActions } from "./AppVersionActions";
 import { XTermTerminal } from "./XTermTerminal";
+import { confirmAction, isConfirmDialogMounted } from "./ConfirmActionDialog";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
 import { deployApi } from "@/api/deploy.api";
-import type { CatalogAppStatus } from "@/types/deploy.types";
+import { websiteApi } from "@/api/website.api";
+import type { CatalogAppStatus, InstalledProgramVersion, PortCheckResult } from "@/types/deploy.types";
 
-const apps = [
+type AppType = "program" | "web_app";
+
+type App = {
+  name: string;
+  skill: string;
+  category: string;
+  description: string;
+  versions: string[];
+  runtime: string;
+  port: string;
+  featured: boolean;
+  appType: AppType;
+  multiVersion?: boolean;
+  multiInstance?: boolean;
+  dockerOnly?: boolean;
+};
+
+const apps: App[] = [
   {
     name: "WordPress",
     skill: "wordpress",
@@ -36,8 +66,10 @@ const apps = [
     description: "The world's leading CMS for publishing websites, blogs, and WooCommerce stores.",
     versions: ["6.6", "6.5", "6.4"],
     runtime: "PHP · MariaDB",
-    port: "80",
+    port: "8080",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "FastAPI",
@@ -48,6 +80,8 @@ const apps = [
     runtime: "Python 3.11 · Uvicorn",
     port: "8000",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Node.js",
@@ -58,6 +92,8 @@ const apps = [
     runtime: "JavaScript · npm",
     port: "3000",
     featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "React",
@@ -68,6 +104,8 @@ const apps = [
     runtime: "Node.js · Vite",
     port: "5173",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Next.js",
@@ -76,8 +114,10 @@ const apps = [
     description: "Full-stack React framework by Vercel for fast, SEO-ready web applications.",
     versions: ["15", "14.2", "13.5"],
     runtime: "Node.js · Next",
-    port: "3000",
+    port: "3001",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Vue.js",
@@ -86,8 +126,10 @@ const apps = [
     description: "The progressive JavaScript framework for building modern web user interfaces.",
     versions: ["3.5", "3.4", "2.7"],
     runtime: "Node.js · Vite",
-    port: "5173",
+    port: "5174",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Laravel",
@@ -96,8 +138,10 @@ const apps = [
     description: "Elegant PHP web framework featuring expressive syntax, Eloquent ORM, and Blade templates.",
     versions: ["11", "10", "9"],
     runtime: "PHP 8.3 · Composer",
-    port: "8000",
+    port: "8001",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Django",
@@ -106,8 +150,10 @@ const apps = [
     description: "Batteries-included Python web framework with built-in admin, ORM, and authentication.",
     versions: ["5.1", "5.0", "4.2 LTS"],
     runtime: "Python 3.11 · Gunicorn",
-    port: "8000",
+    port: "8002",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Express.js",
@@ -116,8 +162,10 @@ const apps = [
     description: "Fast, unopinionated, minimalist web framework for Node.js REST APIs and microservices.",
     versions: ["5.0", "4.21", "4.20"],
     runtime: "Node.js · npm",
-    port: "3000",
+    port: "4000",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "PostgreSQL",
@@ -128,6 +176,8 @@ const apps = [
     runtime: "Database engine",
     port: "5432",
     featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "MySQL",
@@ -138,6 +188,8 @@ const apps = [
     runtime: "SQL Server",
     port: "3306",
     featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Redis",
@@ -148,6 +200,8 @@ const apps = [
     runtime: "In-memory store",
     port: "6379",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "MongoDB",
@@ -158,6 +212,8 @@ const apps = [
     runtime: "NoSQL engine",
     port: "27017",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Docker",
@@ -168,6 +224,8 @@ const apps = [
     runtime: "Docker Engine",
     port: "2375",
     featured: true,
+    appType: "program",
+    multiVersion: false,
   },
   {
     name: "Nginx",
@@ -178,16 +236,20 @@ const apps = [
     runtime: "Web server",
     port: "80",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "PHP-FPM",
     skill: "php",
     category: "Runtime",
     description: "FastCGI Process Manager for PHP, optimized for heavily loaded web applications.",
-    versions: ["8.3", "8.2", "8.1"],
+    versions: ["8.4", "8.3", "8.2", "8.1"],
     runtime: "FastCGI daemon",
     port: "9000",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Tailwind CSS",
@@ -196,8 +258,10 @@ const apps = [
     description: "Utility-first CSS framework packed with classes that can be composed to build any design.",
     versions: ["4.0", "3.4", "3.3"],
     runtime: "CSS / Vite",
-    port: "5173",
+    port: "5175",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Supabase",
@@ -206,8 +270,10 @@ const apps = [
     description: "Open source Firebase alternative providing Postgres, Authentication, Edge Functions, and Realtime.",
     versions: ["2.45", "2.38"],
     runtime: "PostgreSQL · Docker",
-    port: "8000",
+    port: "54321",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Flask",
@@ -218,6 +284,8 @@ const apps = [
     runtime: "Python 3.11 · Gunicorn",
     port: "5000",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Golang",
@@ -226,8 +294,10 @@ const apps = [
     description: "Open source programming language that makes it easy to build simple, fast, and reliable software.",
     versions: ["1.23", "1.22", "1.21"],
     runtime: "Go Binary",
-    port: "8080",
+    port: "8082",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Rust",
@@ -236,8 +306,10 @@ const apps = [
     description: "A language empowering everyone to build reliable and efficient software with memory safety.",
     versions: ["1.82", "1.80", "1.78"],
     runtime: "Cargo · Native",
-    port: "8080",
+    port: "8083",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: ".NET SDK (C#)",
@@ -248,16 +320,32 @@ const apps = [
     runtime: "C# · dotnet CLI",
     port: "5000",
     featured: true,
+    appType: "program",
+    multiVersion: true,
+  },
+  {
+    name: "Flutter SDK",
+    skill: "flutter",
+    category: "Runtime",
+    description: "Google's cross-platform Flutter & Dart SDK for compiling and hosting Flutter Web applications.",
+    versions: ["stable", "beta", "3.29", "3.27"],
+    runtime: "Dart · Flutter CLI",
+    port: "8080",
+    featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Python",
     skill: "python",
     category: "Runtime",
     description: "Python 3 interpreter, pip, and venv toolchain for APIs, automation, and AI workloads.",
-    versions: ["3.13", "3.12", "3.11"],
+    versions: ["3.13", "3.12", "3.11", "3.10"],
     runtime: "Python · pip",
     port: "8000",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Java (OpenJDK)",
@@ -268,6 +356,8 @@ const apps = [
     runtime: "JVM · OpenJDK",
     port: "8080",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Ruby",
@@ -278,6 +368,8 @@ const apps = [
     runtime: "Ruby · Bundler",
     port: "3000",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Bun",
@@ -288,6 +380,8 @@ const apps = [
     runtime: "Bun · Zig/JSC",
     port: "3000",
     featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Deno",
@@ -298,6 +392,8 @@ const apps = [
     runtime: "Deno · TypeScript",
     port: "8000",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "NestJS",
@@ -308,6 +404,8 @@ const apps = [
     runtime: "Node.js · TypeScript",
     port: "3000",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "SvelteKit",
@@ -318,6 +416,8 @@ const apps = [
     runtime: "Node.js · Vite",
     port: "5173",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Spring Boot",
@@ -328,6 +428,8 @@ const apps = [
     runtime: "Java 21 · Docker",
     port: "8080",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
     dockerOnly: true,
   },
   {
@@ -339,6 +441,8 @@ const apps = [
     runtime: "Web server",
     port: "80",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Caddy",
@@ -349,6 +453,8 @@ const apps = [
     runtime: "Auto-HTTPS proxy",
     port: "80",
     featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Traefik",
@@ -359,6 +465,8 @@ const apps = [
     runtime: "Edge Router",
     port: "8080",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "MariaDB",
@@ -369,6 +477,8 @@ const apps = [
     runtime: "SQL Server",
     port: "3306",
     featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "SQLite",
@@ -379,6 +489,8 @@ const apps = [
     runtime: "Embedded SQL",
     port: "0",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Memcached",
@@ -389,6 +501,8 @@ const apps = [
     runtime: "Memory Cache",
     port: "11211",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "RabbitMQ",
@@ -399,6 +513,8 @@ const apps = [
     runtime: "AMQP Broker",
     port: "15672",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "phpMyAdmin",
@@ -409,6 +525,8 @@ const apps = [
     runtime: "PHP · MariaDB",
     port: "8888",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Git",
@@ -419,6 +537,8 @@ const apps = [
     runtime: "CLI · Cross-OS",
     port: "0",
     featured: false,
+    appType: "program",
+    multiVersion: false,
   },
   {
     name: "Cloudflared",
@@ -429,6 +549,8 @@ const apps = [
     runtime: "Zero-Trust Tunnel",
     port: "0",
     featured: true,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "PM2",
@@ -439,6 +561,8 @@ const apps = [
     runtime: "Node.js · Daemon",
     port: "9615",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "FFmpeg",
@@ -449,6 +573,8 @@ const apps = [
     runtime: "Media CLI",
     port: "0",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Supervisor",
@@ -459,6 +585,8 @@ const apps = [
     runtime: "Process Daemon",
     port: "9001",
     featured: false,
+    appType: "program",
+    multiVersion: true,
   },
   {
     name: "Grafana",
@@ -469,6 +597,8 @@ const apps = [
     runtime: "Observability UI",
     port: "3000",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Prometheus",
@@ -479,6 +609,8 @@ const apps = [
     runtime: "TSDB Scraper",
     port: "9090",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "MinIO",
@@ -489,6 +621,8 @@ const apps = [
     runtime: "S3 Object Store",
     port: "9000",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Gitea",
@@ -499,6 +633,8 @@ const apps = [
     runtime: "Go · Self-Hosted",
     port: "3000",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "n8n",
@@ -509,6 +645,8 @@ const apps = [
     runtime: "Node.js · Workflows",
     port: "5678",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
   },
   {
     name: "Portainer",
@@ -519,6 +657,8 @@ const apps = [
     runtime: "Docker UI",
     port: "9443",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
     dockerOnly: true,
   },
   {
@@ -530,6 +670,8 @@ const apps = [
     runtime: "Node.js · Docker",
     port: "3001",
     featured: true,
+    appType: "web_app",
+    multiInstance: true,
     dockerOnly: true,
   },
   {
@@ -541,37 +683,147 @@ const apps = [
     runtime: "Node.js · Docker",
     port: "2368",
     featured: false,
+    appType: "web_app",
+    multiInstance: true,
     dockerOnly: true,
   },
 ];
 
-type App = {
-  name: string;
-  skill: string;
-  category: string;
-  description: string;
-  versions: string[];
-  runtime: string;
-  port: string;
-  featured: boolean;
-  dockerOnly?: boolean;
-};
+const webAppTemplates = apps.filter((a) => a.appType === "web_app");
+const programApps = apps.filter((a) => a.appType === "program");
+
+function findCatalogAppByTemplate(templateName: string): App | undefined {
+  const low = (templateName || "").toLowerCase();
+  return apps.find(
+    (a) =>
+      a.name.toLowerCase() === low ||
+      a.skill.toLowerCase() === low ||
+      a.name.toLowerCase().replace(/[^a-z0-9]+/g, "") === low.replace(/[^a-z0-9]+/g, "")
+  );
+}
+
+function parseEnvTextToMap(text: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const raw of (text || "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || !line.includes("=")) continue;
+    const idx = line.indexOf("=");
+    const k = line.slice(0, idx).trim();
+    let v = line.slice(idx + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
+    if (k) map[k] = v;
+  }
+  return map;
+}
+
+function formatEnvMapToText(raw: string | Record<string, string> | undefined): string {
+  if (!raw) return "";
+  let obj: Record<string, string> = {};
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") obj = parsed as Record<string, string>;
+    } catch {
+      return raw;
+    }
+  } else {
+    obj = raw;
+  }
+  return Object.entries(obj)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
 
 type InstalledAppRow = {
   dbId?: number;
   id: string;
   app: string;
   skill: string;
+  appType: AppType;
   version: string;
   port: string;
+  domain: string;
+  engine: string;
+  ssl: boolean;
+  redirect: boolean;
+  websocket: boolean;
+  websiteId?: number | null;
   running: boolean;
   mode: "native" | "docker";
+  envText: string;
+  rootDirectory: string;
+  installCommand: string;
+  buildCommand: string;
+  startCommand: string;
+  outputDirectory: string;
 };
 
 const initialInstalled: InstalledAppRow[] = [
-  { id: "wordpress-site", app: "WordPress", skill: "wordpress", version: "6.6", port: "8080", running: true, mode: "native" },
-  { id: "fastapi-api", app: "FastAPI", skill: "fastapi", version: "0.115", port: "8000", running: true, mode: "native" },
-  { id: "postgres-main", app: "PostgreSQL", skill: "postgres", version: "16", port: "5432", running: true, mode: "docker" },
+  {
+    id: "wordpress-site",
+    app: "WordPress",
+    skill: "wordpress",
+    appType: "web_app",
+    version: "6.6",
+    port: "8080",
+    domain: "wordpress-site.localhost",
+    engine: "Nginx",
+    ssl: false,
+    redirect: false,
+    websocket: true,
+    running: true,
+    mode: "native",
+    envText: "",
+    rootDirectory: "./",
+    installCommand: "",
+    buildCommand: "",
+    startCommand: "",
+    outputDirectory: "./",
+  },
+  {
+    id: "fastapi-api",
+    app: "FastAPI",
+    skill: "fastapi",
+    appType: "web_app",
+    version: "0.115",
+    port: "8000",
+    domain: "fastapi-api.localhost",
+    engine: "Nginx",
+    ssl: false,
+    redirect: false,
+    websocket: true,
+    running: true,
+    mode: "native",
+    envText: "",
+    rootDirectory: "./",
+    installCommand: "",
+    buildCommand: "",
+    startCommand: "",
+    outputDirectory: "./",
+  },
+  {
+    id: "postgres-main",
+    app: "PostgreSQL",
+    skill: "postgres",
+    appType: "program",
+    version: "16",
+    port: "5432",
+    domain: "",
+    engine: "Nginx",
+    ssl: false,
+    redirect: false,
+    websocket: true,
+    running: true,
+    mode: "docker",
+    envText: "",
+    rootDirectory: "./",
+    installCommand: "",
+    buildCommand: "",
+    startCommand: "",
+    outputDirectory: "./",
+  },
 ];
 
 const tabs = [
@@ -586,11 +838,14 @@ const isTestMode = import.meta.env.MODE === "test";
 
 export function ApplicationsWorkspace() {
   const [tab, setTab] = useState<Tab>("App Library");
+  const [appTypeFilter, setAppTypeFilter] = useState<"all" | AppType>("all");
   const [category, setCategory] = useState("All categories");
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("Featured");
   const [details, setDetails] = useState<App | null>(null);
   const [installed, setInstalled] = useState<InstalledAppRow[]>(isTestMode ? initialInstalled : []);
+  const [installedFilter, setInstalledFilter] = useState<"all" | AppType>("all");
+  const [installedSearch, setInstalledSearch] = useState("");
   const [catalogMap, setCatalogMap] = useState<Record<string, CatalogAppStatus>>({});
   const [remove, setRemove] = useState<InstalledAppRow | null>(null);
   const [logsModal, setLogsModal] = useState<{ name: string; content: string } | null>(null);
@@ -603,6 +858,54 @@ export function ApplicationsWorkspace() {
   const [compose, setCompose] = useState(
     'services:\n  web:\n    image: nginx:alpine\n    ports:\n      - "8080:80"'
   );
+
+  // Program Multi-Version Manager Modal state
+  const [versionsModal, setVersionsModal] = useState<App | null>(null);
+  const [verMode, setVerMode] = useState<"native" | "docker">("native");
+  const [verSelected, setVerSelected] = useState("");
+  const [verCustom, setVerCustom] = useState("");
+  const [verPort, setVerPort] = useState("");
+  const [verBusy, setVerBusy] = useState<string | null>(null);
+
+  // Create / Deploy New Web App Instance Modal state
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createTemplate, setCreateTemplate] = useState<App>(webAppTemplates[0]!);
+  const [createName, setCreateName] = useState("");
+  const [createMode, setCreateMode] = useState<"native" | "docker">("native");
+  const [createVersion, setCreateVersion] = useState("");
+  const [createCustomVersion, setCreateCustomVersion] = useState("");
+  const [createPort, setCreatePort] = useState("8080");
+  const [createDomain, setCreateDomain] = useState("");
+  const [createDomainTouched, setCreateDomainTouched] = useState(false);
+  const [createEngine, setCreateEngine] = useState("Nginx");
+  const [createSsl, setCreateSsl] = useState(false);
+  const [createRedirect, setCreateRedirect] = useState(false);
+  const [createWebsite, setCreateWebsite] = useState(true);
+  const [createEnvText, setCreateEnvText] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createPortCheck, setCreatePortCheck] = useState<PortCheckResult | null>(null);
+
+  // Full Web App & Website Manager Modal state
+  const [manageApp, setManageApp] = useState<InstalledAppRow | null>(null);
+  const [manageTab, setManageTab] = useState<"website" | "env" | "runtime">("website");
+  const [mgrName, setMgrName] = useState("");
+  const [mgrDomain, setMgrDomain] = useState("");
+  const [mgrPort, setMgrPort] = useState("");
+  const [mgrEngine, setMgrEngine] = useState("Nginx");
+  const [mgrSsl, setMgrSsl] = useState(false);
+  const [mgrRedirect, setMgrRedirect] = useState(false);
+  const [mgrWebsocket, setMgrWebsocket] = useState(true);
+  const [mgrRestartAfter, setMgrRestartAfter] = useState(true);
+  const [mgrEnvText, setMgrEnvText] = useState("");
+  const [mgrVersion, setMgrVersion] = useState("");
+  const [mgrRootDir, setMgrRootDir] = useState("./");
+  const [mgrInstallCmd, setMgrInstallCmd] = useState("");
+  const [mgrBuildCmd, setMgrBuildCmd] = useState("");
+  const [mgrStartCmd, setMgrStartCmd] = useState("");
+  const [mgrOutputDir, setMgrOutputDir] = useState("./");
+  const [mgrBusy, setMgrBusy] = useState(false);
+  const [mgrPortCheck, setMgrPortCheck] = useState<PortCheckResult | null>(null);
+  const [mgrDnsHint, setMgrDnsHint] = useState<string | null>(null);
 
   const loadLiveApps = async () => {
     try {
@@ -623,16 +926,33 @@ export function ApplicationsWorkspace() {
       if (appsRes.status === "fulfilled" && Array.isArray(appsRes.value)) {
         setIsLive(true);
         setInstalled(
-          appsRes.value.map((a) => ({
-            dbId: a.id,
-            id: a.name,
-            app: a.template_name || a.name,
-            skill: a.template_name?.toLowerCase() || "docker",
-            version: "latest",
-            port: String(a.port || 80),
-            running: a.status === "running",
-            mode: a.mode === "native" || a.container_id?.startsWith("native:") ? "native" : "docker",
-          }))
+          appsRes.value.map((a) => {
+            const matched = findCatalogAppByTemplate(a.template_name || a.name);
+            const resolvedType: AppType = a.app_type || matched?.appType || "web_app";
+            return {
+              dbId: a.id,
+              id: a.name,
+              app: matched?.name || a.template_name || a.name,
+              skill: matched?.skill || a.template_name?.toLowerCase() || "docker",
+              appType: resolvedType,
+              version: a.version || a.runtime_version || "latest",
+              port: String(a.port || matched?.port || 80),
+              domain: a.website_domain || a.domain || (resolvedType === "web_app" ? `${a.name}.localhost` : ""),
+              engine: a.website_engine || "Nginx",
+              ssl: Boolean(a.website_ssl ?? a.settings?.https),
+              redirect: Boolean(a.website_redirect ?? a.settings?.redirectHttps),
+              websocket: a.website_websocket ?? true,
+              websiteId: a.website_id ?? null,
+              running: a.status === "running",
+              mode: a.mode === "native" || a.container_id?.startsWith("native:") ? "native" : "docker",
+              envText: formatEnvMapToText(a.env_vars),
+              rootDirectory: a.settings?.rootDirectory || "./",
+              installCommand: a.settings?.installCommand || "",
+              buildCommand: a.settings?.buildCommand || "",
+              startCommand: a.settings?.startCommand || "",
+              outputDirectory: a.settings?.outputDirectory || "./",
+            };
+          })
         );
       }
     } catch {
@@ -651,43 +971,334 @@ export function ApplicationsWorkspace() {
       description: "CrossPanel Container Engine",
     });
 
+  const suggestUniqueNameAndPort = (app: App) => {
+    const baseSlug = app.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    const existingIds = new Set(installed.map((i) => i.id.toLowerCase()));
+    let candidate = `${baseSlug}-app`;
+    if (existingIds.has(candidate) || existingIds.has(`${baseSlug}-native`) || existingIds.has(`${baseSlug}-docker`)) {
+      let n = 2;
+      while (existingIds.has(`${baseSlug}-${n}`)) n += 1;
+      candidate = `${baseSlug}-${n}`;
+    }
+    const usedPorts = new Set(installed.map((i) => Number(i.port)).filter((p) => p > 0));
+    let nextPort = Number(app.port) || 8080;
+    while (usedPorts.has(nextPort)) nextPort += 1;
+    return { candidate, nextPort };
+  };
+
+  const openVersionsManager = (app: App) => {
+    const cat = catalogMap[app.name];
+    const allowNative = cat ? cat.native_supported !== false : !app.dockerOnly;
+    setVersionsModal(app);
+    setVerMode(allowNative ? "native" : "docker");
+    setVerSelected(app.versions[0] || "custom");
+    setVerCustom("");
+    setVerPort(app.port || "8080");
+  };
+
+  const openCreateWebAppModal = (app: App, version?: string, mode?: "native" | "docker") => {
+    const cat = catalogMap[app.name];
+    const allowNative = cat ? cat.native_supported !== false : !app.dockerOnly;
+    const effectiveMode: "native" | "docker" = !allowNative ? "docker" : mode || "native";
+    const { candidate, nextPort } = suggestUniqueNameAndPort(app);
+    setCreateTemplate(app);
+    setCreateName(candidate);
+    setCreateMode(effectiveMode);
+    setCreateVersion(version || app.versions[0] || "latest");
+    setCreateCustomVersion("");
+    setCreatePort(String(nextPort));
+    setCreateDomain(`${candidate}.localhost`);
+    setCreateDomainTouched(false);
+    setCreateEngine("Nginx");
+    setCreateSsl(false);
+    setCreateRedirect(false);
+    setCreateWebsite(true);
+    setCreateEnvText("");
+    setCreatePortCheck(null);
+    setCreateModalOpen(true);
+  };
+
+  const openManageWebAppModal = (row: InstalledAppRow) => {
+    setManageApp(row);
+    setManageTab("website");
+    setMgrName(row.id);
+    setMgrDomain(row.domain || `${row.id}.localhost`);
+    setMgrPort(row.port || "8080");
+    setMgrEngine(row.engine || "Nginx");
+    setMgrSsl(row.ssl);
+    setMgrRedirect(row.redirect);
+    setMgrWebsocket(row.websocket);
+    setMgrRestartAfter(true);
+    setMgrEnvText(row.envText || "");
+    setMgrVersion(row.version || "latest");
+    setMgrRootDir(row.rootDirectory || "./");
+    setMgrInstallCmd(row.installCommand || "");
+    setMgrBuildCmd(row.buildCommand || "");
+    setMgrStartCmd(row.startCommand || "");
+    setMgrOutputDir(row.outputDirectory || "./");
+    setMgrPortCheck(null);
+    setMgrDnsHint(null);
+  };
+
+  const handleCheckPort = async (portStr: string, target: "create" | "manage") => {
+    const num = Number(portStr);
+    if (!Number.isInteger(num) || num < 1 || num > 65535) {
+      toast.error("Enter a valid port between 1 and 65535");
+      return;
+    }
+    if (isTestMode) {
+      const mockRes: PortCheckResult = {
+        port: num,
+        available: true,
+        owner: "",
+        pid: null,
+        suggested_port: num,
+        hint: `Port ${num} is available`,
+      };
+      if (target === "create") setCreatePortCheck(mockRes);
+      else setMgrPortCheck(mockRes);
+      return;
+    }
+    try {
+      const res = await deployApi.checkPort(num);
+      if (target === "create") setCreatePortCheck(res);
+      else setMgrPortCheck(res);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to check port");
+    }
+  };
+
   const handleInstallCatalogApp = async (app: App, version: string, mode: "native" | "docker") => {
     const res = await deployApi.installApp({
       app_name: app.name,
       mode,
       version,
       port: Number(app.port) || 8080,
+      create_website: app.appType === "web_app",
     });
     if (res.requires_terminal && res.command) {
-      setPkgTerminal({ title: `Install ${app.name} (${mode === "docker" ? "Docker" : "Native OS"})`, command: res.command });
+      setPkgTerminal({ title: `Install ${app.name} ${version} (${mode === "docker" ? "Docker" : "Native OS"})`, command: res.command });
       return;
     }
     if (res.success) {
-      const extra = (res as any).website_created && (res as any).website_domain
-        ? ` — Auto-added to Website (${(res as any).website_domain})`
+      const extra = res.website_created && res.website_domain
+        ? ` — Website ready: ${res.website_domain} (port ${res.port || app.port})`
         : "";
-      toast.success((res.message || `${app.name} installed (${mode})`) + extra);
+      toast.success((res.message || `${app.name} ${version} installed (${mode})`) + extra);
       await loadLiveApps();
     } else {
       toast.error(res.message || `Failed to install ${app.name}`);
     }
   };
 
-  const handleUninstallCatalogApp = async (app: App, mode: "native" | "docker") => {
-    const res = await deployApi.uninstallApp({ app_name: app.name, mode });
+  const handleUninstallCatalogApp = async (app: App, mode: "native" | "docker", version?: string, instanceName?: string) => {
+    const res = await deployApi.uninstallApp({
+      app_name: app.name,
+      mode,
+      ...(version ? { version } : {}),
+      ...(instanceName ? { instance_name: instanceName } : {}),
+    });
     if (res.requires_terminal && res.command) {
-      setPkgTerminal({ title: `Uninstall ${app.name} (${mode === "docker" ? "Docker" : "Native OS"})`, command: res.command });
+      setPkgTerminal({ title: `Uninstall ${app.name}${version ? ` ${version}` : ""} (${mode === "docker" ? "Docker" : "Native OS"})`, command: res.command });
       return;
     }
     if (res.success) {
-      toast.success(res.message || `${app.name} uninstalled (${mode})`);
+      toast.success(res.message || `${app.name}${version ? ` ${version}` : ""} uninstalled (${mode})`);
       await loadLiveApps();
     } else {
       toast.error(res.message || `Failed to uninstall ${app.name}`);
     }
   };
 
+  const handleCreateWebAppSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanName = createName.trim().replace(/[^a-zA-Z0-9._-]+/g, "-");
+    const chosenVersion = createVersion === "custom" ? createCustomVersion.trim() || "latest" : createVersion;
+    const portNum = Number(createPort) || Number(createTemplate.port) || 8080;
+    const domainClean = createDomain.trim().toLowerCase() || `${cleanName.toLowerCase()}.localhost`;
+
+    if (!cleanName) {
+      toast.error("Instance name is required");
+      return;
+    }
+
+    if (isTestMode) {
+      const newRow: InstalledAppRow = {
+        id: cleanName,
+        app: createTemplate.name,
+        skill: createTemplate.skill,
+        appType: "web_app",
+        version: chosenVersion,
+        port: String(portNum),
+        domain: domainClean,
+        engine: createEngine,
+        ssl: createSsl,
+        redirect: createSsl && createRedirect,
+        websocket: true,
+        running: true,
+        mode: createMode,
+        envText: createEnvText,
+        rootDirectory: "./",
+        installCommand: "",
+        buildCommand: "",
+        startCommand: "",
+        outputDirectory: "./",
+      };
+      setInstalled((prev) => [newRow, ...prev]);
+      toast.success(`Demo created web app ${cleanName} (${domainClean}:${portNum})`);
+      setCreateModalOpen(false);
+      setTab("Installed");
+      return;
+    }
+
+    setCreateBusy(true);
+    try {
+      const envVars = parseEnvTextToMap(createEnvText);
+      const res = await deployApi.installApp({
+        app_name: createTemplate.name,
+        mode: createMode,
+        version: chosenVersion,
+        port: portNum,
+        instance_name: cleanName,
+        domain: domainClean,
+        engine: createEngine,
+        ssl: createSsl,
+        redirect_https: createSsl && createRedirect,
+        create_website: createWebsite,
+        create_new: true,
+        ...(Object.keys(envVars).length > 0 ? { env_vars: envVars } : {}),
+      });
+      if (res.requires_terminal && res.command) {
+        setCreateModalOpen(false);
+        setPkgTerminal({ title: `Deploy ${createTemplate.name} (${cleanName})`, command: res.command });
+        return;
+      }
+      if (res.success) {
+        const siteNote = res.website_domain ? ` · Website: ${res.website_domain}` : "";
+        toast.success(`${res.message || `Created ${cleanName}`}${siteNote}`);
+        setCreateModalOpen(false);
+        await loadLiveApps();
+        setTab("Installed");
+      } else {
+        toast.error(res.message || `Failed to deploy ${cleanName}`);
+      }
+    } catch (err: any) {
+      toast.error((err?.detail as any)?.detail || err?.message || `Failed to create ${cleanName}`);
+    } finally {
+      setCreateBusy(false);
+    }
+  };
+
+  const handleSaveManageWebApp = async (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    if (!manageApp) return;
+    const portNum = Number(mgrPort) || Number(manageApp.port) || 8080;
+    const cleanDomain = mgrDomain.trim().toLowerCase();
+
+    if (isTestMode || !manageApp.dbId) {
+      setInstalled((rows) =>
+        rows.map((r) =>
+          r.id === manageApp.id
+            ? {
+                ...r,
+                id: mgrName.trim() || r.id,
+                domain: cleanDomain || r.domain,
+                port: String(portNum),
+                engine: mgrEngine,
+                ssl: mgrSsl,
+                redirect: mgrSsl && mgrRedirect,
+                websocket: mgrWebsocket,
+                envText: mgrEnvText,
+                version: mgrVersion || r.version,
+                rootDirectory: mgrRootDir,
+                installCommand: mgrInstallCmd,
+                buildCommand: mgrBuildCmd,
+                startCommand: mgrStartCmd,
+                outputDirectory: mgrOutputDir,
+              }
+            : r
+        )
+      );
+      toast.success(`Updated website config for ${mgrName.trim() || manageApp.id} (${cleanDomain}:${portNum})`);
+      setManageApp(null);
+      return;
+    }
+
+    setMgrBusy(true);
+    try {
+      const res = await deployApi.updateSettings(manageApp.dbId, {
+        name: mgrName.trim() || manageApp.id,
+        domain: cleanDomain,
+        port: portNum,
+        engine: mgrEngine,
+        https: mgrSsl,
+        redirectHttps: mgrSsl && mgrRedirect,
+        websocket: mgrWebsocket,
+        restartNow: mgrRestartAfter,
+        version: mgrVersion.trim() || manageApp.version,
+        rootDirectory: mgrRootDir.trim() || "./",
+        installCommand: mgrInstallCmd.trim(),
+        buildCommand: mgrBuildCmd.trim(),
+        startCommand: mgrStartCmd.trim(),
+        outputDirectory: mgrOutputDir.trim() || "./",
+      });
+      toast.success(res.message || `Saved website settings for ${mgrName.trim() || manageApp.id}`);
+      await loadLiveApps();
+      setManageApp(null);
+    } catch (err: any) {
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to update settings");
+    } finally {
+      setMgrBusy(false);
+    }
+  };
+
+  const handleSaveManageEnv = async (restart: boolean) => {
+    if (!manageApp) return;
+    if (isTestMode || !manageApp.dbId) {
+      setInstalled((rows) => rows.map((r) => (r.id === manageApp.id ? { ...r, envText: mgrEnvText } : r)));
+      toast.success(`Saved environment variables for ${manageApp.id}`);
+      return;
+    }
+    setMgrBusy(true);
+    try {
+      const res = await deployApi.updateEnv(manageApp.dbId, { rawEnv: mgrEnvText, restart });
+      toast.success(res.message || "Environment variables saved");
+      await loadLiveApps();
+    } catch (err: any) {
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to save environment variables");
+    } finally {
+      setMgrBusy(false);
+    }
+  };
+
   const handleControlInstalled = async (item: InstalledAppRow, action: "start" | "stop" | "restart") => {
+    if (import.meta.env.MODE !== "test" || isConfirmDialogMounted()) {
+      const confirmed = await confirmAction({
+        title:
+          action === "stop"
+            ? `Stop Application "${item.id}"?`
+            : action === "restart"
+            ? `Restart Application "${item.id}"?`
+            : `Start Application "${item.id}"?`,
+        description: `Confirm ${action === "stop" ? "stopping" : action === "restart" ? "restarting" : "starting"} "${item.id}" (${item.app} ${item.version}, port :${item.port}).`,
+        target: `${item.id}${item.domain ? ` · ${item.domain}` : ` · :${item.port}`}`,
+        category: "Application Control",
+        impact:
+          action === "stop"
+            ? "This application and any website domain routed to it will become unreachable until started again."
+            : action === "restart"
+            ? "Active connections to this application will briefly disconnect while the runtime restarts."
+            : "The application will launch and bind to its configured port.",
+        tone: action === "stop" ? "danger" : action === "restart" ? "warning" : "info",
+        confirmLabel:
+          action === "stop"
+            ? "Yes, Stop App"
+            : action === "restart"
+            ? "Yes, Restart App"
+            : "Yes, Start App",
+      });
+      if (!confirmed) return;
+    }
     if (import.meta.env.MODE === "test" || !item.dbId) {
       setInstalled((rows) =>
         rows.map((row) =>
@@ -733,17 +1344,25 @@ export function ApplicationsWorkspace() {
 
   const matches = apps.filter(
     (app) =>
+      (appTypeFilter === "all" || app.appType === appTypeFilter) &&
       (category === "All categories" || app.category === category) &&
-      `${app.name} ${app.category} ${app.description}`.toLowerCase().includes(search.toLowerCase().trim())
+      `${app.name} ${app.category} ${app.description} ${app.appType}`.toLowerCase().includes(search.toLowerCase().trim())
   );
 
   const visible = [...matches].sort((a, b) =>
     sort === "Name A–Z" ? a.name.localeCompare(b.name) : Number(b.featured) - Number(a.featured)
   );
 
+  const filteredInstalled = installed.filter(
+    (item) =>
+      (installedFilter === "all" || item.appType === installedFilter) &&
+      `${item.id} ${item.app} ${item.domain} ${item.port}`.toLowerCase().includes(installedSearch.toLowerCase().trim())
+  );
+
   const reset = () => {
     setSearch("");
     setCategory("All categories");
+    setAppTypeFilter("all");
   };
 
   const osType = Object.values(catalogMap)[0]?.os_type;
@@ -756,17 +1375,34 @@ export function ApplicationsWorkspace() {
       ? "Linux (apt / dnf / pacman)"
       : "Linux · macOS · Windows";
 
+  const activeModalCat = versionsModal ? catalogMap[versionsModal.name] : undefined;
+  const activeModalVersions: InstalledProgramVersion[] = activeModalCat?.installed_versions || [];
+  const activeModalAllowNative = versionsModal
+    ? activeModalCat
+      ? activeModalCat.native_supported !== false
+      : !versionsModal.dockerOnly
+    : true;
+  const activeModalAllowDocker = versionsModal
+    ? activeModalCat
+      ? activeModalCat.docker_supported
+      : versionsModal.name !== "Docker"
+    : true;
+
   return (
     <>
       <PageHeader
         title="Application Library"
-        desc="1-Click deploy via Docker containers or real multi-OS native installers (Linux apt/dnf/pacman · macOS Homebrew · Windows Portable ZIP/EXE + winget/choco)"
+        desc="Install multi-version OS programs & runtimes, or deploy multi-instance web apps & web tools with full website, port, domain, and SSL management."
         action={
           <div className="flex flex-wrap items-center gap-3">
             <Pill tone="muted">All OS: Linux · macOS · Windows</Pill>
             <Pill tone={isLive ? "success" : "muted"}>
               {isLive ? `● Connected (${hostOsLabel})` : "● Preset Templates"}
             </Pill>
+            <Button size="sm" onClick={() => openCreateWebAppModal(webAppTemplates[0]!)}>
+              <Plus className="size-4" />
+              Create Web App
+            </Button>
             {import.meta.env.MODE !== "test" && (
               <Button variant="outline" size="sm" onClick={() => { loadLiveApps(); toast.success("Application status refreshed"); }}>
                 <RefreshCw />Refresh
@@ -776,11 +1412,12 @@ export function ApplicationsWorkspace() {
         }
       />
 
-      <div className="mb-6 grid grid-cols-3 divide-x divide-border border-y border-border py-4">
+      <div className="mb-6 grid grid-cols-2 divide-x divide-border border-y border-border py-4 sm:grid-cols-4">
         {[
           { label: "Library apps", value: apps.length, icon: Package, tone: "text-cyan" },
-          { label: "Installed apps", value: installed.length, icon: Boxes, tone: "text-success" },
-          { label: "Source types", value: 3, icon: Link2, tone: "text-warning" },
+          { label: "Multi-version programs", value: programApps.length, icon: Layers, tone: "text-violet" },
+          { label: "Website-managed apps", value: webAppTemplates.length, icon: Globe, tone: "text-success" },
+          { label: "Installed apps", value: installed.length, icon: Boxes, tone: "text-warning" },
         ].map(({ label, value, icon: Icon, tone }) => (
           <div key={label} className="flex min-w-0 items-center gap-3 px-2 first:pl-0 sm:px-5">
             <Icon className={cn("hidden size-5 shrink-0 sm:block", tone)} />
@@ -822,13 +1459,37 @@ export function ApplicationsWorkspace() {
 
       {tab === "App Library" && (
         <>
+          <div className="mb-4 flex flex-wrap items-center gap-2">
+            {(
+              [
+                { key: "all", label: `All Apps (${apps.length})` },
+                { key: "program", label: `Programs · Multi-Version (${programApps.length})` },
+                { key: "web_app", label: `Web Apps & Tools · Website Managed (${webAppTemplates.length})` },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                onClick={() => setAppTypeFilter(opt.key)}
+                className={cn(
+                  "rounded-full border px-3.5 py-1.5 text-xs font-semibold transition",
+                  appTypeFilter === opt.key
+                    ? "border-cyan/60 bg-cyan/15 text-cyan"
+                    : "border-border bg-secondary/40 text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <div className="mb-5 flex flex-wrap items-center gap-3">
             <div className="relative min-w-0 flex-[1_1_220px]">
               <Search className="absolute left-3 top-3 size-4 text-muted-foreground" />
               <input
                 aria-label="Search applications"
                 className={cn(inputCls, "pl-10")}
-                placeholder="Search WordPress, FastAPI, Node, PostgreSQL…"
+                placeholder="Search WordPress, FastAPI, Node, PostgreSQL, n8n, Grafana…"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -863,6 +1524,15 @@ export function ApplicationsWorkspace() {
             {visible.map((app) => {
               const cat = catalogMap[app.name];
               const allowNative = cat ? cat.native_supported !== false : !app.dockerOnly;
+              const appInstances = installed.filter(
+                (i) =>
+                  i.app.toLowerCase() === app.name.toLowerCase() ||
+                  i.skill.toLowerCase() === app.skill.toLowerCase()
+              );
+              const instancesCount = Math.max(cat?.instances_count || 0, appInstances.length);
+              const isWebApp = app.appType === "web_app";
+              const isMultiVer = app.appType === "program" && (cat?.multi_version ?? app.multiVersion !== false);
+
               return (
                 <article
                   key={app.name}
@@ -873,10 +1543,36 @@ export function ApplicationsWorkspace() {
                       <SkillIcon name={app.skill} size={40} />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <h3 className="font-display font-semibold text-base leading-tight group-hover:text-cyan transition-colors">
-                        {app.name}
-                      </h3>
-                      <span className="text-xs text-muted-foreground">{app.category}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <h3 className="font-display font-semibold text-base leading-tight group-hover:text-cyan transition-colors">
+                          {app.name}
+                        </h3>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="text-muted-foreground">{app.category}</span>
+                        <span className="text-border">·</span>
+                        {isWebApp ? (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-success/35 bg-success/10 px-2 py-0.5 font-medium text-success">
+                            <Globe className="size-2.5" />
+                            Web App · Multi-Instance
+                          </span>
+                        ) : isMultiVer ? (
+                          <button
+                            type="button"
+                            onClick={() => openVersionsManager(app)}
+                            className="inline-flex items-center gap-1 rounded-full border border-cyan/35 bg-cyan/10 px-2 py-0.5 font-medium text-cyan transition hover:bg-cyan/20"
+                            title={`Open ${app.name} multi-version manager`}
+                          >
+                            <Layers className="size-2.5" />
+                            Program · Multi-Version
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-cyan/35 bg-cyan/10 px-2 py-0.5 font-medium text-cyan">
+                            <Layers className="size-2.5" />
+                            Program
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <Button
                       variant="ghost"
@@ -890,16 +1586,21 @@ export function ApplicationsWorkspace() {
                     </Button>
                   </div>
 
-                  <p className="mt-4 min-h-12 text-sm leading-relaxed text-muted-foreground">
+                  <p className="mt-3.5 min-h-11 text-sm leading-relaxed text-muted-foreground">
                     {app.description}
                   </p>
 
-                  <div className="mb-4 mt-3 flex flex-wrap items-center gap-2 border-b border-border pb-4 text-xs">
+                  <div className="mb-4 mt-3 flex flex-wrap items-center gap-2 border-b border-border pb-3.5 text-xs">
                     <span className="inline-flex items-center gap-1.5 text-muted-foreground font-mono">
                       <Server className="size-3 text-cyan" />
                       {app.runtime}
                     </span>
-                    {!allowNative && <Pill tone="primary">Docker Container</Pill>}
+                    {Number(app.port) > 0 && (
+                      <span className="rounded bg-secondary/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        :{app.port}
+                      </span>
+                    )}
+                    {!allowNative && <Pill tone="primary">Docker Only</Pill>}
                     {isLive && cat?.native_installed && (
                       <Pill tone="success">
                         <Cpu className="size-3 mr-1 inline" />Native
@@ -910,7 +1611,12 @@ export function ApplicationsWorkspace() {
                         <Box className="size-3 mr-1 inline" />Docker
                       </Pill>
                     )}
-                    {app.featured && !cat?.native_installed && !cat?.docker_installed && (
+                    {isWebApp && instancesCount > 0 && (
+                      <Pill tone="success">
+                        {instancesCount} {instancesCount === 1 ? "site" : "sites"}
+                      </Pill>
+                    )}
+                    {app.featured && !cat?.native_installed && !cat?.docker_installed && instancesCount === 0 && (
                       <span className="ml-auto rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-semibold text-warning">
                         Featured
                       </span>
@@ -920,6 +1626,10 @@ export function ApplicationsWorkspace() {
                   <AppVersionActions
                     name={app.name}
                     versions={app.versions}
+                    appType={app.appType}
+                    multiVersion={isMultiVer}
+                    installedVersions={cat?.installed_versions}
+                    instancesCount={instancesCount}
                     allowNative={allowNative}
                     allowDocker={cat ? cat.docker_supported : app.name !== "Docker"}
                     installed={cat?.installed}
@@ -936,7 +1646,30 @@ export function ApplicationsWorkspace() {
                     installCommand={cat?.install_command}
                     uninstallCommand={cat?.uninstall_command}
                     onInstall={async (version, mode) => handleInstallCatalogApp(app, version, mode)}
-                    onUninstall={async (mode) => handleUninstallCatalogApp(app, mode)}
+                    onUninstall={async (mode, version) => handleUninstallCatalogApp(app, mode, version)}
+                    onOpenCreateInstance={
+                      isWebApp
+                        ? (version, mode) => openCreateWebAppModal(app, version, mode)
+                        : undefined
+                    }
+                    onManageVersions={
+                      !isWebApp && isMultiVer
+                        ? () => openVersionsManager(app)
+                        : undefined
+                    }
+                    onManageInstances={
+                      isWebApp && instancesCount > 0
+                        ? () => {
+                            if (appInstances.length === 1 && appInstances[0]) {
+                              openManageWebAppModal(appInstances[0]);
+                            } else {
+                              setInstalledFilter("web_app");
+                              setInstalledSearch(app.name);
+                              setTab("Installed");
+                            }
+                          }
+                        : undefined
+                    }
                   />
                 </article>
               );
@@ -957,88 +1690,205 @@ export function ApplicationsWorkspace() {
 
       {tab === "Installed" && (
         <section>
-          <div className="mb-5 flex items-center justify-between gap-3">
-            <h2 className="font-display text-lg font-semibold">Deployed Applications</h2>
-            <Button variant="outline" size="sm" onClick={() => setTab("App Library")}>
-              <Package className="mr-1 size-4" />Browse Library
-            </Button>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-display text-lg font-semibold">Deployed Applications & Websites</h2>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { key: "all", label: `All (${installed.length})` },
+                    { key: "web_app", label: `Web Apps (${installed.filter((i) => i.appType === "web_app").length})` },
+                    { key: "program", label: `Programs (${installed.filter((i) => i.appType === "program").length})` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.key}
+                    type="button"
+                    onClick={() => setInstalledFilter(f.key)}
+                    className={cn(
+                      "rounded-full border px-3 py-0.5 text-xs font-medium transition",
+                      installedFilter === f.key
+                        ? "border-cyan/60 bg-cyan/15 text-cyan"
+                        : "border-border bg-secondary/40 text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-48">
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+                <input
+                  aria-label="Filter installed apps"
+                  className={cn(inputCls, "h-8 pl-8 text-xs")}
+                  placeholder="Filter name, domain, port…"
+                  value={installedSearch}
+                  onChange={(e) => setInstalledSearch(e.target.value)}
+                />
+              </div>
+              <Button size="sm" onClick={() => openCreateWebAppModal(webAppTemplates[0]!)}>
+                <Plus className="mr-1 size-4" />New Web App
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setTab("App Library")}>
+                <Package className="mr-1 size-4" />Browse Library
+              </Button>
+            </div>
           </div>
+
           <div className="space-y-3">
-            {installed.map((item) => (
-              <article
-                key={item.id}
-                className="flex flex-wrap items-center gap-4 rounded-xl border border-border bg-card p-4 transition-colors hover:border-border/80"
-              >
-                <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-secondary/50 p-1 border border-border/50">
-                  <SkillIcon name={item.skill || item.app} size={36} />
-                </div>
-                <div className="min-w-0 flex-1 basis-40">
-                  <div className="flex items-center gap-2">
-                    <h3 className="break-words font-semibold text-sm">{item.id}</h3>
-                    <Pill tone={item.mode === "docker" ? "primary" : "success"}>
-                      {item.mode === "docker" ? "Docker" : "Native OS"}
-                    </Pill>
+            {filteredInstalled.map((item) => {
+              const matchedCatalog = findCatalogAppByTemplate(item.app);
+              const isWebApp = item.appType === "web_app";
+              const openUrl =
+                item.domain && !item.domain.endsWith(".localhost")
+                  ? `${item.ssl ? "https" : "http"}://${item.domain}`
+                  : `http://localhost:${item.port}`;
+
+              return (
+                <article
+                  key={item.id}
+                  className="flex flex-wrap items-center gap-4 rounded-xl border border-border bg-card p-4 transition-colors hover:border-cyan/40"
+                >
+                  <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-secondary/50 p-1 border border-border/50">
+                    <SkillIcon name={item.skill || item.app} size={36} />
                   </div>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {item.app} {item.version} · Port <span className="font-mono text-foreground">{item.port}</span>
-                  </p>
-                </div>
-                <Pill tone={item.running ? "success" : "muted"}>
-                  {item.running ? "Running" : "Stopped"}
-                </Pill>
-                <div className="flex gap-1.5">
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    title={item.running ? "Stop app" : "Start app"}
-                    aria-label={`${item.running ? "Stop" : "Start"} ${item.id}`}
-                    onClick={() => handleControlInstalled(item, item.running ? "stop" : "start")}
-                  >
-                    {item.running ? <Square className="size-4" /> : <Play className="size-4" />}
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="icon"
-                    title="Restart app"
-                    aria-label={`Restart ${item.id}`}
-                    onClick={() => handleControlInstalled(item, "restart")}
-                  >
-                    <RotateCw className="size-4" />
-                  </Button>
-                  {isLive && item.dbId && (
+                  <div className="min-w-0 flex-1 basis-56">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="break-words font-semibold text-sm">{item.id}</h3>
+                      <Pill tone={isWebApp ? "success" : "primary"}>
+                        {isWebApp ? "Web App" : "Program"}
+                      </Pill>
+                      <Pill tone={item.mode === "docker" ? "primary" : "muted"}>
+                        {item.mode === "docker" ? "Docker" : "Native OS"}
+                      </Pill>
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {item.app} {item.version}
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                      <span className="inline-flex items-center gap-1 rounded-md bg-secondary/70 px-2 py-0.5 font-mono text-foreground">
+                        Port :{item.port}
+                      </span>
+                      {isWebApp && item.domain && (
+                        <a
+                          href={openUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 rounded-md border border-cyan/30 bg-cyan/10 px-2 py-0.5 font-mono text-cyan hover:underline"
+                        >
+                          {item.ssl ? <Lock className="size-3 text-success" /> : <Globe className="size-3" />}
+                          {item.domain}
+                          <ExternalLink className="size-2.5" />
+                        </a>
+                      )}
+                      {isWebApp && (
+                        <span className="rounded-md bg-secondary/60 px-2 py-0.5 text-[11px]">
+                          {item.engine}
+                          {item.ssl ? " · SSL" : ""}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <Pill tone={item.running ? "success" : "muted"}>
+                    {item.running ? "Running" : "Stopped"}
+                  </Pill>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isWebApp && (
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => openManageWebAppModal(item)}
+                          title="Manage port, domain name, SSL, reverse proxy & env"
+                        >
+                          <Settings2 className="mr-1 size-3.5 text-cyan" />
+                          Manage Site
+                        </Button>
+                        {matchedCatalog && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => openCreateWebAppModal(matchedCatalog, item.version, item.mode)}
+                            title={`Create another ${matchedCatalog.name} web app instance`}
+                          >
+                            <Plus className="mr-1 size-3.5" />
+                            New Instance
+                          </Button>
+                        )}
+                      </>
+                    )}
+                    {!isWebApp && matchedCatalog && matchedCatalog.multiVersion !== false && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => openVersionsManager(matchedCatalog)}
+                      >
+                        <Layers className="mr-1 size-3.5 text-cyan" />
+                        Versions
+                      </Button>
+                    )}
                     <Button
                       variant="outline"
                       size="icon"
-                      title="View logs"
-                      aria-label={`Logs ${item.id}`}
-                      onClick={async () => {
-                        try {
-                          const res = await deployApi.getAppLogs(item.dbId!);
-                          setLogsModal({ name: item.id, content: res.logs });
-                        } catch {
-                          toast.error("Unable to fetch logs");
-                        }
-                      }}
+                      title={item.running ? "Stop app" : "Start app"}
+                      aria-label={`${item.running ? "Stop" : "Start"} ${item.id}`}
+                      onClick={() => handleControlInstalled(item, item.running ? "stop" : "start")}
                     >
-                      <FileText className="size-4" />
+                      {item.running ? <Square className="size-4" /> : <Play className="size-4" />}
                     </Button>
-                  )}
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="text-destructive hover:bg-destructive/10"
-                    title="Uninstall / Remove app"
-                    aria-label={`Remove ${item.id}`}
-                    onClick={() => setRemove(item)}
-                  >
-                    <Trash2 className="size-4" />
-                  </Button>
-                </div>
-              </article>
-            ))}
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      title="Restart app"
+                      aria-label={`Restart ${item.id}`}
+                      onClick={() => handleControlInstalled(item, "restart")}
+                    >
+                      <RotateCw className="size-4" />
+                    </Button>
+                    {isLive && item.dbId && (
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        title="View logs"
+                        aria-label={`Logs ${item.id}`}
+                        onClick={async () => {
+                          try {
+                            const res = await deployApi.getAppLogs(item.dbId!);
+                            setLogsModal({ name: item.id, content: res.logs });
+                          } catch {
+                            toast.error("Unable to fetch logs");
+                          }
+                        }}
+                      >
+                        <FileText className="size-4" />
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="text-destructive hover:bg-destructive/10"
+                      title="Uninstall / Remove app"
+                      aria-label={`Remove ${item.id}`}
+                      onClick={() => setRemove(item)}
+                    >
+                      <Trash2 className="size-4" />
+                    </Button>
+                  </div>
+                </article>
+              );
+            })}
           </div>
-          {installed.length === 0 && (
-            <div className="py-16 text-center text-muted-foreground">No applications currently deployed</div>
+          {filteredInstalled.length === 0 && (
+            <div className="py-16 text-center text-muted-foreground">
+              {installed.length === 0
+                ? "No applications currently deployed"
+                : "No installed applications match your filter"}
+            </div>
           )}
         </section>
       )}
@@ -1187,6 +2037,882 @@ export function ApplicationsWorkspace() {
         </div>
       )}
 
+      {/* ── MODAL 1: PROGRAM MULTI-VERSION MANAGER ── */}
+      <Dialog
+        open={versionsModal !== null}
+        onOpenChange={(open) => {
+          if (!open) setVersionsModal(null);
+        }}
+      >
+        <DialogContent className="max-h-[88dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-xl">
+          {versionsModal && (
+            <>
+              <DialogHeader>
+                <div className="flex items-center gap-3">
+                  <div className="grid size-12 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/50 p-1">
+                    <SkillIcon name={versionsModal.skill} size={38} />
+                  </div>
+                  <div>
+                    <DialogTitle className="flex items-center gap-2 text-lg">
+                      {versionsModal.name} — Multi-Version Manager
+                    </DialogTitle>
+                    <DialogDescription>
+                      Install multiple {versionsModal.name} versions side-by-side, switch the active default version, or uninstall specific versions.
+                    </DialogDescription>
+                  </div>
+                </div>
+              </DialogHeader>
+
+              <div className="space-y-4">
+                <div className="rounded-xl border border-border bg-secondary/20 p-4">
+                  <div className="mb-3 flex items-center justify-between">
+                    <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                      Installed Versions ({activeModalVersions.length})
+                    </h4>
+                    <Pill tone="muted">{hostOsLabel}</Pill>
+                  </div>
+
+                  {activeModalVersions.length === 0 ? (
+                    <p className="py-4 text-center text-xs text-muted-foreground">
+                      No versions detected yet. Install one or more versions below.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-border rounded-lg border border-border bg-card">
+                      {activeModalVersions.map((iv, idx) => {
+                        const rowKey = `${iv.mode}-${iv.version}-${idx}`;
+                        return (
+                          <div key={rowKey} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-sm font-semibold text-foreground">
+                                  v{iv.version}
+                                </span>
+                                <Pill tone={iv.mode === "docker" ? "primary" : "muted"}>
+                                  {iv.mode === "docker" ? "Docker" : iv.source || "Native"}
+                                </Pill>
+                                {iv.active && (
+                                  <Pill tone="success">
+                                    <Star className="mr-1 inline size-3" />Active
+                                  </Pill>
+                                )}
+                                {iv.port ? (
+                                  <span className="font-mono text-[11px] text-muted-foreground">:{iv.port}</span>
+                                ) : null}
+                              </div>
+                              {iv.path && (
+                                <p className="truncate font-mono text-[11px] text-muted-foreground" title={iv.path}>
+                                  {iv.path}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {iv.mode === "native" && !iv.active && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={verBusy !== null}
+                                  onClick={async () => {
+                                    const confirmed = await confirmAction({
+                                      title: `Set ${versionsModal.name} v${iv.version} as System Default?`,
+                                      description: `Confirm switching the active host PATH default for "${versionsModal.name}" to version ${iv.version}.`,
+                                      target: `${versionsModal.name} v${iv.version}`,
+                                      category: "Runtime Version Switch",
+                                      impact: "Shell scripts, builds, and native apps that do not pin a specific binary path will immediately use this version.",
+                                      tone: "warning",
+                                      confirmLabel: "Yes, Switch Default",
+                                    });
+                                    if (!confirmed) return;
+                                    if (isTestMode) {
+                                      toast.success(`Switched default ${versionsModal.name} to v${iv.version}`);
+                                      return;
+                                    }
+                                    setVerBusy(`default:${iv.version}`);
+                                    try {
+                                      const res = await deployApi.setProgramDefaultVersion({
+                                        app_name: versionsModal.name,
+                                        version: iv.version,
+                                      });
+                                      toast.success(res.message);
+                                      await loadLiveApps();
+                                    } catch (err: any) {
+                                      toast.error((err?.detail as any)?.detail || err?.message || "Failed to switch version");
+                                    } finally {
+                                      setVerBusy(null);
+                                    }
+                                  }}
+                                >
+                                  {verBusy === `default:${iv.version}` ? <Loader2 className="size-3.5 animate-spin" /> : "Set Default"}
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="text-destructive hover:bg-destructive/10"
+                                disabled={verBusy !== null}
+                                onClick={async () => {
+                                  const confirmed = await confirmAction({
+                                    title: `Uninstall ${versionsModal.name} v${iv.version}?`,
+                                    description: `Confirm permanently uninstalling "${versionsModal.name}" version ${iv.version} (${iv.mode === "docker" ? "Docker" : "Native OS"}) from this host.`,
+                                    target: `${versionsModal.name} v${iv.version} (${iv.mode || "native"})`,
+                                    category: "Version Removal",
+                                    impact: "Workloads pinned to this runtime version or container tag will fail to start after removal.",
+                                    tone: "danger",
+                                    confirmLabel: "Yes, Uninstall Version",
+                                  });
+                                  if (!confirmed) return;
+                                  setVerBusy(`remove:${iv.version}`);
+                                  try {
+                                    await handleUninstallCatalogApp(
+                                      versionsModal,
+                                      iv.mode === "docker" ? "docker" : "native",
+                                      iv.version,
+                                      iv.instance_name
+                                    );
+                                  } finally {
+                                    setVerBusy(null);
+                                  }
+                                }}
+                              >
+                                {verBusy === `remove:${iv.version}` ? (
+                                  <Loader2 className="size-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="size-3.5" />
+                                )}
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Install Additional Version */}
+                <div className="space-y-3 rounded-xl border border-primary/30 bg-secondary/20 p-4">
+                  <h4 className="text-sm font-semibold">Install Additional Version Side-by-Side</h4>
+
+                  {activeModalAllowDocker && (
+                    <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-border bg-background/60 p-1 text-xs">
+                      <button
+                        type="button"
+                        disabled={!activeModalAllowNative}
+                        onClick={() => setVerMode("native")}
+                        className={cn(
+                          "flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition",
+                          !activeModalAllowNative
+                            ? "cursor-not-allowed opacity-40"
+                            : verMode === "native"
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <Cpu className="size-3.5" /> Native OS
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setVerMode("docker")}
+                        className={cn(
+                          "flex items-center justify-center gap-1.5 rounded-md py-1.5 font-medium transition",
+                          verMode === "docker"
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        <Box className="size-3.5" /> Docker Container
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {versionsModal.versions.map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        onClick={() => setVerSelected(v)}
+                        className={cn(
+                          "rounded-lg border px-2.5 py-1 font-mono text-xs transition",
+                          verSelected === v
+                            ? "border-cyan/60 bg-cyan/15 text-cyan font-semibold"
+                            : "border-border bg-card text-muted-foreground hover:text-foreground"
+                        )}
+                      >
+                        {v}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setVerSelected("custom")}
+                      className={cn(
+                        "rounded-lg border px-2.5 py-1 text-xs transition",
+                        verSelected === "custom"
+                          ? "border-cyan/60 bg-cyan/15 text-cyan font-semibold"
+                          : "border-border bg-card text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      Custom tag…
+                    </button>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {verSelected === "custom" && (
+                      <label className="block space-y-1 text-xs">
+                        <span className="text-muted-foreground">Custom Version / Tag</span>
+                        <input
+                          className={`${inputCls} font-mono`}
+                          placeholder="e.g. 22.11, 3.13, 17"
+                          value={verCustom}
+                          onChange={(e) => setVerCustom(e.target.value)}
+                        />
+                      </label>
+                    )}
+                    {verMode === "docker" && Number(versionsModal.port) > 0 && (
+                      <label className="block space-y-1 text-xs">
+                        <span className="text-muted-foreground">Host Port (Docker)</span>
+                        <input
+                          type="number"
+                          className={`${inputCls} font-mono`}
+                          value={verPort}
+                          onChange={(e) => setVerPort(e.target.value)}
+                        />
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="flex justify-end gap-2">
+                    <Button variant="outline" size="sm" onClick={() => setVersionsModal(null)}>
+                      Close
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={verBusy !== null || (verSelected === "custom" && !verCustom.trim())}
+                      onClick={async () => {
+                        const targetVer = verSelected === "custom" ? verCustom.trim() : verSelected;
+                        const confirmed = await confirmAction({
+                          title: `Install ${versionsModal.name} ${targetVer} Side-by-Side?`,
+                          description: `Confirm installing "${versionsModal.name}" version "${targetVer}" in ${verMode === "docker" ? "Docker container" : "Native OS"} mode alongside your existing versions.`,
+                          target: `${versionsModal.name} ${targetVer} (${verMode})`,
+                          category: "Multi-Version Install",
+                          impact: "Additional runtime binaries or container images will be installed without overwriting existing version slots.",
+                          tone: "info",
+                          confirmLabel: `Yes, Install ${targetVer}`,
+                        });
+                        if (!confirmed) return;
+                        if (isTestMode) {
+                          toast.success(`Demo install: ${versionsModal.name} ${targetVer} (${verMode})`);
+                          return;
+                        }
+                        setVerBusy(`install:${targetVer}`);
+                        try {
+                          const res = await deployApi.installApp({
+                            app_name: versionsModal.name,
+                            mode: verMode,
+                            version: targetVer,
+                            ...(verMode === "docker" && Number(verPort) > 0 ? { port: Number(verPort) } : {}),
+                            create_website: false,
+                          });
+                          if (res.requires_terminal && res.command) {
+                            setVersionsModal(null);
+                            setPkgTerminal({ title: `Install ${versionsModal.name} ${targetVer}`, command: res.command });
+                            return;
+                          }
+                          if (res.success) {
+                            toast.success(res.message || `Installed ${versionsModal.name} ${targetVer}`);
+                            await loadLiveApps();
+                          } else {
+                            toast.error(res.message || `Failed to install ${versionsModal.name} ${targetVer}`);
+                          }
+                        } catch (err: any) {
+                          toast.error((err?.detail as any)?.detail || err?.message || "Version install failed");
+                        } finally {
+                          setVerBusy(null);
+                        }
+                      }}
+                    >
+                      {verBusy?.startsWith("install:") ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Plus className="mr-1 size-3.5" />}
+                      Install {verSelected === "custom" ? verCustom || "Version" : verSelected}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* ── MODAL 2: CREATE / DEPLOY NEW WEB APP INSTANCE ── */}
+      <Dialog open={createModalOpen} onOpenChange={setCreateModalOpen}>
+        <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-xl overflow-y-auto rounded-xl">
+          <DialogHeader>
+            <div className="flex items-center gap-3">
+              <div className="grid size-12 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/50 p-1">
+                <SkillIcon name={createTemplate.skill} size={38} />
+              </div>
+              <div>
+                <DialogTitle>Create &amp; Deploy Web App — {createTemplate.name}</DialogTitle>
+                <DialogDescription>
+                  Create a dedicated instance with its own Port, Domain Name, SSL/HTTPS, and full Website management.
+                </DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          <form onSubmit={handleCreateWebAppSubmit} className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block space-y-1.5 text-sm">
+                <span>Web App / Tool Template</span>
+                <select
+                  aria-label="Web app template"
+                  className={inputCls}
+                  value={createTemplate.name}
+                  onChange={(e) => {
+                    const next = webAppTemplates.find((w) => w.name === e.target.value);
+                    if (next) {
+                      const { candidate, nextPort } = suggestUniqueNameAndPort(next);
+                      setCreateTemplate(next);
+                      setCreateName(candidate);
+                      setCreateVersion(next.versions[0] || "latest");
+                      setCreatePort(String(nextPort));
+                      if (!createDomainTouched) setCreateDomain(`${candidate}.localhost`);
+                      if (next.dockerOnly) setCreateMode("docker");
+                      setCreatePortCheck(null);
+                    }
+                  }}
+                >
+                  {webAppTemplates.map((w) => (
+                    <option key={w.name} value={w.name}>
+                      {w.name} ({w.category})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1.5 text-sm">
+                <span>Instance / App Name</span>
+                <input
+                  required
+                  aria-label="Web app instance name"
+                  className={`${inputCls} font-mono`}
+                  placeholder="my-wordpress-blog"
+                  value={createName}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setCreateName(v);
+                    if (!createDomainTouched) {
+                      const clean = v.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "");
+                      setCreateDomain(clean ? `${clean}.localhost` : "");
+                    }
+                  }}
+                />
+              </label>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block space-y-1.5 text-sm">
+                <span>Execution Engine</span>
+                <select
+                  aria-label="Create execution engine"
+                  className={inputCls}
+                  value={createMode}
+                  onChange={(e) => setCreateMode(e.target.value as "native" | "docker")}
+                >
+                  <option value="native" disabled={Boolean(createTemplate.dockerOnly)}>
+                    Native OS {createTemplate.dockerOnly ? "(Docker only)" : ""}
+                  </option>
+                  <option value="docker">Docker Container</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1.5 text-sm">
+                <span>Version</span>
+                <select
+                  aria-label="Create app version"
+                  className={inputCls}
+                  value={createVersion}
+                  onChange={(e) => setCreateVersion(e.target.value)}
+                >
+                  {createTemplate.versions.map((v) => (
+                    <option key={v} value={v}>
+                      {v}
+                    </option>
+                  ))}
+                  <option value="custom">Custom version…</option>
+                </select>
+              </label>
+            </div>
+
+            {createVersion === "custom" && (
+              <label className="block space-y-1.5 text-sm">
+                <span>Custom Version / Image Tag</span>
+                <input
+                  className={`${inputCls} font-mono`}
+                  placeholder="e.g. 6.6.2, latest"
+                  value={createCustomVersion}
+                  onChange={(e) => setCreateCustomVersion(e.target.value)}
+                />
+              </label>
+            )}
+
+            <div className="space-y-3 rounded-xl border border-primary/30 bg-secondary/20 p-4">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <Globe className="size-4 text-cyan" />
+                Website, Domain &amp; Port Configuration
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm">
+                  <span>Domain Name</span>
+                  <input
+                    aria-label="Web app domain name"
+                    className={`${inputCls} font-mono`}
+                    placeholder="app.example.com or app.localhost"
+                    value={createDomain}
+                    onChange={(e) => {
+                      setCreateDomain(e.target.value);
+                      setCreateDomainTouched(true);
+                    }}
+                  />
+                </label>
+
+                <label className="block space-y-1.5 text-sm">
+                  <span className="flex items-center justify-between">
+                    <span>App Port</span>
+                    <button
+                      type="button"
+                      className="text-[11px] font-medium text-cyan hover:underline"
+                      onClick={() => void handleCheckPort(createPort, "create")}
+                    >
+                      Check Port
+                    </button>
+                  </span>
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    max={65535}
+                    aria-label="Web app port"
+                    className={`${inputCls} font-mono`}
+                    value={createPort}
+                    onChange={(e) => {
+                      setCreatePort(e.target.value);
+                      setCreatePortCheck(null);
+                    }}
+                  />
+                </label>
+              </div>
+
+              {createPortCheck && (
+                <div
+                  className={cn(
+                    "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs",
+                    createPortCheck.available
+                      ? "border-success/35 bg-success/10 text-success"
+                      : "border-destructive/35 bg-destructive/10 text-destructive"
+                  )}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {createPortCheck.available ? <CheckCircle2 className="size-3.5" /> : <AlertTriangle className="size-3.5" />}
+                    {createPortCheck.hint}
+                  </span>
+                  {!createPortCheck.available && createPortCheck.suggested_port && (
+                    <button
+                      type="button"
+                      className="rounded bg-card px-2 py-0.5 font-mono text-foreground hover:underline"
+                      onClick={() => {
+                        setCreatePort(String(createPortCheck.suggested_port));
+                        setCreatePortCheck(null);
+                      }}
+                    >
+                      Use :{createPortCheck.suggested_port}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm">
+                  <span>Reverse Proxy / Web Server</span>
+                  <select
+                    aria-label="Web server engine"
+                    className={inputCls}
+                    value={createEngine}
+                    onChange={(e) => setCreateEngine(e.target.value)}
+                  >
+                    <option value="Nginx">Nginx</option>
+                    <option value="Caddy">Caddy (Auto-HTTPS)</option>
+                    <option value="Apache">Apache HTTP</option>
+                  </select>
+                </label>
+
+                <div className="flex flex-col justify-center gap-2 pt-3 text-xs">
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={createWebsite}
+                      onChange={(e) => setCreateWebsite(e.target.checked)}
+                      className="size-4 rounded border-border"
+                    />
+                    <span>Register &amp; manage in Websites (`/website`)</span>
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={createSsl}
+                      onChange={(e) => setCreateSsl(e.target.checked)}
+                      className="size-4 rounded border-border"
+                    />
+                    <span>Enable HTTPS / SSL</span>
+                  </label>
+                  {createSsl && (
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={createRedirect}
+                        onChange={(e) => setCreateRedirect(e.target.checked)}
+                        className="size-4 rounded border-border"
+                      />
+                      <span>Force HTTP → HTTPS redirect</span>
+                    </label>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <label className="block space-y-1.5 text-sm">
+              <span className="text-muted-foreground">Environment Variables (optional, KEY=VALUE per line)</span>
+              <textarea
+                rows={3}
+                spellCheck={false}
+                className={cn(inputCls, "h-auto py-2 font-mono text-xs")}
+                placeholder={"NODE_ENV=production\nAPP_URL=https://app.example.com"}
+                value={createEnvText}
+                onChange={(e) => setCreateEnvText(e.target.value)}
+              />
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="outline" onClick={() => setCreateModalOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={createBusy}>
+                {createBusy ? <Loader2 className="mr-1.5 size-4 animate-spin" /> : <Plus className="mr-1.5 size-4" />}
+                Create &amp; Deploy Web App
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── MODAL 3: FULL WEB APP & WEBSITE MANAGER (PORT, DOMAIN, SSL, ENV, RUNTIME) ── */}
+      <Dialog
+        open={manageApp !== null}
+        onOpenChange={(open) => {
+          if (!open) setManageApp(null);
+        }}
+      >
+        <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-xl">
+          {manageApp && (
+            <>
+              <DialogHeader>
+                <div className="flex items-center justify-between gap-3 pr-6">
+                  <div className="flex items-center gap-3">
+                    <div className="grid size-11 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/50 p-1">
+                      <SkillIcon name={manageApp.skill} size={34} />
+                    </div>
+                    <div>
+                      <DialogTitle className="text-lg">Manage Web App — {manageApp.id}</DialogTitle>
+                      <DialogDescription>
+                        Configure domain name, port binding, reverse proxy, SSL certificate, environment variables, and startup commands.
+                      </DialogDescription>
+                    </div>
+                  </div>
+                </div>
+              </DialogHeader>
+
+              <div className="flex flex-wrap gap-1.5 border-b border-border pb-3">
+                {(
+                  [
+                    { id: "website", label: "Domain, Port & SSL" },
+                    { id: "env", label: "Environment (.env)" },
+                    { id: "runtime", label: "Runtime & Startup" },
+                  ] as const
+                ).map((mt) => (
+                  <button
+                    key={mt.id}
+                    type="button"
+                    onClick={() => setManageTab(mt.id)}
+                    className={cn(
+                      "rounded-lg px-3 py-1.5 text-xs font-semibold transition",
+                      manageTab === mt.id
+                        ? "bg-cyan/15 text-cyan border border-cyan/40"
+                        : "bg-secondary/40 text-muted-foreground hover:text-foreground"
+                    )}
+                  >
+                    {mt.label}
+                  </button>
+                ))}
+                <a
+                  href="/website"
+                  className="ml-auto inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-cyan hover:border-cyan/50"
+                >
+                  <Globe className="size-3.5" />
+                  Full Website Manager
+                  <ExternalLink className="size-3" />
+                </a>
+              </div>
+
+              {manageTab === "website" && (
+                <form onSubmit={handleSaveManageWebApp} className="space-y-4">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block space-y-1.5 text-sm">
+                      <span>Instance Name</span>
+                      <input
+                        required
+                        className={`${inputCls} font-mono`}
+                        value={mgrName}
+                        onChange={(e) => setMgrName(e.target.value)}
+                      />
+                    </label>
+                    <label className="block space-y-1.5 text-sm">
+                      <span className="flex items-center justify-between">
+                        <span>Port</span>
+                        <button
+                          type="button"
+                          className="text-[11px] font-medium text-cyan hover:underline"
+                          onClick={() => void handleCheckPort(mgrPort, "manage")}
+                        >
+                          Check Availability
+                        </button>
+                      </span>
+                      <input
+                        required
+                        type="number"
+                        min={1}
+                        max={65535}
+                        aria-label="Manage app port"
+                        className={`${inputCls} font-mono`}
+                        value={mgrPort}
+                        onChange={(e) => {
+                          setMgrPort(e.target.value);
+                          setMgrPortCheck(null);
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  {mgrPortCheck && (
+                    <div
+                      className={cn(
+                        "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs",
+                        mgrPortCheck.available
+                          ? "border-success/35 bg-success/10 text-success"
+                          : "border-destructive/35 bg-destructive/10 text-destructive"
+                      )}
+                    >
+                      <span>{mgrPortCheck.hint}</span>
+                      {!mgrPortCheck.available && mgrPortCheck.suggested_port && (
+                        <button
+                          type="button"
+                          className="rounded bg-card px-2 py-0.5 font-mono text-foreground"
+                          onClick={() => {
+                            setMgrPort(String(mgrPortCheck.suggested_port));
+                            setMgrPortCheck(null);
+                          }}
+                        >
+                          Use :{mgrPortCheck.suggested_port}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block space-y-1.5 text-sm">
+                      <span>Domain Name</span>
+                      <input
+                        aria-label="Manage app domain"
+                        className={`${inputCls} font-mono`}
+                        placeholder="app.example.com"
+                        value={mgrDomain}
+                        onChange={(e) => setMgrDomain(e.target.value)}
+                      />
+                    </label>
+                    <label className="block space-y-1.5 text-sm">
+                      <span>Web Server / Reverse Proxy</span>
+                      <select
+                        aria-label="Manage web server engine"
+                        className={inputCls}
+                        value={mgrEngine}
+                        onChange={(e) => setMgrEngine(e.target.value)}
+                      >
+                        <option value="Nginx">Nginx</option>
+                        <option value="Caddy">Caddy (Auto-HTTPS)</option>
+                        <option value="Apache">Apache HTTP</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="grid gap-2 rounded-xl border border-border bg-secondary/20 p-3.5 text-xs sm:grid-cols-2">
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={mgrSsl} onChange={(e) => setMgrSsl(e.target.checked)} className="size-4 rounded border-border" />
+                      <span>Enable HTTPS / SSL</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={mgrRedirect}
+                        disabled={!mgrSsl}
+                        onChange={(e) => setMgrRedirect(e.target.checked)}
+                        className="size-4 rounded border-border"
+                      />
+                      <span>Force HTTP → HTTPS Redirect</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={mgrWebsocket} onChange={(e) => setMgrWebsocket(e.target.checked)} className="size-4 rounded border-border" />
+                      <span>Enable WebSocket Proxy Upgrade</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input type="checkbox" checked={mgrRestartAfter} onChange={(e) => setMgrRestartAfter(e.target.checked)} className="size-4 rounded border-border" />
+                      <span>Restart app after saving changes</span>
+                    </label>
+                  </div>
+
+                  {manageApp.websiteId && !isTestMode && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-secondary/25 p-3">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={mgrBusy}
+                        onClick={async () => {
+                          if (!manageApp.websiteId || !mgrDomain.trim()) return;
+                          setMgrBusy(true);
+                          try {
+                            const res = await websiteApi.connectDomain(manageApp.websiteId, mgrDomain.trim());
+                            setMgrDnsHint(
+                              res.dns_matched
+                                ? `DNS verified: ${res.domain} points to ${res.host_ip}`
+                                : res.dns_record_hint || `Point A record for ${res.domain} to ${res.host_ip}`
+                            );
+                            toast.success(`Domain linked: ${res.domain}`);
+                            await loadLiveApps();
+                          } catch (err: any) {
+                            toast.error(err?.message || "Domain verification failed");
+                          } finally {
+                            setMgrBusy(false);
+                          }
+                        }}
+                      >
+                        <Globe className="mr-1.5 size-3.5" />
+                        Verify &amp; Connect DNS
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={mgrBusy}
+                        onClick={async () => {
+                          if (!manageApp.websiteId) return;
+                          setMgrBusy(true);
+                          try {
+                            const res = await websiteApi.issueSsl(manageApp.websiteId);
+                            setMgrSsl(true);
+                            toast.success(res.message || `SSL issued for ${res.domain}`);
+                            await loadLiveApps();
+                          } catch (err: any) {
+                            toast.error(err?.message || "SSL issuance failed");
+                          } finally {
+                            setMgrBusy(false);
+                          }
+                        }}
+                      >
+                        <ShieldCheck className="mr-1.5 size-3.5 text-success" />
+                        Issue SSL Certificate
+                      </Button>
+                      {mgrDnsHint && <p className="w-full font-mono text-[11px] text-cyan">{mgrDnsHint}</p>}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2 pt-2">
+                    <Button type="button" variant="outline" onClick={() => setManageApp(null)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" disabled={mgrBusy}>
+                      {mgrBusy && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                      Save &amp; Apply Settings
+                    </Button>
+                  </div>
+                </form>
+              )}
+
+              {manageTab === "env" && (
+                <div className="space-y-4">
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Environment Variables (.env — synced with Website &amp; Container)</span>
+                    <textarea
+                      rows={10}
+                      spellCheck={false}
+                      className={cn(inputCls, "h-auto py-3 font-mono text-xs leading-6")}
+                      placeholder={"PORT=8080\nNODE_ENV=production\nDATABASE_URL=..."}
+                      value={mgrEnvText}
+                      onChange={(e) => setMgrEnvText(e.target.value)}
+                    />
+                  </label>
+                  <div className="flex justify-end gap-2">
+                    <Button variant="outline" disabled={mgrBusy} onClick={() => void handleSaveManageEnv(false)}>
+                      Save .env
+                    </Button>
+                    <Button disabled={mgrBusy} onClick={() => void handleSaveManageEnv(true)}>
+                      {mgrBusy && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                      Save &amp; Restart
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {manageTab === "runtime" && (
+                <form onSubmit={handleSaveManageWebApp} className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="block space-y-1 text-sm">
+                      <span>Version / Tag</span>
+                      <input className={`${inputCls} font-mono`} value={mgrVersion} onChange={(e) => setMgrVersion(e.target.value)} />
+                    </label>
+                    <label className="block space-y-1 text-sm">
+                      <span>Root Directory</span>
+                      <input className={`${inputCls} font-mono`} value={mgrRootDir} onChange={(e) => setMgrRootDir(e.target.value)} />
+                    </label>
+                    <label className="block space-y-1 text-sm">
+                      <span>Install Command</span>
+                      <input className={`${inputCls} font-mono`} value={mgrInstallCmd} onChange={(e) => setMgrInstallCmd(e.target.value)} />
+                    </label>
+                    <label className="block space-y-1 text-sm">
+                      <span>Build Command</span>
+                      <input className={`${inputCls} font-mono`} value={mgrBuildCmd} onChange={(e) => setMgrBuildCmd(e.target.value)} />
+                    </label>
+                    <label className="block space-y-1 text-sm">
+                      <span>Start Command</span>
+                      <input className={`${inputCls} font-mono`} value={mgrStartCmd} onChange={(e) => setMgrStartCmd(e.target.value)} />
+                    </label>
+                    <label className="block space-y-1 text-sm">
+                      <span>Output Directory</span>
+                      <input className={`${inputCls} font-mono`} value={mgrOutputDir} onChange={(e) => setMgrOutputDir(e.target.value)} />
+                    </label>
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <Button type="button" variant="outline" onClick={() => setManageApp(null)}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" disabled={mgrBusy}>
+                      {mgrBusy && <Loader2 className="mr-1.5 size-4 animate-spin" />}
+                      Save Runtime Config
+                    </Button>
+                  </div>
+                </form>
+              )}
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* ── DETAILS MODAL ── */}
       <Dialog
         open={details !== null}
         onOpenChange={(open) => {
@@ -1210,6 +2936,16 @@ export function ApplicationsWorkspace() {
 
               <dl className="grid grid-cols-2 gap-4 border-y border-border py-4 text-sm">
                 <div>
+                  <dt className="text-muted-foreground text-xs">Application Type</dt>
+                  <dd className="mt-1 font-semibold">
+                    {details.appType === "web_app"
+                      ? "Web App / Tool (Website-Managed · Multi-Instance)"
+                      : details.multiVersion !== false
+                      ? "System Program (Multi-Version)"
+                      : "System Program"}
+                  </dd>
+                </div>
+                <div>
                   <dt className="text-muted-foreground text-xs">Category</dt>
                   <dd className="mt-1 font-semibold">{details.category}</dd>
                 </div>
@@ -1221,7 +2957,7 @@ export function ApplicationsWorkspace() {
                   <dt className="text-muted-foreground text-xs">Default Exposed Port</dt>
                   <dd className="mt-1 font-mono font-semibold text-cyan">{details.port}</dd>
                 </div>
-                <div>
+                <div className="col-span-2">
                   <dt className="text-muted-foreground text-xs">Official Tags / Versions</dt>
                   <dd className="mt-1 font-semibold">{details.versions.join(", ")}</dd>
                 </div>
@@ -1231,6 +2967,10 @@ export function ApplicationsWorkspace() {
                 key={details.name}
                 name={details.name}
                 versions={details.versions}
+                appType={details.appType}
+                multiVersion={details.appType === "program" && details.multiVersion !== false}
+                installedVersions={catalogMap[details.name]?.installed_versions}
+                instancesCount={catalogMap[details.name]?.instances_count || 0}
                 allowNative={catalogMap[details.name]?.native_supported !== false && !details.dockerOnly}
                 allowDocker={catalogMap[details.name]?.docker_supported ?? details.name !== "Docker"}
                 installed={catalogMap[details.name]?.installed}
@@ -1240,7 +2980,23 @@ export function ApplicationsWorkspace() {
                 installCommand={catalogMap[details.name]?.install_command}
                 uninstallCommand={catalogMap[details.name]?.uninstall_command}
                 onInstall={async (version, mode) => handleInstallCatalogApp(details, version, mode)}
-                onUninstall={async (mode) => handleUninstallCatalogApp(details, mode)}
+                onUninstall={async (mode, version) => handleUninstallCatalogApp(details, mode, version)}
+                onOpenCreateInstance={
+                  details.appType === "web_app"
+                    ? (version, mode) => {
+                        setDetails(null);
+                        openCreateWebAppModal(details, version, mode);
+                      }
+                    : undefined
+                }
+                onManageVersions={
+                  details.appType === "program" && details.multiVersion !== false
+                    ? () => {
+                        setDetails(null);
+                        openVersionsManager(details);
+                      }
+                    : undefined
+                }
               />
             </>
           )}
@@ -1257,7 +3013,8 @@ export function ApplicationsWorkspace() {
           <DialogHeader>
             <DialogTitle>Remove {remove?.id}?</DialogTitle>
             <DialogDescription>
-              This {remove?.mode === "docker" ? "Docker container and compose resources" : "native app process and project directory"} will be stopped and removed.
+              This {remove?.mode === "docker" ? "Docker container and compose resources" : "native app process and project directory"}
+              {remove?.appType === "web_app" ? " along with its linked Website configuration" : ""} will be stopped and removed.
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2">

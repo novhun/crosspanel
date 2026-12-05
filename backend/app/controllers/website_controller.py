@@ -31,22 +31,67 @@ from app.services.package_manager import PackageManagerService
 router = APIRouter(prefix="/websites", tags=["Website Management"])
 
 WEBSITE_APP_SLUGS = {
-    "wordpress": {"runtime": "PHP 8.3", "index": "index.php"},
-    "laravel": {"runtime": "PHP 8.3", "index": "index.php"},
-    "react": {"runtime": "Node.js 22", "index": "index.html"},
-    "nextjs": {"runtime": "Node.js 22", "index": "index.html"},
-    "vuejs": {"runtime": "Node.js 22", "index": "index.html"},
-    "nodejs": {"runtime": "Node.js 22", "index": "server.js"},
-    "express": {"runtime": "Node.js 22", "index": "server.js"},
-    "tailwind": {"runtime": "Node.js 22", "index": "index.html"},
-    "fastapi": {"runtime": "Python 3.12", "index": "main.py"},
-    "django": {"runtime": "Python 3.12", "index": "manage.py"},
-    "flask": {"runtime": "Python 3.12", "index": "app.py"},
-    "nginx": {"runtime": "Static", "index": "index.html"},
-    "flutter": {"runtime": "Flutter Web", "index": "index.html"},
-    "flutter-web": {"runtime": "Flutter Web", "index": "index.html"},
-    "ghost": {"runtime": "Node.js 22", "index": "index.js"},
-    "custom": {"runtime": "Static", "index": "index.html"},
+    "wordpress": {"runtime": "PHP 8.3", "index": "index.php", "project_type": "Website"},
+    "laravel": {"runtime": "PHP 8.3", "index": "index.php", "project_type": "Website"},
+    "react": {"runtime": "Node.js 22", "index": "index.html", "project_type": "Proxy Project"},
+    "nextjs": {"runtime": "Node.js 22", "index": "index.html", "project_type": "Proxy Project"},
+    "vuejs": {"runtime": "Node.js 22", "index": "index.html", "project_type": "Proxy Project"},
+    "nodejs": {"runtime": "Node.js 22", "index": "server.js", "project_type": "Proxy Project"},
+    "express": {"runtime": "Node.js 22", "index": "server.js", "project_type": "Proxy Project"},
+    "tailwind": {"runtime": "Node.js 22", "index": "index.html", "project_type": "Proxy Project"},
+    "fastapi": {"runtime": "Python 3.12", "index": "main.py", "project_type": "Proxy Project"},
+    "django": {"runtime": "Python 3.12", "index": "manage.py", "project_type": "Proxy Project"},
+    "flask": {"runtime": "Python 3.12", "index": "app.py", "project_type": "Proxy Project"},
+    "nestjs": {"runtime": "Node.js 22", "index": "main.js", "project_type": "Proxy Project"},
+    "svelte": {"runtime": "Node.js 22", "index": "index.html", "project_type": "Proxy Project"},
+    "spring": {"runtime": "Java 21", "index": "index.html", "project_type": "Proxy Project"},
+    "nginx": {"runtime": "Static", "index": "index.html", "project_type": "Website"},
+    "flutter": {"runtime": "Flutter Web", "index": "index.html", "project_type": "Website"},
+    "flutter-web": {"runtime": "Flutter Web", "index": "index.html", "project_type": "Website"},
+    "ghost": {"runtime": "Node.js 22", "index": "index.js", "project_type": "Proxy Project"},
+    "phpmyadmin": {"runtime": "PHP 8.3", "index": "index.php", "project_type": "Proxy Project"},
+    "supabase": {"runtime": "PostgreSQL · Web", "index": "index.html", "project_type": "Proxy Project"},
+    "grafana": {"runtime": "Web Tool", "index": "index.html", "project_type": "Proxy Project"},
+    "prometheus": {"runtime": "Web Tool", "index": "index.html", "project_type": "Proxy Project"},
+    "minio": {"runtime": "Web Tool", "index": "index.html", "project_type": "Proxy Project"},
+    "gitea": {"runtime": "Go · Web Tool", "index": "index.html", "project_type": "Proxy Project"},
+    "n8n": {"runtime": "Node.js · Web Tool", "index": "index.html", "project_type": "Proxy Project"},
+    "portainer": {"runtime": "Docker · Web Tool", "index": "index.html", "project_type": "Proxy Project"},
+    "uptime-kuma": {"runtime": "Node.js · Web Tool", "index": "index.html", "project_type": "Proxy Project"},
+    "custom": {"runtime": "Static", "index": "index.html", "project_type": "Proxy Project"},
+}
+
+PROGRAM_ONLY_SLUGS = {
+    "nodejs",
+    "nginx",
+    "flutter",
+    "python",
+    "php-fpm",
+    "golang",
+    "rust",
+    "dotnet",
+    "java",
+    "ruby",
+    "bun",
+    "deno",
+    "postgresql",
+    "postgres",
+    "mysql",
+    "mariadb",
+    "redis",
+    "mongodb",
+    "sqlite",
+    "memcached",
+    "rabbitmq",
+    "apache",
+    "caddy",
+    "traefik",
+    "docker",
+    "git",
+    "cloudflared",
+    "pm2",
+    "ffmpeg",
+    "supervisor",
 }
 
 
@@ -174,57 +219,82 @@ async def ensure_website_for_app(
     port: int,
     app_dir: Optional[str] = None,
     active: bool = True,
+    domain: Optional[str] = None,
+    engine: Optional[str] = None,
+    ssl: Optional[bool] = None,
+    redirect: Optional[bool] = None,
+    websocket: Optional[bool] = None,
+    project_type: Optional[str] = None,
+    force: bool = False,
 ) -> Optional[Website]:
     slug_low = (slug or "").lower()
-    if slug_low not in WEBSITE_APP_SLUGS:
+    if not force and slug_low not in WEBSITE_APP_SLUGS:
         return None
 
-    meta = WEBSITE_APP_SLUGS[slug_low]
-    clean_slug = app_name.lower().replace("_", "-").replace(" ", "-")
-    domain = f"{clean_slug}.localhost"
-    doc_root = app_dir or os.path.join(settings.PROJECTS_DIR, app_name)
-    mode_label = "Docker" if (mode or "").lower() == "docker" else "Native"
-
-    q = await db.execute(
-        select(Website).where((Website.source_app == app_name) | (Website.domain == domain))
-    )
+    meta = WEBSITE_APP_SLUGS.get(slug_low) or {"runtime": "Web Tool", "index": "index.html", "project_type": "Proxy Project"}
+    clean_slug = re.sub(r"[^a-z0-9-]+", "-", app_name.lower().replace("_", "-").replace(" ", "-")).strip("-") or "app"
     app_q = await db.execute(select(DeployedApp).where(DeployedApp.name == app_name))
     linked_app = app_q.scalar_one_or_none()
+    explicit_dom = (domain or "").strip().lower()
+    linked_dom = (linked_app.domain or "").strip().lower() if linked_app else ""
+    final_domain = explicit_dom or linked_dom or f"{clean_slug}.localhost"
+    doc_root = app_dir or os.path.join(settings.PROJECTS_DIR, app_name)
+    mode_label = "Docker" if (mode or "").lower() == "docker" else "Native"
+    resolved_engine = (engine or "Nginx").strip() or "Nginx"
+    resolved_type = project_type or meta.get("project_type") or "Proxy Project"
+
+    q = await db.execute(
+        select(Website).where((Website.source_app == app_name) | (Website.domain == final_domain))
+    )
     env_text = ""
     if linked_app:
         prod_env, _ = extract_app_env_dict(linked_app)
         env_text = format_env_text(prod_env)
     env_enabled = bool(env_text.strip())
 
-    row = q.scalar_one_or_none()
+    row = q.scalars().first()
     if row:
+        if explicit_dom and row.domain != explicit_dom:
+            conflict = (await db.execute(select(Website).where(Website.domain == explicit_dom, Website.id != row.id))).scalar_one_or_none()
+            if not conflict:
+                row.domain = explicit_dom
+                row.host = explicit_dom
         row.active = active
         row.mode = mode_label
         row.port = str(port)
         row.root = doc_root
         row.target = f"http://127.0.0.1:{port}"
         row.source_app = app_name
+        if engine:
+            row.engine = resolved_engine
+        if ssl is not None:
+            row.ssl = bool(ssl)
+        if redirect is not None:
+            row.redirect = bool(row.ssl and redirect)
+        if websocket is not None:
+            row.websocket = bool(websocket)
         if env_enabled and not row.env_enabled:
             row.env_enabled = True
             row.env_vars = env_text
     else:
+        ssl_val = bool(ssl) if ssl is not None else False
         row = Website(
-            domain=domain,
-            project_type="Website",
+            domain=final_domain,
+            project_type=resolved_type,
             root=doc_root,
             runtime=meta["runtime"],
-            engine="Nginx",
+            engine=resolved_engine,
             mode=mode_label,
             port=str(port),
             target=f"http://127.0.0.1:{port}",
             proxy_path="/",
-            host=domain,
-            websocket=True,
+            host=final_domain,
+            websocket=True if websocket is None else bool(websocket),
             timeout="60",
-            ssl=False,
-            redirect=False,
+            ssl=ssl_val,
+            redirect=bool(ssl_val and redirect),
             index=meta["index"],
-            notes=f"Auto-configured from {app_name} ({mode_label})",
+            notes=f"Managed web application: {app_name} ({mode_label})",
             active=active,
             env_enabled=env_enabled,
             env_vars=env_text,
@@ -243,18 +313,22 @@ async def list_websites(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> List[Dict[str, Any]]:
-    # Auto-sync any installed web apps from deployed_apps that aren't yet in websites
+    # Auto-sync any installed web apps / web tools from deployed_apps that aren't yet in websites
     apps_q = await db.execute(select(DeployedApp))
     for app_row in apps_q.scalars().all():
-        if is_website_app(app_row.template_name):
+        tpl = (app_row.template_name or "").lower()
+        # Do not auto-create websites for bare OS program/runtime installs without a custom domain
+        is_bare_program = tpl in PROGRAM_ONLY_SLUGS and (app_row.deploy_method or "") == "One-Click" and not (app_row.domain or "").strip()
+        if is_website_app(tpl) and not is_bare_program:
             mode_val = "docker" if (app_row.source_url or "").lower() == "docker" else "native"
             await ensure_website_for_app(
                 db=db,
                 app_name=app_row.name,
-                slug=app_row.template_name,
+                slug=tpl,
                 mode=mode_val,
                 port=app_row.port or 80,
                 active=(app_row.status == "running"),
+                domain=(app_row.domain or "").strip() or None,
             )
 
     res = await db.execute(select(Website).order_by(Website.id.desc()))

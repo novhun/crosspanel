@@ -26,6 +26,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { cn } from "@/lib/utils";
 import { Btn, PageHeader, Panel, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
+import { confirmAction } from "./ConfirmActionDialog";
 import { dnsApi } from "@/api/dns.api";
 import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
 import type {
@@ -634,6 +635,16 @@ export function DnsWorkspace() {
       overview.cloud_zones.find((z) => z.zone_id === rec.zone_id) ||
       selectedZone;
     if (!targetZone) return;
+    const confirmed = await confirmAction({
+      title: `Delete Cloud DNS ${rec.type} Record?`,
+      description: `Confirm permanently deleting the live ${rec.type} DNS record for "${rec.name}" pointing to "${rec.content}" in zone "${targetZone.name}".`,
+      target: `${rec.type} ${rec.name} -> ${rec.content}`,
+      category: "Live Cloud DNS Deletion",
+      impact: "Deleting a live DNS record immediately affects public domain resolution, websites, email routing, or Cloudflare tunnels using this hostname.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete DNS Record",
+    });
+    if (!confirmed) return;
     if (isTestMode) {
       setCloudRecords((prev) => prev.filter((r) => r.id !== rec.id));
       setFullAccountData((cur) =>
@@ -644,14 +655,14 @@ export function DnsWorkspace() {
     }
     try {
       await dnsApi.deleteCloudRecord(targetZone.connection_id, targetZone.zone_id, rec.id);
-      toast.success(`Deleted ${rec.type} record ${rec.name}`);
+      toast.success(`Deleted Cloud DNS ${rec.type} record "${rec.name}".`);
       broadcastSync("dns", "cloud_record_deleted");
       await loadZoneRecords(targetZone);
       if (cloudViewMode === "account" || fullAccountData?.connection.id === targetZone.connection_id) {
         await loadFullAccountDns(targetZone.connection_id, accountIdOverride, false);
       }
     } catch (err: any) {
-      toast.error(err?.message || "Failed to delete Cloud DNS record");
+      toast.error(err?.message || "Failed to delete Cloud DNS record.");
     }
   }
 
@@ -738,6 +749,16 @@ export function DnsWorkspace() {
   }
 
   async function handleDeleteLocalRecord(rec: LocalDnsRecordItem) {
+    const confirmed = await confirmAction({
+      title: `Delete Local DNS Record "${rec.name}"?`,
+      description: `Confirm permanently removing the local ${rec.record_type} record for "${rec.name}" (${rec.content}).`,
+      target: `${rec.record_type} ${rec.name} -> ${rec.content}`,
+      category: "Local DNS Deletion",
+      impact: "Local hostname resolution for this domain in CrossPanel's managed hosts table will be removed.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Record",
+    });
+    if (!confirmed) return;
     if (isTestMode) {
       setOverview((cur) => ({
         ...cur,
@@ -748,11 +769,11 @@ export function DnsWorkspace() {
     }
     try {
       await dnsApi.deleteLocalRecord(rec.id);
-      toast.success(`Deleted local record ${rec.name}`);
+      toast.success(`Local DNS record "${rec.name}" deleted.`);
       broadcastSync("dns", "local_record_deleted");
       await loadOverview(true);
     } catch (err: any) {
-      toast.error(err?.message || "Failed to delete local record");
+      toast.error(err?.message || "Failed to delete local record.");
     }
   }
 
@@ -778,6 +799,16 @@ export function DnsWorkspace() {
   }
 
   async function handleApplyHosts() {
+    const confirmed = await confirmAction({
+      title: "Apply Managed DNS Block to System Hosts File?",
+      description: `Confirm writing CrossPanel's managed local DNS records into ${overview.host_info.hosts_file || "/etc/hosts"}.`,
+      target: overview.host_info.hosts_file || "/etc/hosts",
+      category: "System Hosts Configuration",
+      impact: "Local hostname resolution on this machine will update immediately for all CrossPanel-managed domains.",
+      tone: "warning",
+      confirmLabel: "Yes, Apply to Hosts",
+    });
+    if (!confirmed) return;
     if (isTestMode) {
       toast.success("Applied managed CrossPanel hosts block");
       return;

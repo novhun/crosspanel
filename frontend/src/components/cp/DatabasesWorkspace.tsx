@@ -33,6 +33,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { AppVersionActions } from "./AppVersionActions";
 import { XTermTerminal } from "./XTermTerminal";
+import { confirmAction } from "./ConfirmActionDialog";
 import { DemoEditor, type DemoRow } from "./DemoEditor";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { databaseEngineDefaults, databaseRows, validateDatabaseEngine, validateDatabaseRecord, type DatabaseEngine } from "./database-data";
@@ -250,6 +251,16 @@ export function DatabasesWorkspace() {
   }
 
   async function installEngine(engineName: string, mode: "native" | "docker", version: string) {
+    const confirmed = await confirmAction({
+      title: `Install ${engineName} (${mode === "docker" ? "Docker" : "Native OS"})?`,
+      description: `Confirm installing database engine "${engineName}"${version ? ` version ${version}` : ""} in ${mode === "docker" ? "Docker container" : "Native OS"} mode.`,
+      target: `${engineName}${version ? ` ${version}` : ""} (${mode})`,
+      category: "Database Installation",
+      impact: "The database runtime will be downloaded and configured on this host.",
+      tone: "info",
+      confirmLabel: `Yes, Install ${engineName}`,
+    });
+    if (!confirmed) return;
     setBusyEngine(`${engineName}:install`);
     try {
       const res = await databaseApi.installEngine(engineName, mode, version);
@@ -267,6 +278,16 @@ export function DatabasesWorkspace() {
   }
 
   async function uninstallEngine(engineName: string, mode: "native" | "docker") {
+    const confirmed = await confirmAction({
+      title: `Uninstall Database Engine "${engineName}"?`,
+      description: `Confirm uninstalling "${engineName}" (${mode === "docker" ? "Docker container" : "Native OS package"}) from this server.`,
+      target: `${engineName} (${mode})`,
+      category: "Destructive Database Action",
+      impact: "Applications connected to this database engine will immediately lose connectivity. Ensure backups are completed before uninstalling.",
+      tone: "danger",
+      confirmLabel: "Yes, Uninstall Engine",
+    });
+    if (!confirmed) return;
     setBusyEngine(`${engineName}:uninstall`);
     try {
       const res = await databaseApi.uninstallEngine(engineName, mode);
@@ -284,6 +305,26 @@ export function DatabasesWorkspace() {
   }
 
   async function controlEngine(engineName: string, action: "start" | "stop" | "restart", mode?: "native" | "docker") {
+    const confirmed = await confirmAction({
+      title:
+        action === "stop"
+          ? `Stop Database Engine "${engineName}"?`
+          : action === "restart"
+          ? `Restart Database Engine "${engineName}"?`
+          : `Start Database Engine "${engineName}"?`,
+      description: `Confirm executing "${action}" on the ${engineName} database server${mode ? ` (${mode})` : ""}.`,
+      target: `${engineName}${mode ? ` (${mode})` : ""}`,
+      category: "Database Service Control",
+      impact:
+        action === "stop"
+          ? "All websites, APIs, and active transactions querying this database engine will fail immediately."
+          : action === "restart"
+          ? "Active database connections and in-flight queries will momentarily drop while the engine restarts."
+          : "The database service will boot and begin listening for connections.",
+      tone: action === "stop" ? "danger" : action === "restart" ? "warning" : "info",
+      confirmLabel: action === "stop" ? "Yes, Stop Engine" : action === "restart" ? "Yes, Restart Engine" : "Yes, Start Engine",
+    });
+    if (!confirmed) return;
     setBusyEngine(`${engineName}:${action}`);
     try {
       const res = await databaseApi.controlEngine(engineName, action, mode);
@@ -302,6 +343,16 @@ export function DatabasesWorkspace() {
 
   async function handleToolInstall(tool: DatabaseAdminTool) {
     const mode = toolModes[tool.id] || tool.active_mode || "native";
+    const confirmed = await confirmAction({
+      title: `Install ${tool.name} (${mode === "docker" ? "Docker" : "Native"})?`,
+      description: `Confirm installing the "${tool.name}" web database management tool on port ${tool.port}.`,
+      target: `${tool.name} · :${tool.port} (${mode})`,
+      category: "Admin Tool Installation",
+      impact: "A web-based database administration interface will be provisioned and bound to this port.",
+      tone: "info",
+      confirmLabel: `Yes, Install ${tool.name}`,
+    });
+    if (!confirmed) return;
     setBusyTool(`${tool.id}:install`);
     try {
       const res = await databaseApi.installTool(tool.id, mode, tool.port);
@@ -320,6 +371,16 @@ export function DatabasesWorkspace() {
 
   async function handleToolUninstall(tool: DatabaseAdminTool) {
     const mode = toolModes[tool.id] || (tool.docker_installed && !tool.native_installed ? "docker" : "native");
+    const confirmed = await confirmAction({
+      title: `Uninstall ${tool.name}?`,
+      description: `Confirm removing "${tool.name}" (${mode}) from this host.`,
+      target: `${tool.name} (${mode})`,
+      category: "Tool Removal",
+      impact: "The web administration tool will be removed. Your underlying databases and data will not be deleted.",
+      tone: "danger",
+      confirmLabel: "Yes, Uninstall Tool",
+    });
+    if (!confirmed) return;
     setBusyTool(`${tool.id}:uninstall`);
     try {
       const res = await databaseApi.uninstallTool(tool.id, mode);
@@ -338,6 +399,19 @@ export function DatabasesWorkspace() {
 
   async function handleToolControl(tool: DatabaseAdminTool, action: "start" | "stop") {
     const mode = toolModes[tool.id] || (tool.docker_installed ? "docker" : "native");
+    const confirmed = await confirmAction({
+      title: `${action === "stop" ? "Stop" : "Start"} ${tool.name}?`,
+      description: `Confirm ${action === "stop" ? "stopping" : "starting"} the "${tool.name}" web administration service on port ${tool.port}.`,
+      target: `${tool.name} · :${tool.port}`,
+      category: "Admin Tool Control",
+      impact:
+        action === "stop"
+          ? "Active browser sessions connected to this database tool will be disconnected."
+          : "This database admin portal will become accessible on its configured port.",
+      tone: action === "stop" ? "warning" : "info",
+      confirmLabel: action === "stop" ? "Yes, Stop Tool" : "Yes, Start Tool",
+    });
+    if (!confirmed) return;
     setBusyTool(`${tool.id}:${action}`);
     try {
       const res = await databaseApi.controlTool(tool.id, action, mode, tool.port);

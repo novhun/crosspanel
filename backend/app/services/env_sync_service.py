@@ -180,7 +180,7 @@ async def sync_website_to_deployed_app(
 
     if site.domain:
         app_row.domain = site.domain.strip().lower()
-    if site.port and str(site.port).isdigit() and int(site.port) > 0 and site.project_type == "Proxy Project":
+    if site.port and str(site.port).isdigit() and int(site.port) > 0:
         app_row.port = int(site.port)
     app_row.status = "running" if site.active else "stopped"
     app_row.updated_at = datetime.utcnow()

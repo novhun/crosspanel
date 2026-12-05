@@ -35,6 +35,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { Btn, Panel, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
+import { confirmAction } from "./ConfirmActionDialog";
 import {
   cloudApi,
   type CloudCapabilityFeature,
@@ -155,6 +156,29 @@ export function CloudPanelControl({
     params?: Record<string, unknown>,
     options?: { skipRefresh?: boolean; logTitle?: string }
   ) => {
+    const readOnly = new Set(["list", "status", "logs", "inspect"]);
+    if (!readOnly.has(action)) {
+      const hostLabel = targetConnId
+        ? crosspanelConns.find((c) => c.id === targetConnId)?.name || `Remote Node #${targetConnId}`
+        : "Local CrossPanel Host";
+      const lower = action.toLowerCase();
+      const isDanger = ["stop", "delete", "remove", "kill", "prune", "destroy", "uninstall", "down"].some((k) =>
+        lower.includes(k)
+      );
+      const niceAction = action.replace(/_/g, " ");
+      const confirmed = await confirmAction({
+        title: `Execute "${feat}.${niceAction}" on ${hostLabel}?`,
+        description: `Confirm running "${niceAction}" in the "${feat}" module${target ? ` for target "${target}"` : ""} on ${hostLabel}.`,
+        target: `${hostLabel} · ${feat}.${action}${target ? `(${target})` : ""}`,
+        category: targetConnId ? "Remote Panel Control" : "Panel Command Bridge",
+        impact: isDanger
+          ? "This administrative command can stop live services, terminate processes, prune data, or delete security/network resources immediately."
+          : "This control action will execute immediately on the target CrossPanel server.",
+        tone: isDanger ? "danger" : "warning",
+        confirmLabel: `Yes, Execute ${niceAction}`,
+      });
+      if (!confirmed) return;
+    }
     const key = `${feat}:${action}:${target}`;
     setBusyKey(key);
     setTerminalCmd("");

@@ -26,6 +26,9 @@ import {
   RefreshCw,
   Copy,
   Check,
+  Loader2,
+  PackagePlus,
+  SquareTerminal,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -33,6 +36,8 @@ import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
+import { XTermTerminal } from "./XTermTerminal";
+import { confirmAction } from "./ConfirmActionDialog";
 import { cn } from "@/lib/utils";
 import {
   dockerApi,
@@ -99,6 +104,8 @@ export function DockerWorkspace() {
   const [modalInput, setModalInput] = useState<Record<string, string>>({});
   const [rawConfig, setRawConfig] = useState("");
   const [selectedStackConfig, setSelectedStackConfig] = useState<{ name: string; yaml: string } | null>(null);
+  const [lifecycleBusy, setLifecycleBusy] = useState<"install" | "upgrade" | "uninstall" | "start" | "stop" | "restart" | "repair" | null>(null);
+  const [dockerTerminal, setDockerTerminal] = useState<{ title: string; command: string } | null>(null);
 
   const refreshAll = async () => {
     try {
@@ -136,12 +143,54 @@ export function DockerWorkspace() {
 
   // Container Action
   const handleContainerAction = async (id: string, action: string) => {
+    const targetContainer = containers.find((c) => (c.Id || c.ID) === id);
+    const rawName = Array.isArray(targetContainer?.Names)
+      ? targetContainer?.Names[0]
+      : targetContainer?.Names;
+    const label = (rawName ? rawName.replace(/^\//, "") : "") || id.slice(0, 12);
+    const isDelete = action === "delete" || action === "remove";
+    const isStop = action === "stop";
+    const isRestart = action === "restart";
+    const confirmed = await confirmAction({
+      title: isDelete
+        ? `Delete Docker Container "${label}"?`
+        : isStop
+        ? `Stop Docker Container "${label}"?`
+        : isRestart
+        ? `Restart Docker Container "${label}"?`
+        : `Start Docker Container "${label}"?`,
+      description: isDelete
+        ? `Confirm permanently removing container "${label}" from this Docker host.`
+        : isStop
+        ? `Confirm stopping the running container "${label}".`
+        : isRestart
+        ? `Confirm restarting container "${label}".`
+        : `Confirm starting container "${label}".`,
+      target: label,
+      category: "Container Control",
+      impact: isDelete
+        ? "This container and any non-persistent writable filesystem changes inside it will be permanently destroyed."
+        : isStop
+        ? "All workloads and network endpoints hosted inside this container will go offline until started again."
+        : isRestart
+        ? "Active connections to this container will drop briefly during restart."
+        : "The container will launch and expose its configured port bindings.",
+      tone: isDelete || isStop ? "danger" : isRestart ? "warning" : "info",
+      confirmLabel: isDelete
+        ? "Yes, Delete Container"
+        : isStop
+        ? "Yes, Stop Container"
+        : isRestart
+        ? "Yes, Restart Container"
+        : "Yes, Start Container",
+    });
+    if (!confirmed) return;
     try {
       const res = await dockerApi.containerAction(id, action);
       if (res.success) {
-        toast.success(`Container ${action} executed`);
+        toast.success(`Container "${label}" ${action} completed successfully.`);
       } else {
-        toast.info(res.message || `Container ${action}`);
+        toast.info(res.message || `Container "${label}" ${action} processed.`);
       }
       refreshAll();
     } catch (err: any) {
@@ -209,11 +258,33 @@ export function DockerWorkspace() {
 
   // Compose Actions
   const handleComposeAction = async (projectName: string, action: "start" | "stop" | "restart" | "down" | "pull") => {
-    toast.info(`Docker compose ${action}: ${projectName}...`);
+    const isDown = action === "down";
+    const isStop = action === "stop";
+    const confirmed = await confirmAction({
+      title: isDown
+        ? `Tear Down Compose Stack "${projectName}"?`
+        : `Run "docker compose ${action}" on "${projectName}"?`,
+      description: isDown
+        ? `Confirm stopping and removing all containers and default networks created by Compose stack "${projectName}".`
+        : `Confirm executing "docker compose ${action}" for stack "${projectName}".`,
+      target: projectName,
+      category: "Docker Compose Control",
+      impact: isDown
+        ? "All containers in this stack will be stopped and removed (named volumes remain intact unless deleted separately)."
+        : isStop
+        ? "All services inside this Compose stack will be halted until started again."
+        : action === "restart"
+        ? "All containers in this stack will restart, briefly interrupting active connections."
+        : "Docker Compose will update or launch the configured services in this stack.",
+      tone: isDown || isStop ? "danger" : action === "restart" ? "warning" : "info",
+      confirmLabel: isDown ? "Yes, Tear Down Stack" : `Yes, Run ${action}`,
+    });
+    if (!confirmed) return;
+    toast.info(`Executing docker compose ${action} for "${projectName}"...`);
     try {
       const res = await dockerApi.composeAction(projectName, action);
       if (res.success) {
-        toast.success(`${projectName} compose ${action} completed`);
+        toast.success(`Compose stack "${projectName}" ${action} completed.`);
         refreshAll();
       } else {
         toast.error(res.message);
@@ -257,18 +328,144 @@ export function DockerWorkspace() {
   };
 
   // Daemon actions
-  const handleDaemonAction = async (action: "start" | "restart" | "repair") => {
+  const handleDaemonAction = async (action: "start" | "stop" | "restart" | "repair") => {
+    const confirmed = await confirmAction({
+      title:
+        action === "stop"
+          ? "Stop Docker Engine Daemon?"
+          : action === "restart"
+          ? "Restart Docker Engine Daemon?"
+          : action === "repair"
+          ? "Repair Docker Engine Runtime?"
+          : "Start Docker Engine Daemon?",
+      description:
+        action === "stop"
+          ? "Confirm stopping the Docker Engine daemon on this host."
+          : action === "restart"
+          ? "Confirm restarting the Docker Engine daemon."
+          : action === "repair"
+          ? "Confirm running automated Docker daemon diagnostics and repair."
+          : "Confirm starting the Docker Engine daemon on this host.",
+      target: "Docker Engine Daemon",
+      category: "Container Runtime Control",
+      impact:
+        action === "stop"
+          ? "CRITICAL: Every running Docker container, database container, and compose stack on this host will stop immediately."
+          : action === "restart" || action === "repair"
+          ? "All running Docker containers will briefly disconnect or restart while the daemon resets."
+          : "Docker Engine will start and become available for container workloads.",
+      tone: action === "stop" ? "danger" : action === "start" ? "info" : "warning",
+      confirmLabel:
+        action === "stop"
+          ? "Yes, Stop Docker"
+          : action === "restart"
+          ? "Yes, Restart Docker"
+          : action === "repair"
+          ? "Yes, Repair Docker"
+          : "Yes, Start Docker",
+    });
+    if (!confirmed) return;
+    setLifecycleBusy(action);
     toast.info(`Executing Docker daemon ${action}...`);
     try {
       const res = await dockerApi.daemonAction(action);
       if (res.success) {
         toast.success(res.message);
-        refreshAll();
+        await refreshAll();
       } else {
         toast.error(res.message);
       }
     } catch (err: any) {
       toast.error(`Daemon action failed: ${err?.message || "Connection error"}`);
+    } finally {
+      setLifecycleBusy(null);
+    }
+  };
+
+  // Install / Upgrade / Uninstall Docker Engine
+  const handleInstallDocker = async () => {
+    const confirmed = await confirmAction({
+      title: "Install Docker Engine on This Host?",
+      description: "Confirm installing Docker Engine / Docker Desktop using your host operating system's native package manager.",
+      target: "Docker Engine",
+      category: "Runtime Installation",
+      impact: "System packages and container runtime services will be installed. Administrator privileges may be requested.",
+      tone: "info",
+      confirmLabel: "Yes, Install Docker",
+    });
+    if (!confirmed) return;
+    setLifecycleBusy("install");
+    toast.info("Installing Docker Engine on host...");
+    try {
+      const res = await dockerApi.installDocker();
+      if (res.requires_terminal && res.command) {
+        setDockerTerminal({ title: "Install Docker Engine", command: res.command });
+        return;
+      }
+      if (res.success) {
+        toast.success(res.message || "Docker Engine installed successfully!");
+        await refreshAll();
+      } else {
+        toast.error(res.message || "Docker installation failed");
+      }
+    } catch (err: any) {
+      toast.error(`Install Docker failed: ${err?.message || "Connection error"}`);
+    } finally {
+      setLifecycleBusy(null);
+    }
+  };
+
+  const handleUpgradeDocker = async () => {
+    const confirmed = await confirmAction({
+      title: "Update Docker Engine to Latest Version?",
+      description: "Confirm checking for updates and upgrading Docker Engine on this host.",
+      target: "Docker Engine",
+      category: "Runtime Maintenance",
+      impact: "Upgrading Docker may briefly restart the Docker daemon and pause active container workloads.",
+      tone: "warning",
+      confirmLabel: "Yes, Update Docker",
+    });
+    if (!confirmed) return;
+    setLifecycleBusy("upgrade");
+    toast.info("Checking & updating Docker Engine...");
+    try {
+      const res = await dockerApi.upgradeDocker();
+      if (res.requires_terminal && res.command) {
+        setDockerTerminal({ title: "Update / Upgrade Docker Engine", command: res.command });
+        return;
+      }
+      if (res.success) {
+        toast.success(res.message || "Docker Engine updated successfully!");
+        await refreshAll();
+      } else {
+        toast.error(res.message || "Docker update failed");
+      }
+    } catch (err: any) {
+      toast.error(`Update Docker failed: ${err?.message || "Connection error"}`);
+    } finally {
+      setLifecycleBusy(null);
+    }
+  };
+
+  const handleUninstallDocker = async () => {
+    setLifecycleBusy("uninstall");
+    try {
+      const res = await dockerApi.uninstallDocker();
+      setActiveModal(null);
+      if (res.requires_terminal && res.command) {
+        setDockerTerminal({ title: "Uninstall Docker Engine", command: res.command });
+        return;
+      }
+      if (res.success) {
+        toast.success(res.message || "Docker Engine uninstalled.");
+        await refreshAll();
+      } else {
+        toast.error(res.message || "Docker uninstall failed");
+      }
+    } catch (err: any) {
+      toast.error(`Uninstall Docker failed: ${err?.message || "Connection error"}`);
+    } finally {
+      setLifecycleBusy(null);
     }
   };
 
@@ -290,12 +487,22 @@ export function DockerWorkspace() {
   };
 
   const handlePruneVolumes = async () => {
+    const confirmed = await confirmAction({
+      title: "Prune All Unused Docker Volumes?",
+      description: "Confirm permanently deleting all local Docker volumes not currently mounted by at least one container.",
+      target: "All Dangling Docker Volumes",
+      category: "Destructive Storage Action",
+      impact: "Permanent data loss: databases or application files stored in stopped or detached volumes cannot be recovered after pruning.",
+      tone: "danger",
+      confirmLabel: "Yes, Prune Volumes",
+    });
+    if (!confirmed) return;
     try {
-      const res = await dockerApi.pruneVolumes();
-      toast.success("Pruned unused volumes on PC");
+      await dockerApi.pruneVolumes();
+      toast.success("Unused Docker volumes pruned successfully.");
       refreshAll();
     } catch (err: any) {
-      toast.error(`Prune failed: ${err?.message}`);
+      toast.error(`Volume prune failed: ${err?.message}`);
     }
   };
 
@@ -347,6 +554,7 @@ export function DockerWorkspace() {
   };
 
   const isServerRunning = status?.is_running ?? (daemonSettings?.status === "Running");
+  const isDockerInstalled = status?.is_installed ?? isServerRunning;
 
   return (
     <>
@@ -354,13 +562,76 @@ export function DockerWorkspace() {
         title="Docker Management"
         desc="Host container runtime, image repositories, volumes, networks, and daemon configuration"
         action={
-          <div className="flex items-center gap-2">
-            <Pill tone={isServerRunning ? "success" : "danger"}>
-              {isServerRunning ? `● Docker Live (v${status?.version || "28.3.2"})` : "○ Docker Offline"}
+          <div className="flex flex-wrap items-center gap-2">
+            <Pill tone={isServerRunning ? "success" : isDockerInstalled ? "warning" : "danger"}>
+              {isServerRunning
+                ? `● Docker Live (v${status?.version || "Running"})`
+                : isDockerInstalled
+                ? "○ Docker Stopped"
+                : "○ Docker Not Installed"}
             </Pill>
-            {!isServerRunning && (
-              <Button size="sm" variant="default" onClick={() => handleDaemonAction("start")} title="Start Docker Engine">
-                <Play className="mr-1 size-3.5" />Start Docker
+            {!isDockerInstalled && (
+              <Button
+                size="sm"
+                variant="default"
+                disabled={lifecycleBusy !== null}
+                onClick={handleInstallDocker}
+                title="Install Docker Engine on this host"
+              >
+                {lifecycleBusy === "install" ? (
+                  <Loader2 className="mr-1 size-3.5 animate-spin" />
+                ) : (
+                  <PackagePlus className="mr-1 size-3.5" />
+                )}
+                Install Docker
+              </Button>
+            )}
+            {isDockerInstalled && !isServerRunning && (
+              <>
+                <Button
+                  size="sm"
+                  variant="default"
+                  disabled={lifecycleBusy !== null}
+                  onClick={() => handleDaemonAction("start")}
+                  title="Start Docker Engine"
+                >
+                  {lifecycleBusy === "start" ? (
+                    <Loader2 className="mr-1 size-3.5 animate-spin" />
+                  ) : (
+                    <Play className="mr-1 size-3.5" />
+                  )}
+                  Start Docker
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={lifecycleBusy !== null}
+                  onClick={handleUpgradeDocker}
+                  title="Update Docker Engine to latest version"
+                >
+                  {lifecycleBusy === "upgrade" ? (
+                    <Loader2 className="mr-1 size-3.5 animate-spin" />
+                  ) : (
+                    <Download className="mr-1 size-3.5" />
+                  )}
+                  Update Docker
+                </Button>
+              </>
+            )}
+            {isServerRunning && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={lifecycleBusy !== null}
+                onClick={handleUpgradeDocker}
+                title="Update Docker Engine"
+              >
+                {lifecycleBusy === "upgrade" ? (
+                  <Loader2 className="mr-1 size-3.5 animate-spin" />
+                ) : (
+                  <Download className="mr-1 size-3.5" />
+                )}
+                Update
               </Button>
             )}
             <Button size="sm" variant="outline" onClick={refreshAll} title="Refresh Live Data">
@@ -369,6 +640,83 @@ export function DockerWorkspace() {
           </div>
         }
       />
+
+      {/* Offline / Not Installed Action Banner */}
+      {!isServerRunning && (
+        <div
+          className={cn(
+            "mb-6 flex flex-wrap items-center justify-between gap-4 rounded-2xl border p-5",
+            isDockerInstalled
+              ? "border-warning/40 bg-warning/10"
+              : "border-destructive/40 bg-destructive/10"
+          )}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-3">
+            <div className="grid size-11 shrink-0 place-items-center rounded-xl border border-border/60 bg-card/80 p-1">
+              <SkillIcon name="docker" size={32} />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <h2 className="font-display text-sm font-semibold text-foreground">
+                {isDockerInstalled
+                  ? "Docker Engine is installed but not running"
+                  : "Docker Engine is not installed on this host"}
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                {isDockerInstalled
+                  ? "Start the Docker daemon to manage containers, images, networks, and Compose stacks—or update/reinstall Docker if the daemon fails to launch."
+                  : "Install Docker Engine / Docker Desktop to deploy 1-click containers, Compose stacks, and isolated web apps on this server."}
+              </p>
+              {status?.install_command && (
+                <p className="truncate font-mono text-[11px] text-muted-foreground" title={status.install_command}>
+                  $ {status.install_command}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {!isDockerInstalled ? (
+              <Button size="sm" disabled={lifecycleBusy !== null} onClick={handleInstallDocker}>
+                {lifecycleBusy === "install" ? (
+                  <Loader2 className="mr-1.5 size-4 animate-spin" />
+                ) : (
+                  <PackagePlus className="mr-1.5 size-4" />
+                )}
+                Install Docker Now
+              </Button>
+            ) : (
+              <>
+                <Button size="sm" disabled={lifecycleBusy !== null} onClick={() => handleDaemonAction("start")}>
+                  {lifecycleBusy === "start" ? (
+                    <Loader2 className="mr-1.5 size-4 animate-spin" />
+                  ) : (
+                    <Play className="mr-1.5 size-4" />
+                  )}
+                  Start Docker
+                </Button>
+                <Button size="sm" variant="secondary" disabled={lifecycleBusy !== null} onClick={handleUpgradeDocker}>
+                  {lifecycleBusy === "upgrade" ? (
+                    <Loader2 className="mr-1.5 size-4 animate-spin" />
+                  ) : (
+                    <Download className="mr-1.5 size-4" />
+                  )}
+                  Update Docker
+                </Button>
+                <Button size="sm" variant="outline" disabled={lifecycleBusy !== null} onClick={handleInstallDocker}>
+                  <PackagePlus className="mr-1.5 size-4" />
+                  Reinstall
+                </Button>
+              </>
+            )}
+            <Button asChild size="sm" variant="ghost">
+              <a href="/applications">
+                App Library
+                <ExternalLink className="ml-1 size-3.5" />
+              </a>
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Tabs Navigation */}
       <div className="mb-6 flex flex-wrap gap-1 rounded-xl border border-border bg-card p-1 shadow-sm">
@@ -446,15 +794,21 @@ export function DockerWorkspace() {
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 font-mono text-xs">
               <div className="rounded-lg bg-secondary/40 p-3">
                 <span className="text-muted-foreground font-sans block text-[11px]">Server Engine Version</span>
-                <span className="font-semibold text-foreground text-sm">{status?.version || "28.3.2"}</span>
+                <span className="font-semibold text-foreground text-sm">
+                  {status?.version || (isDockerInstalled ? "Installed (Stopped)" : "Not installed")}
+                </span>
               </div>
               <div className="rounded-lg bg-secondary/40 p-3">
                 <span className="text-muted-foreground font-sans block text-[11px]">API Version</span>
-                <span className="font-semibold text-foreground text-sm">{status?.api_version || "1.51"}</span>
+                <span className="font-semibold text-foreground text-sm">
+                  {isServerRunning ? status?.api_version || "N/A" : "Offline"}
+                </span>
               </div>
               <div className="rounded-lg bg-secondary/40 p-3">
                 <span className="text-muted-foreground font-sans block text-[11px]">Go Runtime</span>
-                <span className="font-semibold text-foreground text-sm">{status?.go_version || "go1.24.5"}</span>
+                <span className="font-semibold text-foreground text-sm">
+                  {isServerRunning ? status?.go_version || "N/A" : "Offline"}
+                </span>
               </div>
               <div className="rounded-lg bg-secondary/40 p-3">
                 <span className="text-muted-foreground font-sans block text-[11px]">Storage Driver</span>
@@ -768,11 +1122,22 @@ export function DockerWorkspace() {
                           variant="ghost"
                           className="text-destructive"
                           title="Delete Image"
-                          onClick={() => {
+                          onClick={async () => {
+                            const imageLabel = `${img.Repository}:${img.Tag || "latest"}`;
+                            const confirmed = await confirmAction({
+                              title: `Delete Docker Image "${imageLabel}"?`,
+                              description: "Confirm forcefully removing this cached Docker image from local storage.",
+                              target: imageLabel,
+                              category: "Image Deletion",
+                              impact: "This image layer will be removed from the host. Future deployments using it will need to re-pull from a registry.",
+                              tone: "danger",
+                              confirmLabel: "Yes, Delete Image",
+                            });
+                            if (!confirmed) return;
                             dockerApi.deleteImage(img.ID || img.Repository || "", true).then(() => {
-                              toast.success("Image deleted");
+                              toast.success(`Docker image "${imageLabel}" removed.`);
                               refreshAll();
-                            }).catch(() => toast.error("Failed to delete image"));
+                            }).catch(() => toast.error("Failed to delete image."));
                           }}
                         >
                           <Trash2 className="size-3.5" />
@@ -889,11 +1254,22 @@ export function DockerWorkspace() {
                           size="icon"
                           variant="ghost"
                           className="text-destructive"
-                          onClick={() => {
+                          title="Delete Network"
+                          onClick={async () => {
+                            const confirmed = await confirmAction({
+                              title: `Delete Docker Network "${net.Name}"?`,
+                              description: `Confirm permanently removing the custom Docker network "${net.Name}".`,
+                              target: `${net.Name} (${net.Driver})`,
+                              category: "Network Deletion",
+                              impact: "Containers attached to this network will lose internal DNS resolution and inter-container connectivity.",
+                              tone: "danger",
+                              confirmLabel: "Yes, Delete Network",
+                            });
+                            if (!confirmed) return;
                             dockerApi.deleteNetwork(net.Name).then(() => {
-                              toast.success("Network removed from host");
+                              toast.success(`Network "${net.Name}" removed from host.`);
                               refreshAll();
-                            }).catch((err) => toast.error(err?.message || "Failed to remove network"));
+                            }).catch((err) => toast.error(err?.message || "Failed to remove network."));
                           }}
                         >
                           <Trash2 className="size-3.5" />
@@ -950,11 +1326,22 @@ export function DockerWorkspace() {
                         size="icon"
                         variant="ghost"
                         className="text-destructive"
-                        onClick={() => {
+                        title="Delete Volume"
+                        onClick={async () => {
+                          const confirmed = await confirmAction({
+                            title: `Delete Docker Volume "${vol.Name}"?`,
+                            description: `Confirm permanently destroying storage volume "${vol.Name}".`,
+                            target: vol.Name,
+                            category: "Destructive Storage Action",
+                            impact: "All persistent files or database data inside this volume will be permanently erased and cannot be recovered.",
+                            tone: "danger",
+                            confirmLabel: "Yes, Delete Volume",
+                          });
+                          if (!confirmed) return;
                           dockerApi.deleteVolume(vol.Name).then(() => {
-                            toast.success("Volume deleted");
+                            toast.success(`Volume "${vol.Name}" permanently deleted.`);
                             refreshAll();
-                          }).catch((err) => toast.error(err?.message || "Failed to remove volume"));
+                          }).catch((err) => toast.error(err?.message || "Failed to remove volume."));
                         }}
                       >
                         <Trash2 className="size-3.5" />
@@ -1024,22 +1411,36 @@ export function DockerWorkspace() {
                 <h3 className="text-base font-semibold">Docker server</h3>
                 <div className="mt-1 flex items-center gap-2 text-sm text-muted-foreground">
                   <span>Current status:</span>
-                  <Pill tone={isServerRunning ? "success" : "danger"}>
-                    {isServerRunning ? "Running" : "Stopped"}
+                  <Pill tone={isServerRunning ? "success" : isDockerInstalled ? "warning" : "danger"}>
+                    {isServerRunning ? "Running" : isDockerInstalled ? "Stopped" : "Not Installed"}
                   </Pill>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button size="sm" variant="default" onClick={() => handleDaemonAction("start")}>
-                  Start up
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => handleDaemonAction("restart")}>
+                {!isDockerInstalled && (
+                  <Button size="sm" variant="default" disabled={lifecycleBusy !== null} onClick={handleInstallDocker}>
+                    {lifecycleBusy === "install" ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <PackagePlus className="mr-1 size-3.5" />}
+                    Install Docker
+                  </Button>
+                )}
+                {isDockerInstalled && !isServerRunning && (
+                  <Button size="sm" variant="default" disabled={lifecycleBusy !== null} onClick={() => handleDaemonAction("start")}>
+                    Start up
+                  </Button>
+                )}
+                {isServerRunning && (
+                  <Button size="sm" variant="outline" disabled={lifecycleBusy !== null} onClick={() => handleDaemonAction("stop")}>
+                    Stop
+                  </Button>
+                )}
+                <Button size="sm" variant="outline" disabled={lifecycleBusy !== null || !isDockerInstalled} onClick={() => handleDaemonAction("restart")}>
                   Restart
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => handleDaemonAction("repair")}>
+                <Button size="sm" variant="outline" disabled={lifecycleBusy !== null || !isServerRunning} onClick={() => handleDaemonAction("repair")}>
                   Repair
                 </Button>
-                <Button size="sm" variant="secondary" onClick={() => toast.success(`Docker Engine is up to date: v${status?.version || "28.3.2"}`)}>
+                <Button size="sm" variant="secondary" disabled={lifecycleBusy !== null} onClick={handleUpgradeDocker}>
+                  {lifecycleBusy === "upgrade" ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Download className="mr-1 size-3.5" />}
                   Upgrade now
                 </Button>
               </div>
@@ -1476,7 +1877,8 @@ export function DockerWorkspace() {
           </DialogHeader>
           <div className="flex justify-end gap-2 pt-4">
             <Button variant="outline" onClick={() => setActiveModal(null)}>Cancel</Button>
-            <Button variant="destructive" onClick={() => { toast.error("Docker engine uninstall signal aborted by security policy"); setActiveModal(null); }}>
+            <Button variant="destructive" disabled={lifecycleBusy === "uninstall"} onClick={handleUninstallDocker}>
+              {lifecycleBusy === "uninstall" && <Loader2 className="mr-1.5 size-4 animate-spin" />}
               Confirm Uninstall
             </Button>
           </div>
@@ -1653,6 +2055,42 @@ export function DockerWorkspace() {
               setActiveModal(null);
             }}>
               Save
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* MODAL: INTERACTIVE TERMINAL FOR DOCKER INSTALL / UPGRADE / UNINSTALL */}
+      <Dialog
+        open={dockerTerminal !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDockerTerminal(null);
+            refreshAll();
+          }
+        }}
+      >
+        <DialogContent className="max-h-[92dvh] sm:max-w-4xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <SquareTerminal className="size-5 text-cyan" />
+              {dockerTerminal?.title}
+            </DialogTitle>
+            <DialogDescription className="break-all font-mono text-xs">
+              {dockerTerminal?.command}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="h-[55vh] w-full overflow-hidden rounded-lg border border-border bg-[#0B0F19]">
+            {dockerTerminal && <XTermTerminal active={true} initialCommand={dockerTerminal.command} />}
+          </div>
+          <div className="flex justify-end">
+            <Button
+              onClick={() => {
+                setDockerTerminal(null);
+                refreshAll();
+              }}
+            >
+              Done &amp; Refresh Status
             </Button>
           </div>
         </DialogContent>

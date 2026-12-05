@@ -39,6 +39,7 @@ import { serviceApi } from "@/api/service.api";
 import { databaseApi } from "@/api/database.api";
 import { systemApi } from "@/api/system.api";
 import { SkillIcon } from "@/components/cp/SkillIcon";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export const Route = createFileRoute("/")({
   head: () =>
@@ -101,21 +102,61 @@ function Dashboard() {
   const last = history[history.length - 1] ?? { t: 0, cpu: 0, ram: 0, disk: 0 };
 
   const handleServiceAction = async (serviceName: string, action: "start" | "stop" | "restart") => {
+    const actionMeta =
+      action === "stop"
+        ? {
+            title: `Stop Service "${serviceName}"?`,
+            description: `Are you sure you want to stop the "${serviceName}" service on this host?`,
+            impact: "Websites, APIs, or dependent workloads relying on this service will become unavailable until started again.",
+            tone: "danger" as const,
+            confirmLabel: "Yes, Stop Service",
+          }
+        : action === "restart"
+        ? {
+            title: `Restart Service "${serviceName}"?`,
+            description: `Confirm restarting the "${serviceName}" daemon to reload its active runtime and configuration.`,
+            impact: "Active connections to this service will briefly drop while the process restarts.",
+            tone: "warning" as const,
+            confirmLabel: "Yes, Restart Service",
+          }
+        : {
+            title: `Start Service "${serviceName}"?`,
+            description: `Confirm starting the "${serviceName}" service on this host.`,
+            impact: "The service will bind to its configured network port and begin accepting connections.",
+            tone: "info" as const,
+            confirmLabel: "Yes, Start Service",
+          };
+    const confirmed = await confirmAction({
+      ...actionMeta,
+      category: "Service Control",
+      target: serviceName,
+    });
+    if (!confirmed) return;
     setActingService(serviceName);
     try {
       if (action === "start") await serviceApi.start(serviceName);
       else if (action === "stop") await serviceApi.stop(serviceName);
       else await serviceApi.restart(serviceName);
-      toast.success(`${serviceName} ${action} command executed.`);
+      toast.success(`Service "${serviceName}" ${action === "stop" ? "stopped" : `${action}ed`} successfully.`);
       await fetchLiveServices();
     } catch (err: any) {
-      toast.error(err?.message || `Failed to ${action} ${serviceName}`);
+      toast.error(err?.message || `Unable to ${action} service "${serviceName}".`);
     } finally {
       setActingService(null);
     }
   };
 
   const handleSetTargetOS = async (osName: string) => {
+    const confirmed = await confirmAction({
+      title: `Switch Target OS Profile to ${osName}?`,
+      description: `Confirm configuring CrossPanel's active service and firewall adapter profile for ${osName}.`,
+      target: osName,
+      category: "System Configuration",
+      impact: "Service discovery, package installers, and firewall commands will immediately target this OS profile.",
+      tone: "warning",
+      confirmLabel: `Yes, Switch to ${osName}`,
+    });
+    if (!confirmed) return;
     setOs(osName);
     const targetMap: Record<string, "linux" | "mac" | "windows"> = {
       Linux: "linux",
@@ -126,10 +167,10 @@ function Dashboard() {
     setConfiguringOs(true);
     try {
       const res = await systemApi.setTargetOS(target);
-      toast.success(res.message || `Target environment switched to ${osName}`);
+      toast.success(res.message || `Target environment switched to ${osName}.`);
       await fetchLiveServices();
     } catch (err: any) {
-      toast.error(err?.message || `Failed to switch target OS to ${osName}`);
+      toast.error(err?.message || `Failed to switch target OS to ${osName}.`);
     } finally {
       setConfiguringOs(false);
     }

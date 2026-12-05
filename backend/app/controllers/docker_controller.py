@@ -8,6 +8,8 @@ from fastapi import APIRouter, HTTPException, Query, Body
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel
 from app.services.docker_service import DockerService
+from app.services.package_manager import PackageManagerService, get_os_type
+from app.services.task_queue import TaskQueueManager
 from app.core.config import settings
 
 router = APIRouter(prefix="/docker", tags=["Docker Management"])
@@ -90,10 +92,25 @@ def get_docker_config_path() -> Path:
 @router.get("/status")
 async def get_docker_status():
     is_up = await DockerService.is_docker_running()
+    pkg = await PackageManagerService.detect_package("docker")
+    os_type = get_os_type()
+    bin_path = pkg.get("binary_path") or DockerService.resolve_docker_bin() or ""
+    has_desktop_app = (
+        os.path.exists("/Applications/Docker.app")
+        if os_type == "darwin"
+        else (os.path.exists("C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe") if os_type == "windows" else False)
+    )
+    is_installed = bool(is_up or pkg.get("installed") or bin_path or has_desktop_app)
 
     status_info = {
+        "is_installed": is_installed,
         "is_running": is_up,
-        "version": "Not detected",
+        "os_type": os_type,
+        "package_manager": pkg.get("manager") or "",
+        "install_command": pkg.get("install_command") or "",
+        "uninstall_command": pkg.get("uninstall_command") or "",
+        "binary_path": bin_path,
+        "version": (pkg.get("version") or "Installed (Stopped)") if is_installed else "Not installed",
         "api_version": "N/A",
         "go_version": "N/A",
         "storage_driver": "overlayfs" if platform.system().lower() != "windows" else "windowsfilter",
@@ -687,3 +704,128 @@ async def daemon_action(action: str):
 
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported daemon action: {act}")
+
+
+@router.post("/install")
+async def install_docker_engine():
+    """Install Docker Engine / Docker Desktop on the host OS (Linux, macOS, or Windows)."""
+    task_id = TaskQueueManager.create_task("Install Docker Engine", category="install")
+    TaskQueueManager.append_log(task_id, f"Installing Docker on {get_os_type()}...")
+    res = await PackageManagerService.install_package("docker", task_id=task_id)
+    if res.get("success"):
+        try:
+            await daemon_action("start")
+        except Exception:
+            pass
+        TaskQueueManager.complete_task(task_id, success=True, message=res.get("message") or "Docker installed.")
+    else:
+        TaskQueueManager.complete_task(task_id, success=False, message=res.get("message") or "Docker installation failed.")
+    return {
+        "success": bool(res.get("success", False)),
+        "task_id": task_id,
+        "requires_terminal": bool(res.get("requires_terminal", False)),
+        "command": res.get("command") or "",
+        "output": res.get("output") or "",
+        "installed": bool(res.get("installed", False)),
+        "version": res.get("version") or "",
+        "message": res.get("message") or ("Docker installed cleanly." if res.get("success") else "Docker installation failed."),
+    }
+
+
+@router.post("/upgrade")
+async def upgrade_docker_engine():
+    """Upgrade Docker Engine / Docker Desktop to the latest version on Linux, macOS, or Windows."""
+    import shutil
+
+    os_name = get_os_type()
+    task_id = TaskQueueManager.create_task("Upgrade Docker Engine", category="install")
+    TaskQueueManager.append_log(task_id, f"Checking & upgrading Docker on {os_name}...")
+
+    # If Docker isn't installed yet, run install instead
+    st = await get_docker_status()
+    if not st.get("is_installed"):
+        TaskQueueManager.append_log(task_id, "Docker is not installed yet — running installation...")
+        res = await PackageManagerService.install_package("docker", task_id=task_id)
+        TaskQueueManager.complete_task(task_id, success=bool(res.get("success")), message=res.get("message") or "")
+        return {
+            "success": bool(res.get("success", False)),
+            "task_id": task_id,
+            "requires_terminal": bool(res.get("requires_terminal", False)),
+            "command": res.get("command") or "",
+            "output": res.get("output") or "",
+            "version": res.get("version") or "",
+            "message": res.get("message") or "",
+        }
+
+    if os_name == "darwin":
+        brew_bin = PackageManagerService._find_brew_bin()
+        if not brew_bin:
+            cmd = '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" && brew upgrade --cask docker'
+            TaskQueueManager.complete_task(task_id, success=False, message="Homebrew not found on macOS.")
+            return {
+                "success": False,
+                "task_id": task_id,
+                "requires_terminal": True,
+                "command": cmd,
+                "output": "",
+                "message": "Homebrew not found. Run the command in Terminal to upgrade Docker Desktop.",
+            }
+        colima = shutil.which("colima") or ("/opt/homebrew/bin/colima" if os.path.exists("/opt/homebrew/bin/colima") else None)
+        if colima and not os.path.exists("/Applications/Docker.app"):
+            display_cmd = "brew upgrade docker colima"
+            inner_cmd = f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" upgrade docker colima'
+        else:
+            display_cmd = "brew upgrade --cask docker"
+            inner_cmd = f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" upgrade --cask docker'
+        res = await PackageManagerService.run_privileged(inner_cmd, display_cmd=display_cmd, task_id=task_id)
+    elif os_name == "windows":
+        if PackageManagerService._find_winget():
+            cmd = "winget upgrade --id Docker.DockerDesktop -e --accept-package-agreements --accept-source-agreements --silent"
+        elif PackageManagerService._find_choco():
+            cmd = "choco upgrade docker-desktop -y --no-progress"
+        else:
+            cmd = "winget upgrade --id Docker.DockerDesktop -e --accept-package-agreements --accept-source-agreements"
+        res = await PackageManagerService.run_privileged(cmd, display_cmd=cmd, timeout=360.0, task_id=task_id)
+    else:
+        if shutil.which("apt-get"):
+            display_cmd = "sudo apt-get update && sudo apt-get install --only-upgrade -y docker.io docker-ce 2>/dev/null || sudo apt-get install -y docker.io"
+            inner_cmd = "DEBIAN_FRONTEND=noninteractive apt-get update -y && (DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y docker-ce docker-ce-cli containerd.io 2>/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io) && (systemctl restart docker 2>/dev/null || true)"
+        elif shutil.which("dnf"):
+            display_cmd = "sudo dnf upgrade -y docker-ce docker-ce-cli containerd.io"
+            inner_cmd = "dnf upgrade -y docker-ce docker-ce-cli containerd.io && (systemctl restart docker 2>/dev/null || true)"
+        elif shutil.which("pacman"):
+            display_cmd = "sudo pacman -Syu --noconfirm docker"
+            inner_cmd = "pacman -Syu --noconfirm docker && (systemctl restart docker 2>/dev/null || true)"
+        else:
+            display_cmd = "curl -fsSL https://get.docker.com | sh"
+            inner_cmd = "curl -fsSL https://get.docker.com | sh"
+        res = await PackageManagerService.run_privileged(inner_cmd, display_cmd=display_cmd, task_id=task_id)
+
+    after = await PackageManagerService.detect_package("docker")
+    TaskQueueManager.complete_task(task_id, success=bool(res.get("success")), message=res.get("message") or "")
+    return {
+        "success": bool(res.get("success", False)),
+        "task_id": task_id,
+        "requires_terminal": bool(res.get("requires_terminal", False)),
+        "command": res.get("command") or "",
+        "output": res.get("output") or "",
+        "version": after.get("version") or "",
+        "message": res.get("message") or ("Docker Engine upgraded cleanly." if res.get("success") else "Docker upgrade failed."),
+    }
+
+
+@router.post("/uninstall")
+async def uninstall_docker_engine():
+    """Uninstall Docker Engine / Docker Desktop from the host OS."""
+    task_id = TaskQueueManager.create_task("Uninstall Docker Engine", category="install")
+    res = await PackageManagerService.uninstall_package("docker")
+    TaskQueueManager.complete_task(task_id, success=bool(res.get("success")), message=res.get("message") or "")
+    return {
+        "success": bool(res.get("success", False)),
+        "task_id": task_id,
+        "requires_terminal": bool(res.get("requires_terminal", False)),
+        "command": res.get("command") or "",
+        "output": res.get("output") or "",
+        "installed": bool(res.get("installed", False)),
+        "message": res.get("message") or "",
+    }

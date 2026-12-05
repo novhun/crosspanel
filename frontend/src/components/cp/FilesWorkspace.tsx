@@ -39,6 +39,7 @@ import { toast } from "sonner";
 import { filesApi } from "@/api/files.api";
 import type { OsPlaceItem, OsTrashItem } from "@/types/files.types";
 import { XTermTerminal, type XTermActions } from "./XTermTerminal";
+import { confirmAction } from "./ConfirmActionDialog";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -380,6 +381,16 @@ export function FilesWorkspace() {
 
   async function handleDeleteTrashPermanent(ids: string[]) {
     if (!ids.length) return;
+    const confirmed = await confirmAction({
+      title: `Permanently Delete ${ids.length} Trashed Item${ids.length === 1 ? "" : "s"}?`,
+      description: `Confirm irreversibly erasing ${ids.length} selected item${ids.length === 1 ? "" : "s"} from the Trash.`,
+      target: `${ids.length} item${ids.length === 1 ? "" : "s"} in Trash`,
+      category: "Irreversible File Deletion",
+      impact: "Permanent data loss: erased files and directories cannot be restored after deletion.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Permanently",
+    });
+    if (!confirmed) return;
     if (!isLive) {
       const idSet = new Set(ids.map((id) => Number(id)));
       setDemoTrash((prev) => prev.filter((item) => !idSet.has(item.id)));

@@ -115,6 +115,24 @@ export const cloudApi = {
     apiClient.put<CloudConnectionItem>(`/cloud/connections/${id}`, payload),
   deleteConnection: (id: number) =>
     apiClient.delete<{ success: boolean; id: number }>(`/cloud/connections/${id}`),
+  loginRemoteCrossPanel: (payload: {
+    base_url: string;
+    username: string;
+    password: string;
+    otp_code?: string;
+    conn_id?: number | null;
+    name?: string;
+    region?: string;
+  }) =>
+    apiClient.post<{
+      success: boolean;
+      requires_2fa?: boolean;
+      access_token?: string;
+      base_url?: string;
+      user?: { username?: string; display_name?: string; role?: string };
+      connection?: CloudConnectionItem | null;
+      message?: string;
+    }>("/cloud/crosspanel/login", payload),
   testConnection: (id: number) =>
     apiClient.post<{
       success: boolean;

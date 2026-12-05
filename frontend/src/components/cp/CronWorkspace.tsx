@@ -35,6 +35,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
+import { confirmAction } from "./ConfirmActionDialog";
 import {
   cronApi,
   type CronChatOpsChannel,
@@ -492,6 +493,16 @@ export function CronWorkspace() {
   }
 
   async function handleRunNow(task: CronTaskRecord) {
+    const confirmed = await confirmAction({
+      title: `Execute Scheduled Task "${task.name}" Now?`,
+      description: `Confirm immediately running cron task "${task.name}" (${task.type}) outside its normal schedule.`,
+      target: `${task.name} (${task.type})`,
+      category: "Scheduled Job Execution",
+      impact: "The configured command, script, backup, or HTTP webhook will execute live on this server immediately.",
+      tone: "warning",
+      confirmLabel: "Yes, Run Task Now",
+    });
+    if (!confirmed) return;
     if (isTestMode) {
       toast(`Executed ${task.name}`);
       return;
@@ -561,6 +572,16 @@ export function CronWorkspace() {
 
   async function handleSyncAllOs() {
     if (isTestMode) return;
+    const confirmed = await confirmAction({
+      title: "Synchronize All Tasks to OS Scheduler?",
+      description: "Confirm writing all OS-synced CrossPanel cron jobs to the host operating system's native scheduler (crontab / launchd / Task Scheduler).",
+      target: "Host OS Cron Scheduler",
+      category: "System Scheduler Sync",
+      impact: "Existing CrossPanel-managed scheduler entries on the host will be refreshed to match your active task definitions.",
+      tone: "warning",
+      confirmLabel: "Yes, Sync OS Scheduler",
+    });
+    if (!confirmed) return;
     setSyncingAll(true);
     try {
       const res = await cronApi.syncAllOs();
@@ -631,6 +652,16 @@ export function CronWorkspace() {
   }
 
   async function handleClearLogs() {
+    const confirmed = await confirmAction({
+      title: "Clear Cron Execution History?",
+      description: "Confirm permanently deleting stored cron task run logs and console outputs.",
+      target: logTaskFilter === "all" ? "All Cron Execution Logs" : `Task #${logTaskFilter} Logs`,
+      category: "Log Deletion",
+      impact: "Cleared execution logs and exit codes cannot be recovered for future debugging or auditing.",
+      tone: "danger",
+      confirmLabel: "Yes, Clear History",
+    });
+    if (!confirmed) return;
     if (isTestMode) {
       setLogs([]);
       return;
@@ -639,9 +670,9 @@ export function CronWorkspace() {
       const tid = logTaskFilter === "all" ? undefined : Number(logTaskFilter);
       await cronApi.clearLogs(tid);
       setLogs((cur) => (tid === undefined ? [] : cur.filter((l) => l.task_id !== tid)));
-      toast.success("Execution history cleared");
+      toast.success("Cron execution history cleared.");
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "Failed to clear logs");
+      toast.error(cause instanceof Error ? cause.message : "Failed to clear logs.");
     }
   }
 
@@ -680,12 +711,22 @@ export function CronWorkspace() {
   }
 
   async function handleDeleteScript(script: CronScriptRecord) {
+    const confirmed = await confirmAction({
+      title: `Delete Script Template "${script.name}"?`,
+      description: `Confirm permanently removing script "${script.name}" from your Cron Script Library.`,
+      target: script.name,
+      category: "Script Deletion",
+      impact: "This saved script template will be deleted permanently. Already-created cron tasks keep their own copy of the script.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Script",
+    });
+    if (!confirmed) return;
     try {
       await cronApi.deleteScript(script.id);
       setScripts((cur) => cur.filter((s) => s.id !== script.id));
-      toast.success(`Deleted script "${script.name}"`);
+      toast.success(`Script "${script.name}" deleted.`);
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "Failed to delete script");
+      toast.error(cause instanceof Error ? cause.message : "Failed to delete script.");
     }
   }
 

@@ -8,14 +8,47 @@ export interface DeployTemplate {
   env_defaults?: Record<string, string>;
 }
 
+export interface InstalledProgramVersion {
+  version: string;
+  slot?: string;
+  mode: "native" | "docker" | string;
+  source?: string;
+  path?: string;
+  formula?: string;
+  instance_name?: string;
+  port?: number;
+  active?: boolean;
+}
+
+export interface CatalogAppInstanceSummary {
+  id: number;
+  name: string;
+  mode: "native" | "docker" | string;
+  port: number;
+  domain: string;
+  version: string;
+  status: string;
+  website_id?: number | null;
+  website_engine?: string;
+  website_ssl?: boolean;
+}
+
 export interface CatalogAppStatus {
   name: string;
   slug: string;
+  app_type?: "program" | "web_app";
+  multi_version?: boolean;
+  multi_instance?: boolean;
+  website_managed?: boolean;
+  default_port?: number;
   native_kind: string;
   native_supported?: boolean;
   native_installed: boolean;
   native_running: boolean;
   native_version: string;
+  installed_versions?: InstalledProgramVersion[];
+  instances_count?: number;
+  instances?: CatalogAppInstanceSummary[];
   docker_installed: boolean;
   docker_running: boolean;
   docker_available: boolean;
@@ -64,6 +97,7 @@ export interface DeployedApp {
   id: number;
   name: string;
   template_name: string;
+  app_type?: "program" | "web_app";
   status: "running" | "stopped" | "failed" | "building" | string;
   active_task_id?: string | null;
   port: number;
@@ -76,6 +110,7 @@ export interface DeployedApp {
   launch_path?: string;
   runtime?: string;
   runtime_version?: string;
+  version?: string;
   deploy_method?: string;
   builds_count?: number;
   last_commit?: string;
@@ -83,6 +118,14 @@ export interface DeployedApp {
   webhook_url?: string;
   auto_deploy?: boolean;
   git_connection_id?: number | null;
+  website_id?: number | null;
+  website_domain?: string;
+  website_engine?: string;
+  website_ssl?: boolean;
+  website_redirect?: boolean;
+  website_websocket?: boolean;
+  website_project_type?: string;
+  website_active?: boolean;
   settings?: DeployProjectSettingsPayload;
   compose_content?: string;
   created_at?: string;

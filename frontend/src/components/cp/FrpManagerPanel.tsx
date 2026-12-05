@@ -26,6 +26,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
+import { confirmAction } from "./ConfirmActionDialog";
 import { tunnelApi } from "@/api/tunnel.api";
 import type {
   FrpAdminCreatePayload,
@@ -310,6 +311,26 @@ export function FrpManagerPanel({
   };
 
   const runAdminAction = async (adm: FrpAdminRecord, act: "start" | "stop" | "restart") => {
+    const confirmed = await confirmAction({
+      title:
+        act === "stop"
+          ? `Stop FRP Admin Server "${adm.name}"?`
+          : act === "restart"
+          ? `Restart FRP Admin Server "${adm.name}"?`
+          : `Start FRP Admin Server "${adm.name}"?`,
+      description: `Confirm ${act === "stop" ? "stopping" : act === "restart" ? "restarting" : "starting"} FRP server "${adm.name}" on port :${adm.bind_port}.`,
+      target: `${adm.name} (:${adm.bind_port})`,
+      category: "FRP Server Control",
+      impact:
+        act === "stop"
+          ? "All connected frpc client tunnels routed through this frps server will immediately disconnect."
+          : act === "restart"
+          ? "Connected FRP clients will temporarily drop and reconnect once frps reloads."
+          : "The frps server will begin listening for client proxy connections.",
+      tone: act === "stop" ? "danger" : act === "restart" ? "warning" : "info",
+      confirmLabel: act === "stop" ? "Yes, Stop Server" : act === "restart" ? "Yes, Restart Server" : "Yes, Start Server",
+    });
+    if (!confirmed) return;
     if (isTestMode) {
       setTestAdmins?.((prev) =>
         prev.map((a) => (a.id === adm.id ? { ...a, running: act !== "stop", status: act === "stop" ? "inactive" : "active" } : a))
@@ -572,6 +593,16 @@ export function FrpManagerPanel({
                     className="ml-auto text-destructive"
                     title="Delete FRP Admin"
                     onClick={async () => {
+                      const confirmed = await confirmAction({
+                        title: `Delete FRP Admin Server "${adm.name}"?`,
+                        description: `Confirm permanently deleting the FRP server profile "${adm.name}" (${adm.server_addr}:${adm.bind_port}).`,
+                        target: `${adm.name} (${adm.server_addr}:${adm.bind_port})`,
+                        category: "FRP Server Deletion",
+                        impact: "If running locally, the frps process will be stopped and all client tunnels linked to this server will lose routing.",
+                        tone: "danger",
+                        confirmLabel: "Yes, Delete FRP Admin",
+                      });
+                      if (!confirmed) return;
                       if (isTestMode) {
                         setTestAdmins?.((prev) => prev.filter((item) => item.id !== adm.id));
                         onRecord(adm.name, "FRP Admin removed");

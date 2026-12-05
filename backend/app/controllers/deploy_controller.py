@@ -50,7 +50,13 @@ from app.services.git_provider_service import (
     upsert_git_connection,
     verify_provider_token,
 )
-from app.services.package_manager import PACKAGE_CATALOG, PackageManagerService, get_os_type
+from app.services.package_manager import (
+    MULTI_VERSION_PROGRAMS,
+    PACKAGE_CATALOG,
+    PackageManagerService,
+    get_os_type,
+    normalize_version_slot,
+)
 from app.services.framework_detector import (
     detect_launch_path,
     detect_node_package_manager,
@@ -87,11 +93,25 @@ class CatalogInstallRequest(BaseModel):
     version: Optional[str] = "latest"
     port: Optional[int] = None
     instance_name: Optional[str] = None
+    domain: Optional[str] = None
+    engine: Optional[str] = "Nginx"
+    ssl: Optional[bool] = False
+    redirect_https: Optional[bool] = False
+    create_website: Optional[bool] = None
+    create_new: Optional[bool] = False
+    env_vars: Optional[Dict[str, str]] = None
 
 
 class CatalogUninstallRequest(BaseModel):
     app_name: str
     mode: Optional[str] = None
+    version: Optional[str] = None
+    instance_name: Optional[str] = None
+
+
+class SetDefaultVersionRequest(BaseModel):
+    app_name: str
+    version: str
 
 
 class CustomComposeRequest(BaseModel):
@@ -162,6 +182,9 @@ class ProjectSettingsUpdateRequest(BaseModel):
     autoDeploy: Optional[bool] = None
     https: Optional[bool] = None
     redirectHttps: Optional[bool] = None
+    engine: Optional[str] = None
+    websocket: Optional[bool] = None
+    restartNow: Optional[bool] = None
     port: Optional[int] = None
     cpu: Optional[str] = None
     memory: Optional[str] = None
@@ -177,60 +200,61 @@ class ProjectEnvUpdateRequest(BaseModel):
     restart: bool = False
 
 
-# Maps every Application Library app name -> native strategy + docker template key
+# Maps every Application Library app name -> app_type (program vs web_app), native strategy + docker template key
 APP_CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
-    "WordPress": {"slug": "wordpress", "native_kind": "php_archive", "docker_template": "wordpress", "default_port": 8080},
-    "FastAPI": {"slug": "fastapi", "native_kind": "python_venv", "packages": ["fastapi", "uvicorn"], "docker_template": "fastapi", "default_port": 8000},
-    "Node.js": {"slug": "nodejs", "native_kind": "os_package", "pkg_key": "nodejs", "docker_template": "nodejs", "default_port": 3000},
-    "React": {"slug": "react", "native_kind": "node_project", "npm_packages": ["react", "react-dom", "vite"], "docker_template": "react", "default_port": 5173},
-    "Next.js": {"slug": "nextjs", "native_kind": "node_project", "npm_packages": ["next", "react", "react-dom"], "docker_template": "nextjs", "default_port": 3001},
-    "Vue.js": {"slug": "vuejs", "native_kind": "node_project", "npm_packages": ["vue", "vite"], "docker_template": "vuejs", "default_port": 5174},
-    "Laravel": {"slug": "laravel", "native_kind": "php_scaffold", "docker_template": "laravel", "default_port": 8001},
-    "Django": {"slug": "django", "native_kind": "python_venv", "packages": ["django"], "docker_template": "django", "default_port": 8002},
-    "Express.js": {"slug": "express", "native_kind": "node_project", "npm_packages": ["express"], "docker_template": "express", "default_port": 4000},
-    "PostgreSQL": {"slug": "postgresql", "native_kind": "os_package", "pkg_key": "postgresql", "docker_template": "postgres", "default_port": 5432},
-    "MySQL": {"slug": "mysql", "native_kind": "os_package", "pkg_key": "mysql", "docker_template": "mysql", "default_port": 3306},
-    "Redis": {"slug": "redis", "native_kind": "os_package", "pkg_key": "redis", "docker_template": "redis", "default_port": 6379},
-    "MongoDB": {"slug": "mongodb", "native_kind": "os_package", "pkg_key": "mongodb", "docker_template": "mongodb", "default_port": 27017},
-    "Docker": {"slug": "docker", "native_kind": "os_package", "pkg_key": "docker", "docker_template": None, "default_port": 2375},
-    "Nginx": {"slug": "nginx", "native_kind": "os_package", "pkg_key": "nginx", "docker_template": "nginx", "default_port": 80},
-    "PHP-FPM": {"slug": "php-fpm", "native_kind": "os_package", "pkg_key": "php-fpm", "docker_template": "php-fpm", "default_port": 9000},
-    "Tailwind CSS": {"slug": "tailwind", "native_kind": "node_project", "npm_packages": ["tailwindcss"], "docker_template": "tailwind", "default_port": 5175},
-    "Supabase": {"slug": "supabase", "native_kind": "node_project", "npm_packages": ["supabase"], "docker_template": "supabase", "default_port": 54321},
-    "Flask": {"slug": "flask", "native_kind": "python_venv", "packages": ["flask"], "docker_template": "flask", "default_port": 5000},
-    "Golang": {"slug": "golang", "native_kind": "os_package", "pkg_key": "golang", "docker_template": "golang", "default_port": 8082},
-    "Rust": {"slug": "rust", "native_kind": "os_package", "pkg_key": "rust", "docker_template": "rust", "default_port": 8083},
-    ".NET SDK (C#)": {"slug": "dotnet", "native_kind": "os_package", "pkg_key": "dotnet", "docker_template": "dotnet", "default_port": 5000},
-    "Python": {"slug": "python", "native_kind": "os_package", "pkg_key": "python", "docker_template": "python", "default_port": 8000},
-    "Java (OpenJDK)": {"slug": "java", "native_kind": "os_package", "pkg_key": "java", "docker_template": "java", "default_port": 8080},
-    "Ruby": {"slug": "ruby", "native_kind": "os_package", "pkg_key": "ruby", "docker_template": "ruby", "default_port": 3000},
-    "Bun": {"slug": "bun", "native_kind": "os_package", "pkg_key": "bun", "docker_template": "bun", "default_port": 3000},
-    "Deno": {"slug": "deno", "native_kind": "os_package", "pkg_key": "deno", "docker_template": "deno", "default_port": 8000},
-    "Apache HTTP": {"slug": "apache", "native_kind": "os_package", "pkg_key": "apache", "docker_template": "apache", "default_port": 80},
-    "Caddy": {"slug": "caddy", "native_kind": "os_package", "pkg_key": "caddy", "docker_template": "caddy", "default_port": 80},
-    "Traefik": {"slug": "traefik", "native_kind": "os_package", "pkg_key": "traefik", "docker_template": "traefik", "default_port": 8080},
-    "MariaDB": {"slug": "mariadb", "native_kind": "os_package", "pkg_key": "mariadb", "docker_template": "mariadb", "default_port": 3306},
-    "SQLite": {"slug": "sqlite", "native_kind": "os_package", "pkg_key": "sqlite", "docker_template": "sqlite", "default_port": 0},
-    "Memcached": {"slug": "memcached", "native_kind": "os_package", "pkg_key": "memcached", "docker_template": "memcached", "default_port": 11211},
-    "RabbitMQ": {"slug": "rabbitmq", "native_kind": "os_package", "pkg_key": "rabbitmq", "docker_template": "rabbitmq", "default_port": 15672},
-    "phpMyAdmin": {"slug": "phpmyadmin", "native_kind": "db_tool", "tool_id": "phpmyadmin", "docker_template": "phpmyadmin", "default_port": 8888, "native_supported": True},
-    "Git": {"slug": "git", "native_kind": "os_package", "pkg_key": "git", "docker_template": None, "default_port": 0},
-    "Cloudflared": {"slug": "cloudflared", "native_kind": "os_package", "pkg_key": "cloudflared", "docker_template": "cloudflared", "default_port": 0},
-    "PM2": {"slug": "pm2", "native_kind": "os_package", "pkg_key": "pm2", "docker_template": "pm2", "default_port": 9615},
-    "FFmpeg": {"slug": "ffmpeg", "native_kind": "os_package", "pkg_key": "ffmpeg", "docker_template": "ffmpeg", "default_port": 0},
-    "Supervisor": {"slug": "supervisor", "native_kind": "os_package", "pkg_key": "supervisor", "docker_template": "supervisor", "default_port": 9001},
-    "Grafana": {"slug": "grafana", "native_kind": "os_package", "pkg_key": "grafana", "docker_template": "grafana", "default_port": 3000},
-    "Prometheus": {"slug": "prometheus", "native_kind": "os_package", "pkg_key": "prometheus", "docker_template": "prometheus", "default_port": 9090},
-    "MinIO": {"slug": "minio", "native_kind": "os_package", "pkg_key": "minio", "docker_template": "minio", "default_port": 9000},
-    "Gitea": {"slug": "gitea", "native_kind": "os_package", "pkg_key": "gitea", "docker_template": "gitea", "default_port": 3000},
-    "n8n": {"slug": "n8n", "native_kind": "os_package", "pkg_key": "n8n", "docker_template": "n8n", "default_port": 5678},
-    "Portainer": {"slug": "portainer", "native_kind": "docker_only", "docker_template": "portainer", "default_port": 9443, "native_supported": False},
-    "Uptime Kuma": {"slug": "uptime-kuma", "native_kind": "docker_only", "docker_template": "uptime-kuma", "default_port": 3001, "native_supported": False},
-    "Ghost CMS": {"slug": "ghost", "native_kind": "docker_only", "docker_template": "ghost", "default_port": 2368, "native_supported": False},
-    "NestJS": {"slug": "nestjs", "native_kind": "node_project", "npm_packages": ["express"], "docker_template": "nestjs", "default_port": 3000},
-    "SvelteKit": {"slug": "svelte", "native_kind": "node_project", "npm_packages": ["vite"], "docker_template": "svelte", "default_port": 5173},
-    "Spring Boot": {"slug": "spring", "native_kind": "docker_only", "docker_template": "spring", "default_port": 8080, "native_supported": False},
-    "Flutter": {"slug": "flutter", "native_kind": "os_package", "pkg_key": "flutter", "docker_template": None, "default_port": 8080},
+    "WordPress": {"slug": "wordpress", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "php_archive", "docker_template": "wordpress", "default_port": 8080},
+    "FastAPI": {"slug": "fastapi", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "python_venv", "packages": ["fastapi", "uvicorn"], "docker_template": "fastapi", "default_port": 8000},
+    "Node.js": {"slug": "nodejs", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "nodejs", "docker_template": "nodejs", "default_port": 3000},
+    "React": {"slug": "react", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["react", "react-dom", "vite"], "docker_template": "react", "default_port": 5173},
+    "Next.js": {"slug": "nextjs", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["next", "react", "react-dom"], "docker_template": "nextjs", "default_port": 3001},
+    "Vue.js": {"slug": "vuejs", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["vue", "vite"], "docker_template": "vuejs", "default_port": 5174},
+    "Laravel": {"slug": "laravel", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "php_scaffold", "docker_template": "laravel", "default_port": 8001},
+    "Django": {"slug": "django", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "python_venv", "packages": ["django"], "docker_template": "django", "default_port": 8002},
+    "Express.js": {"slug": "express", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["express"], "docker_template": "express", "default_port": 4000},
+    "PostgreSQL": {"slug": "postgresql", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "postgresql", "docker_template": "postgres", "default_port": 5432},
+    "MySQL": {"slug": "mysql", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "mysql", "docker_template": "mysql", "default_port": 3306},
+    "Redis": {"slug": "redis", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "redis", "docker_template": "redis", "default_port": 6379},
+    "MongoDB": {"slug": "mongodb", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "mongodb", "docker_template": "mongodb", "default_port": 27017},
+    "Docker": {"slug": "docker", "app_type": "program", "multi_version": False, "native_kind": "os_package", "pkg_key": "docker", "docker_template": None, "default_port": 2375},
+    "Nginx": {"slug": "nginx", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "nginx", "docker_template": "nginx", "default_port": 80},
+    "PHP-FPM": {"slug": "php-fpm", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "php-fpm", "docker_template": "php-fpm", "default_port": 9000},
+    "Tailwind CSS": {"slug": "tailwind", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["tailwindcss"], "docker_template": "tailwind", "default_port": 5175},
+    "Supabase": {"slug": "supabase", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["supabase"], "docker_template": "supabase", "default_port": 54321},
+    "Flask": {"slug": "flask", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "python_venv", "packages": ["flask"], "docker_template": "flask", "default_port": 5000},
+    "Golang": {"slug": "golang", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "golang", "docker_template": "golang", "default_port": 8082},
+    "Rust": {"slug": "rust", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "rust", "docker_template": "rust", "default_port": 8083},
+    ".NET SDK (C#)": {"slug": "dotnet", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "dotnet", "docker_template": "dotnet", "default_port": 5000},
+    "Flutter SDK": {"slug": "flutter", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "flutter", "docker_template": "flutter", "default_port": 8080},
+    "Python": {"slug": "python", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "python", "docker_template": "python", "default_port": 8000},
+    "Java (OpenJDK)": {"slug": "java", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "java", "docker_template": "java", "default_port": 8080},
+    "Ruby": {"slug": "ruby", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "ruby", "docker_template": "ruby", "default_port": 3000},
+    "Bun": {"slug": "bun", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "bun", "docker_template": "bun", "default_port": 3000},
+    "Deno": {"slug": "deno", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "deno", "docker_template": "deno", "default_port": 8000},
+    "Apache HTTP": {"slug": "apache", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "apache", "docker_template": "apache", "default_port": 80},
+    "Caddy": {"slug": "caddy", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "caddy", "docker_template": "caddy", "default_port": 80},
+    "Traefik": {"slug": "traefik", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "traefik", "docker_template": "traefik", "default_port": 8080},
+    "MariaDB": {"slug": "mariadb", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "mariadb", "docker_template": "mariadb", "default_port": 3306},
+    "SQLite": {"slug": "sqlite", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "sqlite", "docker_template": "sqlite", "default_port": 0},
+    "Memcached": {"slug": "memcached", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "memcached", "docker_template": "memcached", "default_port": 11211},
+    "RabbitMQ": {"slug": "rabbitmq", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "rabbitmq", "docker_template": "rabbitmq", "default_port": 15672},
+    "phpMyAdmin": {"slug": "phpmyadmin", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "db_tool", "tool_id": "phpmyadmin", "docker_template": "phpmyadmin", "default_port": 8888, "native_supported": True},
+    "Git": {"slug": "git", "app_type": "program", "multi_version": False, "native_kind": "os_package", "pkg_key": "git", "docker_template": None, "default_port": 0},
+    "Cloudflared": {"slug": "cloudflared", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "cloudflared", "docker_template": "cloudflared", "default_port": 0},
+    "PM2": {"slug": "pm2", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "pm2", "docker_template": "pm2", "default_port": 9615},
+    "FFmpeg": {"slug": "ffmpeg", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "ffmpeg", "docker_template": "ffmpeg", "default_port": 0},
+    "Supervisor": {"slug": "supervisor", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "supervisor", "docker_template": "supervisor", "default_port": 9001},
+    "Grafana": {"slug": "grafana", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "os_package", "pkg_key": "grafana", "docker_template": "grafana", "default_port": 3000},
+    "Prometheus": {"slug": "prometheus", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "os_package", "pkg_key": "prometheus", "docker_template": "prometheus", "default_port": 9090},
+    "MinIO": {"slug": "minio", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "os_package", "pkg_key": "minio", "docker_template": "minio", "default_port": 9000},
+    "Gitea": {"slug": "gitea", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "os_package", "pkg_key": "gitea", "docker_template": "gitea", "default_port": 3000},
+    "n8n": {"slug": "n8n", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "os_package", "pkg_key": "n8n", "docker_template": "n8n", "default_port": 5678},
+    "Portainer": {"slug": "portainer", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "docker_only", "docker_template": "portainer", "default_port": 9443, "native_supported": False},
+    "Uptime Kuma": {"slug": "uptime-kuma", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "docker_only", "docker_template": "uptime-kuma", "default_port": 3001, "native_supported": False},
+    "Ghost CMS": {"slug": "ghost", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "docker_only", "docker_template": "ghost", "default_port": 2368, "native_supported": False},
+    "NestJS": {"slug": "nestjs", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["express"], "docker_template": "nestjs", "default_port": 3000},
+    "SvelteKit": {"slug": "svelte", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["vite"], "docker_template": "svelte", "default_port": 5173},
+    "Spring Boot": {"slug": "spring", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "docker_only", "docker_template": "spring", "default_port": 8080, "native_supported": False},
+    "Flutter": {"slug": "flutter", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "flutter", "docker_template": None, "default_port": 8080},
 }
 
 
@@ -258,7 +282,16 @@ def _resolve_spec(app_name: str) -> Dict[str, Any]:
         if k.lower() == app_name.lower() or v["slug"] == app_name.lower():
             return {"name": k, **v}
     slug = app_name.lower().replace(" ", "-").replace(".", "")
-    return {"name": app_name, "slug": slug, "native_kind": "project_dir", "docker_template": slug, "default_port": 8080}
+    return {
+        "name": app_name,
+        "slug": slug,
+        "app_type": "web_app",
+        "multi_instance": True,
+        "website_managed": True,
+        "native_kind": "project_dir",
+        "docker_template": slug,
+        "default_port": 8080,
+    }
 
 
 def _is_dotnet_runtime(runtime: Optional[str]) -> bool:
@@ -1230,6 +1263,88 @@ async def _install_node_dependencies(
     return False
 
 
+_NITRO_MISSING_PATH_RE = re.compile(
+    r"Cannot find (?:module|package)\s+['\"]([^'\"]*\.output[/\\]server[/\\]node_modules[/\\][^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+
+
+def _copy_missing_package_files(src_pkg_dir: str, dst_pkg_dir: str) -> int:
+    """Copy only files missing in dst_pkg_dir from src_pkg_dir (preserving Nitro-patched entrypoints)."""
+    copied = 0
+    if not os.path.isdir(src_pkg_dir) or not os.path.isdir(dst_pkg_dir):
+        return 0
+    for root, dirs, files in os.walk(src_pkg_dir):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git")]
+        rel_root = os.path.relpath(root, src_pkg_dir)
+        target_root = dst_pkg_dir if rel_root == "." else os.path.join(dst_pkg_dir, rel_root)
+        for fname in files:
+            src_f = os.path.join(root, fname)
+            dst_f = os.path.join(target_root, fname)
+            if not os.path.exists(dst_f):
+                try:
+                    os.makedirs(target_root, exist_ok=True)
+                    shutil.copy2(src_f, dst_f)
+                    copied += 1
+                except Exception:
+                    pass
+    return copied
+
+
+def _repair_nitro_server_output(
+    work_dir: str,
+    log_lines: Optional[List[str]] = None,
+    error_output: str = "",
+) -> int:
+    """
+    Auto-heal Nitro/Nuxt `.output/server/node_modules` incomplete @vercel/nft file traces
+    (e.g. Vue 3.5+ `vue/timing.js` imported from `.output/server/node_modules/vue/index.mjs`).
+    Copies only missing files from the project's root `node_modules` without overwriting Nitro bundles.
+    """
+    out_nm = os.path.join(work_dir, ".output", "server", "node_modules")
+    root_nm = os.path.join(work_dir, "node_modules")
+    if not os.path.isdir(out_nm) or not os.path.isdir(root_nm):
+        return 0
+
+    pkgs_to_heal: List[str] = []
+    if error_output:
+        for m in _NITRO_MISSING_PATH_RE.finditer(error_output):
+            raw_path = m.group(1).replace("\\", "/")
+            marker = ".output/server/node_modules/"
+            idx = raw_path.lower().find(marker)
+            if idx == -1:
+                continue
+            rel = raw_path[idx + len(marker) :].lstrip("/")
+            parts = [p for p in rel.split("/") if p]
+            if not parts:
+                continue
+            pkg = f"{parts[0]}/{parts[1]}" if parts[0].startswith("@") and len(parts) >= 2 else parts[0]
+            if pkg not in pkgs_to_heal:
+                pkgs_to_heal.append(pkg)
+    else:
+        # Proactive check for well-known Nitro/NFT partial-trace packages (Vue 3.5+ timing.js, etc.)
+        for candidate in ("vue", "@vue/runtime-core", "@vue/runtime-dom", "@vue/server-renderer", "@vue/shared"):
+            if os.path.isdir(os.path.join(out_nm, candidate)) and os.path.isdir(os.path.join(root_nm, candidate)):
+                pkgs_to_heal.append(candidate)
+
+    total_copied = 0
+    healed_pkgs: List[str] = []
+    for pkg in pkgs_to_heal:
+        src_pkg = os.path.join(root_nm, *pkg.split("/"))
+        dst_pkg = os.path.join(out_nm, *pkg.split("/"))
+        if os.path.isdir(src_pkg) and os.path.isdir(dst_pkg):
+            n = _copy_missing_package_files(src_pkg, dst_pkg)
+            if n > 0:
+                total_copied += n
+                healed_pkgs.append(f"{pkg} (+{n} files)")
+
+    if total_copied > 0 and log_lines is not None:
+        log_lines.append(
+            f"[nitro-fix] Restored missing traced files in .output/server/node_modules from node_modules: {', '.join(healed_pkgs)}"
+        )
+    return total_copied
+
+
 async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_lines: List[str], label: str, timeout: float = 180.0) -> bool:
     """Run a build step and stream stdout/stderr line-by-line into the live build log."""
     if not cmd or not cmd.strip():
@@ -1352,19 +1467,30 @@ def _serialize_project_settings(row: DeployedApp) -> Dict[str, Any]:
     }
 
 
-async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]:
+async def _serialize_app(
+    row: DeployedApp,
+    is_docker_up: bool,
+    website_row: Optional[Website] = None,
+) -> Dict[str, Any]:
     mode = "docker" if (row.compose_content or (row.container_id or "").startswith("docker") or (row.container_id or "").startswith("crosspanel_")) else "native"
     if row.source_url == "native":
         mode = "native"
     elif row.source_url == "docker":
         mode = "docker"
 
+    spec = _resolve_spec(row.template_name)
+    app_type = str(spec.get("app_type") or "web_app")
+    if (row.deploy_method or "") in ("Git push", "Zip upload", "Custom Compose"):
+        app_type = "web_app"
+
     running = row.status == "running"
     app_dir = os.path.join(settings.PROJECTS_DIR, row.name)
+    has_instance_manifest = os.path.isfile(os.path.join(app_dir, ".crosspanel_manifest.json"))
     if row.status != "failed":
         if mode == "native":
-            spec = _resolve_spec(row.template_name)
-            if spec["native_kind"] == "os_package":
+            if has_instance_manifest:
+                running = _read_pid(app_dir) is not None
+            elif spec["native_kind"] == "os_package":
                 info = await PackageManagerService.detect_package(spec["pkg_key"])
                 running = bool(info.get("is_active"))
             else:
@@ -1386,8 +1512,12 @@ async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]
     else:
         status_out = "running" if running else "stopped"
     runtime = row.runtime or _infer_runtime(row.template_name, mode)
-    domain = (row.domain or "").strip() or (f"{row.name}.localhost" if row.name else f"localhost:{row.port or 3000}")
     extra_settings = _parse_settings_json(row)
+    domain = (
+        (website_row.domain if website_row and website_row.domain else "")
+        or (row.domain or "").strip()
+        or (f"{row.name}.localhost" if row.name else f"localhost:{row.port or 3000}")
+    )
     launch_path = str(extra_settings.get("launchPath") or "").strip()
     if not launch_path and os.path.isdir(app_dir):
         try:
@@ -1401,6 +1531,7 @@ async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]
         "id": row.id,
         "name": row.name,
         "template_name": row.template_name,
+        "app_type": app_type,
         "status": status_out,
         "active_task_id": active_task_id,
         "port": row.port or 3000,
@@ -1412,7 +1543,8 @@ async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]
         "domain": domain,
         "launch_path": launch_path,
         "runtime": runtime,
-        "runtime_version": row.runtime_version or ("latest" if mode == "docker" else "20"),
+        "runtime_version": row.runtime_version or ("latest" if mode == "docker" else "latest"),
+        "version": row.runtime_version or "latest",
         "deploy_method": row.deploy_method or "Git push",
         "builds_count": int(row.builds_count or 1),
         "last_commit": row.last_commit or "",
@@ -1420,6 +1552,14 @@ async def _serialize_app(row: DeployedApp, is_docker_up: bool) -> Dict[str, Any]
         "webhook_url": f"/api/deploy/webhook/{row.webhook_token}" if row.webhook_token else "",
         "auto_deploy": bool(row.auto_deploy if row.auto_deploy is not None else True),
         "git_connection_id": row.git_connection_id,
+        "website_id": website_row.id if website_row else None,
+        "website_domain": website_row.domain if website_row else domain,
+        "website_engine": (website_row.engine if website_row else str(extra_settings.get("engine") or "Nginx")),
+        "website_ssl": bool(website_row.ssl) if website_row else bool(extra_settings.get("https", False)),
+        "website_redirect": bool(website_row.redirect) if website_row else bool(extra_settings.get("redirectHttps", False)),
+        "website_websocket": bool(website_row.websocket) if website_row else bool(extra_settings.get("websocket", True)),
+        "website_project_type": website_row.project_type if website_row else "Proxy Project",
+        "website_active": bool(website_row.active) if website_row else (status_out == "running"),
         "settings": _serialize_project_settings(row),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
@@ -1446,11 +1586,17 @@ async def _resolve_git_connection(
     return None
 
 
-async def _sync_website_entry(db: AsyncSession, app_row: DeployedApp, app_dir: str) -> None:
+async def _sync_website_entry(
+    db: AsyncSession,
+    app_row: DeployedApp,
+    app_dir: str,
+    previous_name: Optional[str] = None,
+) -> Optional[Website]:
     domain = (app_row.domain or "").strip().lower()
     if not domain:
-        return
+        return None
     proj_settings = _serialize_project_settings(app_row)
+    extra_meta = _parse_settings_json(app_row)
     work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
     doc_root = work_dir if os.path.isdir(work_dir) else app_dir
     if _is_flutter_runtime(app_row.runtime):
@@ -1476,41 +1622,65 @@ async def _sync_website_entry(db: AsyncSession, app_row: DeployedApp, app_dir: s
     env_enabled = bool(env_text.strip())
 
     is_proxy = app_row.runtime != "Static site" and app_row.runtime != "PHP"
-    target = f"http://127.0.0.1:{app_row.port or 3000}" if is_proxy else ""
-    existing_by_app = (await db.execute(select(Website).where(Website.source_app == app_row.name))).scalar_one_or_none()
-    existing_by_dom = (await db.execute(select(Website).where(Website.domain == domain))).scalar_one_or_none()
+    target = f"http://127.0.0.1:{app_row.port or 3000}"
+    engine_val = str(extra_meta.get("engine") or "").strip()
+    ws_val = extra_meta.get("websocket")
+    is_docker_mode = (
+        (app_row.source_url or "").lower() == "docker"
+        or bool(app_row.compose_content)
+        or (app_row.container_id or "").startswith("crosspanel_")
+    )
+    lookup_names = [n for n in (app_row.name, previous_name) if n]
+    existing_by_app = (
+        (await db.execute(select(Website).where(Website.source_app.in_(lookup_names)))).scalars().first()
+        if lookup_names
+        else None
+    )
+    existing_by_dom = (await db.execute(select(Website).where(Website.domain == domain))).scalars().first()
     site = existing_by_app or existing_by_dom
     if site:
-        site.domain = domain
+        if site.domain != domain:
+            conflict = (await db.execute(select(Website).where(Website.domain == domain, Website.id != site.id))).scalars().first()
+            if not conflict:
+                site.domain = domain
+                site.host = domain
         site.root = doc_root
         site.port = str(app_row.port or 3000)
         site.runtime = app_row.runtime or site.runtime
-        site.target = target or site.target
+        site.target = target
+        site.mode = "Docker" if is_docker_mode else "Native"
+        if engine_val:
+            site.engine = engine_val
+        if ws_val is not None:
+            site.websocket = bool(ws_val)
         site.active = app_row.status == "running"
         site.ssl = bool(proj_settings.get("https", site.ssl))
-        site.redirect = bool(proj_settings.get("redirectHttps", site.redirect))
+        site.redirect = bool(site.ssl and proj_settings.get("redirectHttps", site.redirect))
         site.env_enabled = env_enabled
         site.env_vars = env_text
         site.source_app = app_row.name
     else:
-        db.add(
-            Website(
-                domain=domain,
-                project_type="Proxy Project" if is_proxy else "Website",
-                root=doc_root,
-                runtime=app_row.runtime or "Node.js",
-                engine="Nginx",
-                mode="Docker" if (app_row.container_id or "").startswith("crosspanel_") else "Native",
-                port=str(app_row.port or 3000),
-                target=target,
-                ssl=bool(proj_settings.get("https", False)),
-                redirect=bool(proj_settings.get("redirectHttps", False)),
-                active=(app_row.status == "running"),
-                env_enabled=env_enabled,
-                env_vars=env_text,
-                source_app=app_row.name,
-            )
+        ssl_on = bool(proj_settings.get("https", False))
+        site = Website(
+            domain=domain,
+            project_type="Proxy Project" if is_proxy else "Website",
+            root=doc_root,
+            runtime=app_row.runtime or "Node.js",
+            engine=engine_val or "Nginx",
+            mode="Docker" if is_docker_mode else "Native",
+            port=str(app_row.port or 3000),
+            target=target,
+            host=domain,
+            websocket=True if ws_val is None else bool(ws_val),
+            ssl=ssl_on,
+            redirect=bool(ssl_on and proj_settings.get("redirectHttps", False)),
+            active=(app_row.status == "running"),
+            env_enabled=env_enabled,
+            env_vars=env_text,
+            source_app=app_row.name,
         )
+        db.add(site)
+    return site
 
 
 async def _execute_deployment_build(
@@ -2004,33 +2174,50 @@ async def _execute_deployment_build(
                         run_env = dict(env_map)
                         if fw in ("nextjs", "nuxt", "node"):
                             run_env.setdefault("NODE_ENV", "production")
-                        log_lines.append(f"[start] Launching {start_cmd_str} in {work_dir}")
-                        out_fp = open(runtime_log_path, "wb")
-                        proc = subprocess.Popen(
-                            shell_cmd,
-                            cwd=work_dir,
-                            env=_build_runtime_env(run_env, work_dir=work_dir),
-                            stdout=out_fp,
-                            stderr=out_fp,
-                            start_new_session=True,
-                        )
-                        with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
-                            pf.write(str(proc.pid))
-                        await asyncio.sleep(0.85 if fw in ("nextjs", "nuxt", "django", "fastapi", "laravel", "dotnet") else 0.45)
-                        exit_code = proc.poll()
-                        if exit_code is not None:
+                        if fw in ("nuxt", "node") or os.path.isdir(os.path.join(work_dir, ".output", "server", "node_modules")):
+                            _repair_nitro_server_output(work_dir, log_lines=log_lines)
+
+                        started_ok = False
+                        last_exit_code = None
+                        last_err_tail = ""
+                        for launch_attempt in range(1, 4):
+                            if launch_attempt == 1:
+                                log_lines.append(f"[start] Launching {start_cmd_str} in {work_dir}")
+                            else:
+                                log_lines.append(f"[start] Retrying launch (attempt {launch_attempt}) after Nitro module repair...")
+                            with open(runtime_log_path, "wb") as out_fp:
+                                proc = subprocess.Popen(
+                                    shell_cmd,
+                                    cwd=work_dir,
+                                    env=_build_runtime_env(run_env, work_dir=work_dir),
+                                    stdout=out_fp,
+                                    stderr=out_fp,
+                                    start_new_session=True,
+                                )
+                            with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
+                                pf.write(str(proc.pid))
+                            await asyncio.sleep(0.85 if fw in ("nextjs", "nuxt", "django", "fastapi", "laravel", "dotnet") else 0.45)
+                            exit_code = proc.poll()
+                            if exit_code is None:
+                                log_lines.append(f"[start] Process running PID {proc.pid} on port {port}")
+                                started_ok = True
+                                break
                             _kill_pid(app_dir)
-                            err_tail = ""
+                            last_exit_code = exit_code
+                            last_err_tail = ""
                             try:
-                                err_tail = open(runtime_log_path, "r", encoding="utf-8", errors="replace").read().strip()
+                                last_err_tail = open(runtime_log_path, "r", encoding="utf-8", errors="replace").read().strip()
                             except Exception:
                                 pass
-                            log_lines.append(f"[start] FAILED: Process exited immediately with code {exit_code}.")
-                            if err_tail:
-                                log_lines.extend(err_tail.splitlines()[-20:])
+                            healed = _repair_nitro_server_output(work_dir, log_lines=log_lines, error_output=last_err_tail)
+                            if healed <= 0:
+                                break
+
+                        if not started_ok:
+                            log_lines.append(f"[start] FAILED: Process exited immediately with code {last_exit_code}.")
+                            if last_err_tail:
+                                log_lines.extend(last_err_tail.splitlines()[-20:])
                             build_ok = False
-                        else:
-                            log_lines.append(f"[start] Process running PID {proc.pid} on port {port}")
                 else:
                     log_lines.append("[start] Files staged cleanly (add a Start command in Settings to keep a background daemon running).")
 
@@ -2082,8 +2269,14 @@ async def _detect_app_status(
     spec: Dict[str, Any],
     docker_available: Optional[bool] = None,
     docker_containers: Optional[List[Dict[str, Any]]] = None,
+    deployed_rows: Optional[List[DeployedApp]] = None,
+    website_by_app: Optional[Dict[str, Website]] = None,
 ) -> Dict[str, Any]:
     slug = spec["slug"]
+    app_type = str(spec.get("app_type") or "web_app")
+    multi_version = bool(spec.get("multi_version", app_type == "program"))
+    multi_instance = bool(spec.get("multi_instance", app_type == "web_app"))
+    website_managed = bool(spec.get("website_managed", app_type == "web_app"))
     native_kind = spec["native_kind"]
     native_supported = bool(spec.get("native_supported", native_kind != "docker_only"))
     native_installed = False
@@ -2092,6 +2285,7 @@ async def _detect_app_status(
     install_cmd = ""
     uninstall_cmd = ""
     pkg_manager = native_kind
+    installed_versions: List[Dict[str, Any]] = []
 
     if native_kind == "os_package":
         info = await PackageManagerService.detect_package(spec["pkg_key"])
@@ -2101,6 +2295,7 @@ async def _detect_app_status(
         install_cmd = info.get("install_command") or ""
         uninstall_cmd = info.get("uninstall_command") or ""
         pkg_manager = info.get("manager") or native_kind
+        installed_versions = list(info.get("installed_versions") or [])
     elif native_kind == "db_tool":
         try:
             from app.controllers.database_controller import _detect_tool
@@ -2144,20 +2339,80 @@ async def _detect_app_status(
                         docker_running = True
                     break
 
+    # Aggregate deployed instances for this catalog app (supports multi-instance web apps + multi-version docker programs)
+    instances: List[Dict[str, Any]] = []
+    matching_slugs = {slug.lower(), spec["name"].lower()}
+    if spec.get("docker_template"):
+        matching_slugs.add(str(spec["docker_template"]).lower())
+    for row in (deployed_rows or []):
+        tpl = (row.template_name or "").lower()
+        if tpl not in matching_slugs:
+            continue
+        rmode = "native" if (row.source_url == "native" or (row.container_id or "").startswith("native:")) else "docker"
+        site = (website_by_app or {}).get(row.name)
+        is_up = row.status == "running"
+        if rmode == "native":
+            rdir = os.path.join(settings.PROJECTS_DIR, row.name)
+            if os.path.isfile(os.path.join(rdir, ".crosspanel_manifest.json")):
+                is_up = _read_pid(rdir) is not None
+                native_installed = True
+                if is_up:
+                    native_running = True
+        elif rmode == "docker":
+            docker_installed = True
+            if is_up:
+                docker_running = True
+            d_ver = row.runtime_version or "latest"
+            if app_type == "program":
+                installed_versions.append(
+                    {
+                        "version": d_ver,
+                        "slot": normalize_version_slot(d_ver) or d_ver,
+                        "mode": "docker",
+                        "source": "docker",
+                        "path": row.container_id or row.name,
+                        "instance_name": row.name,
+                        "port": row.port or spec.get("default_port", 0),
+                        "active": is_up,
+                    }
+                )
+        instances.append(
+            {
+                "id": row.id,
+                "name": row.name,
+                "mode": rmode,
+                "port": row.port or spec.get("default_port", 0),
+                "domain": (site.domain if site else None) or row.domain or f"{row.name}.localhost",
+                "version": row.runtime_version or "latest",
+                "status": "running" if is_up else (row.status or "stopped"),
+                "website_id": site.id if site else None,
+                "website_engine": site.engine if site else "Nginx",
+                "website_ssl": bool(site.ssl) if site else False,
+            }
+        )
+
     return {
         "name": spec["name"],
         "slug": slug,
+        "app_type": app_type,
+        "multi_version": multi_version,
+        "multi_instance": multi_instance,
+        "website_managed": website_managed,
+        "default_port": int(spec.get("default_port") or 0),
         "native_kind": native_kind,
         "native_supported": native_supported,
         "native_installed": native_installed,
         "native_running": native_running,
         "native_version": native_version,
+        "installed_versions": installed_versions,
+        "instances_count": len(instances),
+        "instances": instances,
         "docker_installed": docker_installed,
         "docker_running": docker_running,
         "docker_available": docker_available,
         "docker_supported": spec.get("docker_template") is not None,
-        "installed": native_installed or docker_installed,
-        "running": native_running or docker_running,
+        "installed": native_installed or docker_installed or len(instances) > 0,
+        "running": native_running or docker_running or any(i["status"] == "running" for i in instances),
         "install_command": install_cmd,
         "uninstall_command": uninstall_cmd,
         "package_manager": pkg_manager,
@@ -2172,9 +2427,11 @@ async def _install_native_app(
     port: int,
     version: str,
     task_id: Optional[str] = None,
+    env_vars: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     kind = spec["native_kind"]
     slug = spec["slug"]
+    app_type = str(spec.get("app_type") or "web_app")
 
     if kind == "docker_only" or spec.get("native_supported") is False:
         return {
@@ -2183,8 +2440,93 @@ async def _install_native_app(
             "message": f"{spec['name']} runs as a Docker container. Switch Execution Engine to Docker.",
         }
 
-    if kind == "os_package":
+    # Pure system programs / runtimes / daemons install natively via PackageManagerService (supports multi-version!)
+    if kind == "os_package" and app_type == "program":
         return await PackageManagerService.install_package(spec["pkg_key"], version=version, task_id=task_id)
+
+    app_dir = os.path.join(settings.PROJECTS_DIR, instance_name)
+    os.makedirs(app_dir, exist_ok=True)
+    log_file = os.path.join(app_dir, "runtime.log")
+    proc_env = dict(os.environ)
+    if env_vars:
+        proc_env.update({str(k): str(v) for k, v in env_vars.items() if str(k).strip()})
+
+    # Native web tools (Grafana, Prometheus, MinIO, Gitea, n8n) -> ensure binary installed, then run isolated per-instance process on custom port!
+    if kind == "os_package" and app_type == "web_app":
+        pkg_key = spec["pkg_key"]
+        info = await PackageManagerService.detect_package(pkg_key)
+        if not info.get("installed"):
+            inst_res = await PackageManagerService.install_package(pkg_key, version=version, task_id=task_id)
+            if not inst_res.get("success"):
+                return inst_res
+            info = await PackageManagerService.detect_package(pkg_key)
+
+        bin_path = info.get("binary_path") or PackageManagerService.find_binary(
+            (PACKAGE_CATALOG.get(pkg_key) or {}).get("binaries", []),
+            service_key=pkg_key,
+        )
+        data_dir = os.path.join(app_dir, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        start_cmd: List[str] = []
+        extra_env: Dict[str, str] = {"PORT": str(port)}
+        if bin_path:
+            if slug == "n8n":
+                extra_env.update({"N8N_PORT": str(port), "N8N_USER_FOLDER": app_dir, "N8N_HOST": "0.0.0.0"})
+                start_cmd = [bin_path, "start"]
+            elif slug == "gitea":
+                start_cmd = [bin_path, "web", "--port", str(port), "--work-path", app_dir]
+            elif slug == "minio":
+                console_port = 9001 if int(port) == 9000 else int(port) + 1
+                extra_env.setdefault("MINIO_ROOT_USER", "admin")
+                extra_env.setdefault("MINIO_ROOT_PASSWORD", "crosspanel_minio")
+                start_cmd = [bin_path, "server", data_dir, "--address", f":{port}", "--console-address", f":{console_port}"]
+            elif slug == "prometheus":
+                prom_cfg = os.path.join(app_dir, "prometheus.yml")
+                if not os.path.isfile(prom_cfg):
+                    with open(prom_cfg, "w", encoding="utf-8") as pf:
+                        pf.write("global:\n  scrape_interval: 15s\nscrape_configs:\n  - job_name: 'prometheus'\n    static_configs:\n      - targets: ['localhost:9090']\n")
+                start_cmd = [bin_path, f"--config.file={prom_cfg}", f"--web.listen-address=:{port}", f"--storage.tsdb.path={data_dir}"]
+            elif slug == "grafana":
+                ini_path = os.path.join(app_dir, "custom.ini")
+                logs_dir = os.path.join(app_dir, "logs")
+                os.makedirs(logs_dir, exist_ok=True)
+                with open(ini_path, "w", encoding="utf-8") as gf:
+                    gf.write(f"[server]\nhttp_addr = 0.0.0.0\nhttp_port = {port}\n[paths]\ndata = {data_dir}\nlogs = {logs_dir}\n")
+                if os.path.basename(bin_path).startswith("grafana-server"):
+                    start_cmd = [bin_path, "--config", ini_path]
+                else:
+                    start_cmd = [bin_path, "server", "--config", ini_path]
+
+        proc_env.update(extra_env)
+        if env_vars:
+            proc_env.update({str(k): str(v) for k, v in env_vars.items() if str(k).strip()})
+        if start_cmd:
+            with open(os.path.join(app_dir, ".crosspanel_manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "name": spec["name"],
+                        "slug": slug,
+                        "app_type": "web_app",
+                        "version": version,
+                        "port": port,
+                        "start_cmd": start_cmd,
+                        "env": extra_env,
+                    },
+                    f,
+                    indent=2,
+                )
+            _kill_pid(app_dir)
+            TaskQueueManager.append_log(task_id, f"Starting {spec['name']} instance '{instance_name}' on port {port}...")
+            with open(log_file, "ab") as out_fp:
+                proc = subprocess.Popen(start_cmd, cwd=app_dir, env=proc_env, stdout=out_fp, stderr=out_fp, **_detached_popen_kwargs())
+            with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
+                f.write(str(proc.pid))
+        return {
+            "success": True,
+            "requires_terminal": False,
+            "app_dir": app_dir,
+            "message": f"{spec['name']} instance '{instance_name}' started natively on port {port}.",
+        }
 
     if kind == "db_tool":
         from types import SimpleNamespace
@@ -2193,12 +2535,26 @@ async def _install_native_app(
         tool_id = spec.get("tool_id") or slug
         cli_admin = SimpleNamespace(id=0, username="cli", email="cli@localhost", role="superadmin", is_active=True)
         TaskQueueManager.append_log(task_id, f"Installing {spec['name']} natively via database tool installer (port {port})...")
-        return await install_database_tool(tool_id, DbToolActionRequest(mode="native", port=port), _admin=cli_admin)
-
-    app_dir = os.path.join(settings.PROJECTS_DIR, instance_name)
-    os.makedirs(app_dir, exist_ok=True)
-    log_file = os.path.join(app_dir, "runtime.log")
-    proc_env = dict(os.environ)
+        db_res = await install_database_tool(tool_id, DbToolActionRequest(mode="native", port=port), _admin=cli_admin)
+        if not db_res.get("success"):
+            return db_res
+        # Support multiple isolated phpMyAdmin instances pointing to the shared installed web root on distinct ports
+        pma_root = os.path.join(settings.DATA_DIR, "tools", tool_id)
+        if os.path.isdir(pma_root) and instance_name != f"{slug}-native":
+            php_names = ["php.exe", "php"] if os.name == "nt" else ["php", "php.exe"]
+            php_bin = PackageManagerService.find_binary(php_names, service_key="php-fpm") or PackageManagerService.find_binary(php_names)
+            if php_bin:
+                pma_cmd = [php_bin, "-S", f"0.0.0.0:{port}", "-t", pma_root]
+                with open(os.path.join(app_dir, ".crosspanel_manifest.json"), "w", encoding="utf-8") as f:
+                    json.dump({"name": spec["name"], "slug": slug, "app_type": "web_app", "version": version, "port": port, "start_cmd": pma_cmd}, f, indent=2)
+                _kill_pid(app_dir)
+                with open(log_file, "ab") as out_fp:
+                    proc = subprocess.Popen(pma_cmd, cwd=pma_root, env=proc_env, stdout=out_fp, stderr=out_fp, **_detached_popen_kwargs())
+                with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
+                    f.write(str(proc.pid))
+                return {"success": True, "requires_terminal": False, "app_dir": app_dir, "message": f"{spec['name']} instance '{instance_name}' running on port {port}."}
+        db_res.setdefault("app_dir", pma_root if os.path.isdir(pma_root) else app_dir)
+        return db_res
 
     if kind == "python_venv":
         venv_dir = os.path.join(app_dir, ".venv")
@@ -2648,12 +3004,21 @@ async def list_deploy_runtimes(installed_only: bool = Query(True)):
 
 
 @router.get("/catalog")
-async def get_catalog_status():
+async def get_catalog_status(db: AsyncSession = Depends(get_db)):
     import asyncio
     docker_available = await DockerService.is_docker_running()
     containers = await DockerService.list_containers() if docker_available else []
+    deployed_rows = (await db.execute(select(DeployedApp).order_by(DeployedApp.created_at.desc()))).scalars().all()
+    websites = (await db.execute(select(Website))).scalars().all()
+    website_by_app: Dict[str, Website] = {w.source_app: w for w in websites if w.source_app}
     tasks = [
-        _detect_app_status({"name": app_name, **spec}, docker_available=docker_available, docker_containers=containers)
+        _detect_app_status(
+            {"name": app_name, **spec},
+            docker_available=docker_available,
+            docker_containers=containers,
+            deployed_rows=deployed_rows,
+            website_by_app=website_by_app,
+        )
         for app_name, spec in APP_CATALOG_SPECS.items()
     ]
     return list(await asyncio.gather(*tasks))
@@ -2663,8 +3028,15 @@ async def get_catalog_status():
 async def list_deployed_apps(db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(DeployedApp).order_by(DeployedApp.created_at.desc()))
     apps = result.scalars().all()
+    websites = (await db.execute(select(Website))).scalars().all()
+    website_by_app: Dict[str, Website] = {w.source_app: w for w in websites if w.source_app}
+    website_by_dom: Dict[str, Website] = {w.domain.lower(): w for w in websites if w.domain}
     is_docker = await DockerService.is_docker_running()
-    return [await _serialize_app(a, is_docker) for a in apps]
+    out = []
+    for a in apps:
+        w = website_by_app.get(a.name) or (website_by_dom.get((a.domain or "").strip().lower()) if a.domain else None)
+        out.append(await _serialize_app(a, is_docker, website_row=w))
+    return out
 
 
 @router.get("/history")
@@ -2702,15 +3074,67 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
     if mode not in ("native", "docker"):
         raise HTTPException(status_code=400, detail="Mode must be 'native' or 'docker'")
 
-    port = req.port or spec["default_port"]
+    app_type = str(spec.get("app_type") or "web_app")
     slug = spec["slug"]
-    instance_name = req.instance_name or f"{slug}-{'native' if mode == 'native' else 'docker'}"
-    task_id = TaskQueueManager.create_task(f"Install app {spec['name']} ({mode})", category="install")
-    TaskQueueManager.append_log(task_id, f"Installing {spec['name']} on port {port} ({mode} mode)...")
+    req_version = (req.version or "latest").strip() or "latest"
+    ver_slot = normalize_version_slot(req_version)
+    existing_all = (await db.execute(select(DeployedApp))).scalars().all()
+    existing_names = {a.name.lower() for a in existing_all}
+    used_ports = {int(a.port) for a in existing_all if a.port}
+
+    # Resolve instance_name cleanly (multi-instance web apps + multi-version docker programs!)
+    if req.instance_name and req.instance_name.strip():
+        instance_name = _sanitize_project_name(req.instance_name)
+    elif app_type == "program" and mode == "docker" and ver_slot:
+        ver_slug = re.sub(r"[^a-zA-Z0-9]+", "-", ver_slot).strip("-")
+        base_ver_name = f"{slug}-v{ver_slug}-docker"
+        instance_name = base_ver_name
+    else:
+        default_name = f"{slug}-{'native' if mode == 'native' else 'docker'}"
+        if app_type == "web_app" and req.create_new and default_name.lower() in existing_names:
+            idx = 2
+            while f"{slug}-{idx}".lower() in existing_names:
+                idx += 1
+            instance_name = f"{slug}-{idx}"
+        else:
+            instance_name = default_name
+
+    # Resolve port cleanly: auto-pick free port when creating an additional instance without explicit port
+    base_port = int(req.port) if req.port else int(spec.get("default_port") or 8080)
+    if req.port:
+        port = int(req.port)
+        # If creating a brand-new web_app instance on an explicitly occupied port, warn clearly
+        if app_type == "web_app" and instance_name.lower() not in existing_names and port > 0:
+            pcheck = _inspect_port(port)
+            if not pcheck["available"]:
+                raise HTTPException(status_code=409, detail=pcheck["hint"])
+    else:
+        port = base_port
+        if port > 0 and (app_type == "web_app" or mode == "docker"):
+            if instance_name.lower() not in existing_names and (port in used_ports or _is_port_busy(port)):
+                cand = max(port + 1, 8081) if port < 1024 else port + 1
+                while cand in used_ports or _is_port_busy(cand):
+                    cand += 1
+                port = cand
+
+    clean_domain = (req.domain or "").strip().lower()
+    if app_type == "web_app" and not clean_domain:
+        dom_slug = re.sub(r"[^a-z0-9-]+", "-", instance_name.lower().replace("_", "-")).strip("-") or slug
+        clean_domain = f"{dom_slug}.localhost"
+
+    task_id = TaskQueueManager.create_task(f"Install {spec['name']} ({req_version} · {mode})", category="install")
+    TaskQueueManager.append_log(task_id, f"Installing {spec['name']} [{instance_name}] v{req_version} on port {port} ({mode} mode)...")
 
     if mode == "native":
         try:
-            res = await _install_native_app(spec, instance_name, port, req.version or "latest", task_id=task_id)
+            res = await _install_native_app(
+                spec,
+                instance_name,
+                port,
+                req_version,
+                task_id=task_id,
+                env_vars=req.env_vars,
+            )
         except Exception as exc:
             TaskQueueManager.append_log(task_id, f"[ERROR] {exc}")
             TaskQueueManager.complete_task(task_id, success=False, message=str(exc))
@@ -2736,10 +3160,16 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
             TaskQueueManager.complete_task(task_id, success=False, message=msg)
             return {"success": False, "task_id": task_id, "app_name": spec["name"], "mode": mode, "requires_terminal": False, "message": msg}
         if tmpl in DockerService.TEMPLATES:
-            res = await DockerService.deploy_template(instance_name, tmpl, port)
+            res = await DockerService.deploy_template(
+                instance_name,
+                tmpl,
+                port,
+                env_vars=req.env_vars,
+                version=req_version,
+            )
             compose_yaml = res.get("compose_yaml", "")
         else:
-            res = await DockerService.install_service_container(tmpl, req.version or "latest", task_id=task_id)
+            res = await DockerService.install_service_container(tmpl, req_version, task_id=task_id)
             compose_yaml = ""
         if not res.get("success"):
             TaskQueueManager.complete_task(task_id, success=False, message=res.get("message") or "Docker installation failed.")
@@ -2755,6 +3185,15 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
             }
         container_id = res.get("container_name") or f"crosspanel_{instance_name}"
 
+    extra_json = json.dumps(
+        {
+            "engine": req.engine or "Nginx",
+            "https": bool(req.ssl),
+            "redirectHttps": bool(req.ssl and req.redirect_https),
+            "websocket": True,
+        }
+    )
+
     existing = (await db.execute(select(DeployedApp).where(DeployedApp.name == instance_name))).scalar_one_or_none()
     if existing:
         existing.status = "running"
@@ -2762,6 +3201,12 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
         existing.container_id = container_id
         existing.source_url = mode
         existing.compose_content = compose_yaml
+        existing.runtime_version = req_version
+        if clean_domain:
+            existing.domain = clean_domain
+        if req.env_vars:
+            existing.env_vars = json.dumps(req.env_vars)
+        existing.settings_json = extra_json
         app_row = existing
     else:
         app_row = DeployedApp(
@@ -2772,40 +3217,78 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
             container_id=container_id,
             source_url=mode,
             compose_content=compose_yaml,
+            domain=clean_domain,
             runtime=_infer_runtime(slug, mode),
+            runtime_version=req_version,
             deploy_method="One-Click",
+            env_vars=json.dumps(req.env_vars or {}),
+            settings_json=extra_json,
             webhook_token=f"cpdep_{secrets.token_hex(12)}",
         )
         db.add(app_row)
     await db.commit()
     await db.refresh(app_row)
 
-    from app.controllers.website_controller import ensure_website_for_app
-    website_row = await ensure_website_for_app(
-        db=db,
-        app_name=instance_name,
-        slug=slug,
-        mode=mode,
-        port=port,
-        app_dir=res.get("app_dir"),
-        active=True,
+    should_create_website = (
+        bool(req.create_website)
+        if req.create_website is not None
+        else (app_type == "web_app")
     )
-    if website_row:
-        TaskQueueManager.append_log(task_id, f"Auto-registered website: {website_row.domain} (port {port})")
+    website_row = None
+    if should_create_website:
+        from app.controllers.website_controller import ensure_website_for_app
 
+        website_row = await ensure_website_for_app(
+            db=db,
+            app_name=instance_name,
+            slug=slug,
+            mode=mode,
+            port=port,
+            app_dir=res.get("app_dir"),
+            active=True,
+            domain=clean_domain or None,
+            engine=req.engine or "Nginx",
+            ssl=bool(req.ssl),
+            redirect=bool(req.redirect_https),
+            force=True,
+        )
+        if website_row:
+            app_row.domain = website_row.domain
+            await db.commit()
+            await db.refresh(app_row)
+            TaskQueueManager.append_log(task_id, f"Registered website: {website_row.domain} -> port {port} ({website_row.engine})")
+
+    emit_sync_event("deployment", "installed", project_name=app_row.name, domain=app_row.domain or "")
     TaskQueueManager.complete_task(task_id, success=True, message=res.get("message") or f"{spec['name']} installed ({mode}).")
 
     return {
         "success": True,
         "task_id": task_id,
         "app_name": spec["name"],
+        "app_type": app_type,
+        "instance_name": instance_name,
+        "version": req_version,
+        "port": port,
         "mode": mode,
         "requires_terminal": False,
         "website_created": website_row is not None,
+        "website_id": website_row.id if website_row else None,
         "website_domain": website_row.domain if website_row else None,
+        "installed_versions": res.get("installed_versions"),
         "message": res.get("message") or f"{spec['name']} installed cleanly ({mode}).",
-        "app": await _serialize_app(app_row, await DockerService.is_docker_running()),
+        "app": await _serialize_app(app_row, await DockerService.is_docker_running(), website_row=website_row),
     }
+
+
+@router.post("/programs/default-version")
+async def set_program_default_version(req: SetDefaultVersionRequest):
+    spec = _resolve_spec(req.app_name)
+    if spec.get("native_kind") != "os_package" or not spec.get("pkg_key"):
+        raise HTTPException(status_code=400, detail=f"{spec['name']} does not use a native multi-version runtime.")
+    res = await PackageManagerService.set_default_version(spec["pkg_key"], req.version)
+    if not res.get("success"):
+        raise HTTPException(status_code=400, detail=res.get("message") or "Unable to switch version.")
+    return res
 
 
 @router.post("/uninstall")
@@ -2814,27 +3297,45 @@ async def uninstall_catalog_app(req: CatalogUninstallRequest, db: AsyncSession =
     slug = spec["slug"]
     mode = (req.mode or "native").lower()
 
+    # If uninstalling a specific named instance (web app or versioned docker container)
+    if req.instance_name and req.instance_name.strip():
+        target_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == req.instance_name.strip()))).scalar_one_or_none()
+        if target_row:
+            return await delete_app(target_row.id, db)
+
     if mode == "docker":
-        instance_name = f"{slug}-docker"
-        res = await DockerService.delete_compose_project(instance_name)
-        if spec.get("docker_template"):
-            await DockerService.uninstall_service_container(spec["docker_template"])
-            await DockerService.uninstall_service_container(slug)
-        for cand_name in (instance_name, slug):
+        ver_slot = normalize_version_slot(req.version)
+        candidates = [f"{slug}-docker", slug]
+        if ver_slot:
+            ver_slug = re.sub(r"[^a-zA-Z0-9]+", "-", ver_slot).strip("-")
+            candidates.insert(0, f"{slug}-v{ver_slug}-docker")
+        removed_any = False
+        last_msg = ""
+        for cand_name in candidates:
             row = (await db.execute(select(DeployedApp).where(DeployedApp.name == cand_name))).scalar_one_or_none()
             if row:
-                await db.delete(row)
-        await db.commit()
-        return {"success": bool(res.get("success", True)), "mode": "docker", "requires_terminal": False, "message": res.get("message")}
+                del_res = await delete_app(row.id, db)
+                last_msg = del_res.get("message", "")
+                removed_any = True
+                if ver_slot:
+                    break
+        if not removed_any:
+            res = await DockerService.delete_compose_project(candidates[0])
+            if spec.get("docker_template") and not ver_slot:
+                await DockerService.uninstall_service_container(spec["docker_template"])
+                await DockerService.uninstall_service_container(slug)
+            last_msg = res.get("message") or f"Removed Docker {spec['name']}."
+        return {"success": True, "mode": "docker", "requires_terminal": False, "message": last_msg}
 
     instance_name = f"{slug}-native"
     app_dir = os.path.join(settings.PROJECTS_DIR, instance_name)
-    _kill_pid(app_dir)
-    if os.path.isdir(app_dir):
-        shutil.rmtree(app_dir, ignore_errors=True)
+    if not req.version:
+        _kill_pid(app_dir)
+        if os.path.isdir(app_dir):
+            shutil.rmtree(app_dir, ignore_errors=True)
 
     if spec["native_kind"] == "os_package":
-        res = await PackageManagerService.uninstall_package(spec["pkg_key"])
+        res = await PackageManagerService.uninstall_package(spec["pkg_key"], version=req.version)
     elif spec["native_kind"] == "db_tool":
         from types import SimpleNamespace
         from app.controllers.database_controller import DbToolActionRequest, uninstall_database_tool
@@ -2844,9 +3345,12 @@ async def uninstall_catalog_app(req: CatalogUninstallRequest, db: AsyncSession =
     else:
         res = {"success": True, "requires_terminal": False, "message": f"{spec['name']} native installation removed from {app_dir}."}
 
-    if res.get("success"):
+    if res.get("success") and not res.get("installed", False):
         row = (await db.execute(select(DeployedApp).where(DeployedApp.name == instance_name))).scalar_one_or_none()
         if row:
+            synced_sites = (await db.execute(select(Website).where(Website.source_app == row.name))).scalars().all()
+            for site in synced_sites:
+                await db.delete(site)
             await db.delete(row)
             await db.commit()
 
@@ -2856,6 +3360,7 @@ async def uninstall_catalog_app(req: CatalogUninstallRequest, db: AsyncSession =
         "requires_terminal": bool(res.get("requires_terminal", False)),
         "command": res.get("command") or "",
         "output": res.get("output") or "",
+        "installed_versions": res.get("installed_versions"),
         "message": res.get("message") or "",
     }
 
@@ -3413,8 +3918,20 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
     if not app_row:
         raise HTTPException(status_code=404, detail="Project not found")
 
+    old_name = app_row.name
+    old_port = int(app_row.port or 0)
+    mode = "native" if app_row.source_url == "native" or (app_row.container_id or "").startswith("native:") else "docker"
+
+    if req.port is not None and int(req.port) != old_port and int(req.port) > 0:
+        pcheck = _inspect_port(int(req.port))
+        if not pcheck["available"]:
+            raise HTTPException(status_code=409, detail=pcheck["hint"])
+
     if req.name is not None and req.name.strip() and req.name.strip() != app_row.name:
         new_name = _sanitize_project_name(req.name)
+        dup_name = (await db.execute(select(DeployedApp).where(DeployedApp.name == new_name, DeployedApp.id != app_id))).scalar_one_or_none()
+        if dup_name:
+            raise HTTPException(status_code=400, detail=f"An application named '{new_name}' already exists.")
         old_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
         new_dir = os.path.join(settings.PROJECTS_DIR, new_name)
         if os.path.isdir(old_dir) and not os.path.exists(new_dir):
@@ -3423,7 +3940,7 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
         app_row.name = new_name
 
     if req.domain is not None:
-        app_row.domain = req.domain.strip()
+        app_row.domain = req.domain.strip().lower()
     if req.repo is not None:
         app_row.source_url = req.repo.strip()
     if req.branch is not None:
@@ -3444,11 +3961,13 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
         app_row.output_directory = req.outputDirectory.strip() or "./"
     if req.autoDeploy is not None:
         app_row.auto_deploy = bool(req.autoDeploy)
-    if req.port is not None:
+    port_changed = False
+    if req.port is not None and int(req.port) > 0:
+        port_changed = int(req.port) != old_port
         app_row.port = int(req.port)
 
     extra = _parse_settings_json(app_row)
-    for k in ("https", "redirectHttps", "cpu", "memory", "instances", "healthPath", "restart"):
+    for k in ("https", "redirectHttps", "engine", "websocket", "cpu", "memory", "instances", "healthPath", "restart"):
         val = getattr(req, k)
         if val is not None:
             extra[k] = val
@@ -3465,17 +3984,74 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
     os.makedirs(app_dir, exist_ok=True)
     work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
     os.makedirs(work_dir, exist_ok=True)
+
+    # Rewrite manifest/compose port bindings whenever port changes so restarts bind the new port
+    new_port = int(app_row.port or 3000)
+    if port_changed and old_port > 0:
+        if mode == "native":
+            manifest_path = os.path.join(app_dir, ".crosspanel_manifest.json")
+            if os.path.isfile(manifest_path):
+                try:
+                    m_data = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+                    m_data["port"] = new_port
+                    if isinstance(m_data.get("start_cmd"), list):
+                        m_data["start_cmd"] = [
+                            str(tok).replace(f":{old_port}", f":{new_port}") if f":{old_port}" in str(tok) else (str(new_port) if str(tok) == str(old_port) else tok)
+                            for tok in m_data["start_cmd"]
+                        ]
+                    if isinstance(m_data.get("env"), dict):
+                        for ek in ("PORT", "N8N_PORT"):
+                            if ek in m_data["env"]:
+                                m_data["env"][ek] = str(new_port)
+                    with open(manifest_path, "w", encoding="utf-8") as mf:
+                        json.dump(m_data, mf, indent=2)
+                except Exception:
+                    pass
+            # Also update scaffold files if generated by CrossPanel one-click
+            for fname in ("server.js", "app.py", "custom.ini"):
+                fpath = os.path.join(app_dir, fname)
+                if os.path.isfile(fpath):
+                    try:
+                        txt = open(fpath, "r", encoding="utf-8", errors="replace").read()
+                        updated_txt = txt.replace(f"listen({old_port}", f"listen({new_port}").replace(f"port={old_port}", f"port={new_port}").replace(f"http_port = {old_port}", f"http_port = {new_port}")
+                        if updated_txt != txt:
+                            with open(fpath, "w", encoding="utf-8") as ff:
+                                ff.write(updated_txt)
+                    except Exception:
+                        pass
+        else:
+            upd = await DockerService.update_compose_port(
+                app_row.name,
+                old_port,
+                new_port,
+                restart=(app_row.status == "running" or bool(req.restartNow)),
+            )
+            if upd.get("compose_yaml"):
+                app_row.compose_content = upd["compose_yaml"]
+
     _sync_env_file(app_dir, work_dir, _parse_env_dict(app_row))
-    await _sync_website_entry(db, app_row, app_dir)
+    site_row = await _sync_website_entry(db, app_row, app_dir, previous_name=old_name)
     await db.commit()
     await db.refresh(app_row)
+    if site_row:
+        await db.refresh(site_row)
+
+    if mode == "native" and (port_changed or bool(req.restartNow)) and app_row.status == "running":
+        try:
+            await control_app(app_id, "restart", db)
+            await db.refresh(app_row)
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
     emit_sync_event("deployment", "settings_updated", project_name=app_row.name, domain=app_row.domain or "")
 
     is_docker = await DockerService.is_docker_running()
     return {
         "success": True,
-        "message": f"Saved settings & environment for {app_row.name}.",
-        "app": await _serialize_app(app_row, is_docker),
+        "message": f"Saved settings & website configuration for {app_row.name}.",
+        "app": await _serialize_app(app_row, is_docker, website_row=site_row),
         "settings": _serialize_project_settings(app_row),
     }
 
@@ -3551,7 +4127,8 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
 
     if mode == "native":
         spec = _resolve_spec(app_row.template_name)
-        if spec["native_kind"] == "os_package":
+        manifest_file = os.path.join(app_dir, ".crosspanel_manifest.json")
+        if spec["native_kind"] == "os_package" and not os.path.isfile(manifest_file):
             ctrl = await PackageManagerService.control_service(spec["pkg_key"], action)
             if not ctrl.get("success"):
                 return ctrl
@@ -3595,6 +4172,9 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                 cmd: Any = []
                 if os.path.isfile(manifest):
                     meta = json.loads(open(manifest, "r", encoding="utf-8").read())
+                    if isinstance(meta.get("env"), dict):
+                        for mk, mv in meta["env"].items():
+                            env_map.setdefault(str(mk), str(mv))
                     if int(meta.get("port") or 0) == p and (not app_row.start_command or meta.get("start_command_str") == app_row.start_command):
                         cmd = meta.get("start_cmd") or []
                 if not cmd:
@@ -3625,24 +4205,37 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                             )
                 if cmd:
                     runtime_log = os.path.join(app_dir, "runtime.log")
-                    with open(runtime_log, "wb") as out_fp:
-                        proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map, work_dir=work_dir), stdout=out_fp, stderr=out_fp, **_detached_popen_kwargs())
-                    with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
-                        f.write(str(proc.pid))
-                    await asyncio.sleep(0.7)
-                    exit_code = proc.poll()
-                    if exit_code is not None:
+                    if os.path.isdir(os.path.join(work_dir, ".output", "server", "node_modules")):
+                        _repair_nitro_server_output(work_dir)
+                    started_ok = False
+                    last_exit_code = None
+                    last_err_full = ""
+                    for _attempt in range(3):
+                        with open(runtime_log, "wb") as out_fp:
+                            proc = subprocess.Popen(cmd, cwd=work_dir, env=_build_runtime_env(env_map, work_dir=work_dir), stdout=out_fp, stderr=out_fp, **_detached_popen_kwargs())
+                        with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as f:
+                            f.write(str(proc.pid))
+                        await asyncio.sleep(0.75)
+                        exit_code = proc.poll()
+                        if exit_code is None:
+                            started_ok = True
+                            break
                         _kill_pid(app_dir)
-                        err_tail = ""
+                        last_exit_code = exit_code
+                        last_err_full = ""
                         try:
-                            err_tail = open(runtime_log, "r", encoding="utf-8", errors="replace").read().strip().splitlines()[-1]
+                            last_err_full = open(runtime_log, "r", encoding="utf-8", errors="replace").read().strip()
                         except Exception:
                             pass
+                        if _repair_nitro_server_output(work_dir, error_output=last_err_full) <= 0:
+                            break
+                    if not started_ok:
+                        err_tail = last_err_full.splitlines()[-1] if last_err_full else ""
                         app_row.status = "failed"
                         await db.commit()
                         raise HTTPException(
                             status_code=500,
-                            detail=f"Process exited immediately (code {exit_code}): {err_tail or 'Check Logs for details.'}",
+                            detail=f"Process exited immediately (code {last_exit_code}): {err_tail or 'Check Logs for details.'}",
                         )
         app_row.status = "stopped" if action == "stop" else "running"
         await _sync_website_entry(db, app_row, app_dir)

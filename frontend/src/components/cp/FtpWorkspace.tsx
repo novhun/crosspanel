@@ -36,6 +36,7 @@ import type {
   FtpTargetConfig,
 } from "@/types/ftp.types";
 import { XTermTerminal } from "./XTermTerminal";
+import { confirmAction } from "./ConfirmActionDialog";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -194,6 +195,32 @@ export function FtpWorkspace() {
     pkg: FtpPackageInfo,
     action: "install" | "uninstall" | "start" | "stop" | "restart"
   ) {
+    if (action !== "uninstall") {
+      const confirmed = await confirmAction({
+        title:
+          action === "stop"
+            ? `Stop ${pkg.display_name}?`
+            : action === "restart"
+            ? `Restart ${pkg.display_name}?`
+            : action === "install"
+            ? `Install ${pkg.display_name}?`
+            : `Start ${pkg.display_name}?`,
+        description: `Confirm executing "${action}" on system file transfer service "${pkg.display_name}".`,
+        target: pkg.display_name,
+        category: "FTP / SFTP Service Control",
+        impact:
+          action === "stop"
+            ? "Active FTP/SFTP client connections and file transfers will immediately disconnect."
+            : action === "restart"
+            ? "Active transfer sessions will briefly drop while the daemon restarts."
+            : action === "install"
+            ? "The package will be installed via your host operating system package manager."
+            : "The daemon will start accepting FTP/SFTP connections on its configured port.",
+        tone: action === "stop" ? "danger" : action === "restart" ? "warning" : "info",
+        confirmLabel: `Yes, ${action[0]!.toUpperCase()}${action.slice(1)}`,
+      });
+      if (!confirmed) return;
+    }
     setPkgBusy(pkg.name);
     try {
       const res = await ftpApi.managePackage(pkg.name, action);
@@ -421,8 +448,19 @@ export function FtpWorkspace() {
                     type="button"
                     aria-label={`Delete profile ${conn.name}`}
                     onClick={async () => {
+                      const confirmed = await confirmAction({
+                        title: `Delete Saved Profile "${conn.name}"?`,
+                        description: `Confirm permanently deleting saved ${conn.protocol.toUpperCase()} connection profile "${conn.name}" (${conn.host}:${conn.port}).`,
+                        target: `${conn.name} (${conn.protocol.toUpperCase()}://${conn.host}:${conn.port})`,
+                        category: "Connection Profile Removal",
+                        impact: "Saved host credentials for this remote FTP/SFTP profile will be removed from CrossPanel.",
+                        tone: "danger",
+                        confirmLabel: "Yes, Delete Profile",
+                      });
+                      if (!confirmed) return;
                       await ftpApi.deleteConnection(conn.id);
                       if (selectedConnId === conn.id) setSelectedConnId(undefined);
+                      toast.success(`Deleted FTP connection profile "${conn.name}".`);
                       refreshConnections();
                     }}
                     className="ml-1 text-muted-foreground hover:text-destructive"
@@ -802,6 +840,16 @@ export function FtpWorkspace() {
                     variant="destructive"
                     disabled={serverBusy}
                     onClick={async () => {
+                      const confirmed = await confirmAction({
+                        title: "Stop CrossPanel Local FTP Server?",
+                        description: `Confirm shutting down the local FTP server currently listening on port ${serverStatus.port}.`,
+                        target: `Local FTP :${serverStatus.port}`,
+                        category: "FTP Server Control",
+                        impact: "All active FTP sessions and transfers connected to this local server will terminate immediately.",
+                        tone: "danger",
+                        confirmLabel: "Yes, Stop FTP Server",
+                      });
+                      if (!confirmed) return;
                       setServerBusy(true);
                       try {
                         const res = await ftpApi.stopServer();
@@ -822,11 +870,21 @@ export function FtpWorkspace() {
                     size="sm"
                     disabled={serverBusy}
                     onClick={async () => {
+                      const confirmed = await confirmAction({
+                        title: `Start Local FTP Server on Port ${serverPort}?`,
+                        description: `Confirm starting CrossPanel's built-in local FTP server listening on port ${serverPort}.`,
+                        target: `Local FTP :${serverPort}`,
+                        category: "FTP Server Control",
+                        impact: "Enabled FTP user accounts will be able to connect and read/write files inside their jailed home directories.",
+                        tone: "info",
+                        confirmLabel: "Yes, Start FTP Server",
+                      });
+                      if (!confirmed) return;
                       setServerBusy(true);
                       try {
                         const res = await ftpApi.startServer(serverPort);
                         setServerStatus(res);
-                        toast.success(`FTP server listening on port ${res.port}`);
+                        toast.success(`FTP server listening on port ${res.port}.`);
                       } catch (err) {
                         toast.error(getErrorMessage(err, "Failed to start FTP server."));
                       } finally {
@@ -934,8 +992,21 @@ export function FtpWorkspace() {
                           aria-label={`Toggle ${acc.username}`}
                           checked={acc.enabled}
                           onCheckedChange={async (checked) => {
+                            const confirmed = await confirmAction({
+                              title: `${checked ? "Enable" : "Disable"} FTP Account "${acc.username}"?`,
+                              description: `Confirm ${checked ? "enabling" : "suspending"} FTP login credentials for "${acc.username}".`,
+                              target: `${acc.username} (${acc.home_dir})`,
+                              category: "FTP Access Control",
+                              impact: checked
+                                ? "This FTP account will be permitted to authenticate and access its configured directory."
+                                : "This FTP account will be blocked from signing into the local FTP server.",
+                              tone: checked ? "info" : "warning",
+                              confirmLabel: checked ? "Yes, Enable User" : "Yes, Disable User",
+                            });
+                            if (!confirmed) return;
                             try {
                               await ftpApi.updateAccount(acc.id, { enabled: checked });
+                              toast.success(`FTP user "${acc.username}" ${checked ? "enabled" : "disabled"}.`);
                               await refreshServerAndAccounts();
                             } catch (err) {
                               toast.error(getErrorMessage(err, "Failed to update account."));
@@ -951,9 +1022,19 @@ export function FtpWorkspace() {
                           className="text-destructive"
                           title="Delete user"
                           onClick={async () => {
+                            const confirmed = await confirmAction({
+                              title: `Delete FTP Account "${acc.username}"?`,
+                              description: `Confirm permanently deleting FTP user account "${acc.username}".`,
+                              target: `${acc.username} (${acc.home_dir})`,
+                              category: "FTP Account Deletion",
+                              impact: "FTP login access for this user will be permanently revoked. Files inside their home directory on disk will remain untouched.",
+                              tone: "danger",
+                              confirmLabel: "Yes, Delete FTP User",
+                            });
+                            if (!confirmed) return;
                             try {
                               await ftpApi.deleteAccount(acc.id);
-                              toast.success(`Deleted FTP user ${acc.username}`);
+                              toast.success(`Deleted FTP user "${acc.username}".`);
                               await refreshServerAndAccounts();
                             } catch (err) {
                               toast.error(getErrorMessage(err, "Failed to delete account."));

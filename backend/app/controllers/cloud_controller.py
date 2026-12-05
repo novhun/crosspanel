@@ -408,6 +408,16 @@ class LocalFeatureControlRequest(BaseModel):
     conn_id: Optional[int] = None
 
 
+class RemoteCrossPanelLoginRequest(BaseModel):
+    base_url: str
+    username: str
+    password: str
+    otp_code: Optional[str] = None
+    conn_id: Optional[int] = None
+    name: Optional[str] = None
+    region: Optional[str] = None
+
+
 def _normalize_token(token: str) -> str:
     cleaned = re.sub(r"[\r\n\t]+", "", (token or "").strip()).strip("\"'“”‘’")
     # Remove any accidental duplicate 'Bearer ' prefix when pasted
@@ -443,7 +453,15 @@ def _extract_api_error(res: Dict[str, Any], prefix: str = "") -> str:
     data = res.get("data")
     detail = ""
     if isinstance(data, dict):
-        if isinstance(data.get("message"), str) and data["message"].strip():
+        if isinstance(data.get("detail"), str) and data["detail"].strip():
+            detail = data["detail"].strip()
+        elif isinstance(data.get("detail"), list) and data["detail"]:
+            first = data["detail"][0]
+            if isinstance(first, dict):
+                detail = str(first.get("msg") or first.get("detail") or first)
+            else:
+                detail = str(first)
+        elif isinstance(data.get("message"), str) and data["message"].strip():
             detail = data["message"].strip()
         elif isinstance(data.get("error"), str) and data["error"].strip():
             detail = data["error"].strip()
@@ -563,11 +581,17 @@ def _build_headers(conn: CloudConnection, extra: Optional[Dict[str, str]] = None
         else:
             headers[header_name] = token
 
+        if prov == "crosspanel" and token.startswith("cp_"):
+            headers["X-API-Key"] = token
+
     if prov == "cloudflare" and header_name.lower() == "x-auth-key" and meta.get("auth_email"):
         headers["X-Auth-Email"] = str(meta["auth_email"]).strip()
 
     if extra:
-        headers.update(extra)
+        for ek, ev in extra.items():
+            for existing_k in [k for k in headers if k.lower() == ek.lower()]:
+                del headers[existing_k]
+            headers[ek] = ev
     return headers
 
 
@@ -1201,13 +1225,19 @@ async def create_cloud_connection(
     auth_header = payload.auth_header.strip() or "Authorization"
     if prov == "cloudflare" and auth_header.lower() == "authorization" and auth_type == "api_key":
         auth_type = "bearer"
+    cleaned_token = _normalize_token(payload.api_token)
+    if prov == "crosspanel" and cleaned_token.lower().startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=400,
+            detail="API Token looks like a URL instead of a token. Use 'Sign in to Remote Node' or paste a CrossPanel JWT Bearer token or cp_live_ API key.",
+        )
     row = CloudConnection(
         name=payload.name.strip() or prov.upper(),
         provider=prov,
         base_url=base_url,
         auth_type=auth_type,
         auth_header=auth_header,
-        api_token=_normalize_token(payload.api_token),
+        api_token=cleaned_token,
         region=payload.region.strip(),
         status="pending",
         meta_json=json.dumps(payload.meta or {}),
@@ -1246,7 +1276,13 @@ async def update_cloud_connection(
     if (row.provider or "").lower() == "cloudflare" and (row.auth_header or "Authorization").lower() == "authorization" and row.auth_type == "api_key":
         row.auth_type = "bearer"
     if payload.api_token is not None and payload.api_token.strip():
-        row.api_token = _normalize_token(payload.api_token)
+        cleaned_token = _normalize_token(payload.api_token)
+        if (row.provider or "").lower() == "crosspanel" and cleaned_token.lower().startswith(("http://", "https://")):
+            raise HTTPException(
+                status_code=400,
+                detail="API Token looks like a URL instead of a token. Use 'Sign in to Remote Node' or paste a CrossPanel JWT Bearer token or cp_live_ API key.",
+            )
+        row.api_token = cleaned_token
         row.status = "pending"
         row.last_message = ""
     if payload.region is not None:
@@ -1276,6 +1312,94 @@ async def delete_cloud_connection(
     await db.delete(row)
     await db.commit()
     return {"success": True, "id": conn_id}
+
+
+@router.post("/crosspanel/login")
+async def login_remote_crosspanel(
+    payload: RemoteCrossPanelLoginRequest,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Authenticate against a remote CrossPanel node and obtain a JWT Bearer token."""
+    username = (payload.username or "").strip()
+    password = payload.password or ""
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="Remote CrossPanel username and password are required.")
+
+    base_url = _validate_base_url(payload.base_url, "crosspanel")
+    login_url = f"{base_url}/auth/login"
+    body: Dict[str, Any] = {"username": username, "password": password}
+    if payload.otp_code and payload.otp_code.strip():
+        body["otp_code"] = payload.otp_code.strip()
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            resp = await client.post(
+                login_url,
+                headers={"Accept": "application/json", "User-Agent": "CrossPanel/2.0"},
+                json=body,
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not reach remote CrossPanel at {login_url}: {exc}")
+
+    try:
+        data = resp.json()
+    except Exception:
+        data = resp.text
+
+    if not (200 <= resp.status_code < 300):
+        err = _extract_api_error({"status_code": resp.status_code, "data": data}, "Remote CrossPanel sign-in failed")
+        raise HTTPException(status_code=400 if resp.status_code in (400, 401, 403) else 502, detail=err)
+
+    if isinstance(data, dict) and data.get("requires_2fa"):
+        return {
+            "success": False,
+            "requires_2fa": True,
+            "base_url": base_url,
+            "message": str(data.get("message") or "Enter the 6-digit 2FA code from your authenticator app."),
+        }
+
+    access_token = str(data.get("access_token") or "").strip() if isinstance(data, dict) else ""
+    if not access_token:
+        raise HTTPException(status_code=502, detail="Remote CrossPanel login response did not include an access_token.")
+
+    remote_user = data.get("user") if isinstance(data, dict) and isinstance(data.get("user"), dict) else {}
+    remote_username = str(remote_user.get("username") or username)
+
+    serialized_conn: Optional[Dict[str, Any]] = None
+    if payload.conn_id is not None:
+        row = await db.get(CloudConnection, payload.conn_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Cloud connection not found")
+        row.base_url = base_url
+        row.auth_type = "bearer"
+        row.auth_header = "Authorization"
+        row.api_token = access_token
+        if payload.name and payload.name.strip():
+            row.name = payload.name.strip()
+        if payload.region is not None:
+            row.region = payload.region.strip()
+        meta = _parse_conn_meta(row)
+        meta["remote_username"] = remote_username
+        if remote_user.get("role"):
+            meta["remote_role"] = str(remote_user["role"])
+        row.meta_json = json.dumps(meta)
+        row.status = "connected"
+        row.last_checked = datetime.utcnow()
+        row.last_message = f"Authenticated as {remote_username} (JWT Bearer)"[:250]
+        await db.commit()
+        await db.refresh(row)
+        serialized_conn = _serialize_conn(row)
+
+    return {
+        "success": True,
+        "requires_2fa": False,
+        "access_token": access_token,
+        "base_url": base_url,
+        "user": remote_user,
+        "connection": serialized_conn,
+        "message": f"Signed in to remote CrossPanel as {remote_username}.",
+    }
 
 
 @router.post("/connections/{conn_id}/test")
@@ -1403,7 +1527,13 @@ async def test_cloud_connection(conn_id: int, db: AsyncSession = Depends(get_db)
         TaskQueueManager.complete_task(task_id, success=True, message=row.last_message)
     else:
         err_msg = _extract_api_error(res)
-        if prov == "digitalocean" and res.get("status_code") == 403:
+        if prov == "crosspanel" and res.get("status_code") == 401:
+            tok = (row.api_token or "").strip()
+            if not tok or tok.lower().startswith(("http://", "https://")):
+                err_msg = f"{err_msg} (Saved API token is empty or looks like a URL — click Edit and sign in to the remote CrossPanel node)"
+            else:
+                err_msg = f"{err_msg} (Remote CrossPanel token invalid or expired — click Edit and sign in to refresh your JWT token)"
+        elif prov == "digitalocean" and res.get("status_code") == 403:
             err_msg = f"{err_msg} (ensure DigitalOcean token is active and includes account:read / droplet:read scopes)"
         elif prov == "cloudflare" and not cf_acct_id and (row.api_token or "").startswith("cfat_"):
             err_msg = f"{err_msg} (Cloudflare Account Token 'cfat_...' detected — click Edit and enter your Cloudflare Account ID)"
@@ -1452,13 +1582,16 @@ async def fetch_cloud_resources(conn_id: int, db: AsyncSession = Depends(get_db)
 
     if prov == "crosspanel":
         st_res = await _cloud_http(row, "GET", "/system/status")
+        if not st_res["ok"]:
+            err = _extract_api_error(st_res, "Remote CrossPanel error")
+            if st_res.get("status_code") == 401:
+                err = f"{err} — click Edit on this connection and sign in to the remote CrossPanel node."
+            raise HTTPException(status_code=502, detail=err)
+
         svc_res = await _cloud_http(row, "GET", "/service/list")
         dock_res = await _cloud_http(row, "GET", "/docker/containers")
         web_res = await _cloud_http(row, "GET", "/websites")
         db_res = await _cloud_http(row, "GET", "/database/list")
-
-        if not st_res["ok"]:
-            raise HTTPException(status_code=502, detail=st_res.get("error") or f"Remote CrossPanel error (HTTP {st_res['status_code']})")
 
         extra["system_status"] = st_res.get("data")
         for s in (svc_res.get("data") or []) if isinstance(svc_res.get("data"), list) else []:

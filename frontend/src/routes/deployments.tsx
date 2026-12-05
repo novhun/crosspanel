@@ -53,6 +53,7 @@ import {
 } from "@/components/cp/deploy-data";
 import { cn } from "@/lib/utils";
 import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 import { deployApi } from "@/api/deploy.api";
 import type {
   DeployedApp,
@@ -434,6 +435,44 @@ function ProjectsTab({
   });
 
   async function handleControl(project: DeployProject, action: "restart" | "start" | "stop" | "redeploy") {
+    const confirmed = await confirmAction({
+      title:
+        action === "stop"
+          ? `Stop Deployed Project "${project.name}"?`
+          : action === "redeploy"
+          ? `Redeploy Project "${project.name}"?`
+          : action === "restart"
+          ? `Restart Project "${project.name}"?`
+          : `Start Project "${project.name}"?`,
+      description:
+        action === "stop"
+          ? `Confirm stopping the live deployment "${project.name}" (${project.domain}).`
+          : action === "redeploy"
+          ? `Confirm pulling fresh source code, rebuilding, and redeploying "${project.name}" from branch "${project.branch}".`
+          : action === "restart"
+          ? `Confirm restarting the running process for "${project.name}".`
+          : `Confirm starting the deployment process for "${project.name}".`,
+      target: `${project.name} (${project.domain})`,
+      category: "Deployment Control",
+      impact:
+        action === "stop"
+          ? "This project and its public domain endpoint will go offline until started again."
+          : action === "redeploy"
+          ? "A new build will execute and replace the live process once complete."
+          : action === "restart"
+          ? "Active user requests will briefly disconnect while the application restarts."
+          : "The application process will launch and bind to its configured port.",
+      tone: action === "stop" ? "danger" : action === "start" ? "info" : "warning",
+      confirmLabel:
+        action === "stop"
+          ? "Yes, Stop Project"
+          : action === "redeploy"
+          ? "Yes, Redeploy Now"
+          : action === "restart"
+          ? "Yes, Restart Project"
+          : "Yes, Start Project",
+    });
+    if (!confirmed) return;
     if (isTestMode) {
       toast(`${action} ${project.name}`);
       return;
@@ -449,7 +488,7 @@ function ProjectsTab({
         }
       } else {
         const res = await deployApi.controlApp(project.id, action);
-        toast.success(res.message || `${project.name} ${action}ed`);
+        toast.success(res.message || `${project.name} ${action}ed successfully.`);
       }
       broadcastSync("deployment", action);
       onRefresh();
@@ -478,15 +517,25 @@ function ProjectsTab({
   }
 
   async function handleDelete(project: DeployProject) {
+    const confirmed = await confirmAction({
+      title: `Delete Deployment "${project.name}"?`,
+      description: `Confirm permanently deleting project "${project.name}" (${project.domain}) from CrossPanel.`,
+      target: `${project.name} · ${project.domain}`,
+      category: "Destructive Deployment Action",
+      impact: "The running process or container, build artifacts, and synced reverse proxy configuration for this project will be permanently removed.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Project",
+    });
+    if (!confirmed) return;
     if (isTestMode) return;
     setBusyId(`${project.id}:delete`);
     try {
       const res = await deployApi.deleteApp(project.id);
-      toast.success(res.message || `Deleted ${project.name}`);
+      toast.success(res.message || `Deployment "${project.name}" deleted permanently.`);
       broadcastSync("deployment", "deleted");
       onRefresh();
     } catch (err: any) {
-      toast.error((err?.detail as any)?.detail || err?.message || "Failed to delete deployment");
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to delete deployment.");
     } finally {
       setBusyId(null);
     }

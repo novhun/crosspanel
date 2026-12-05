@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { authApi, UserProfile } from "@/api/auth.api";
 import { toast } from "sonner";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export function UserMenu() {
   const navigate = useNavigate();
@@ -52,11 +53,21 @@ export function UserMenu() {
     }
   }, []);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    const confirmed = await confirmAction({
+      title: "Sign Out of CrossPanel?",
+      description: "Confirm ending your current authenticated CrossPanel session on this browser.",
+      target: user?.username || user?.email || "Current Session",
+      category: "Session Security",
+      impact: "Your local authentication token will be cleared and you will need to sign in again to manage this server.",
+      tone: "info",
+      confirmLabel: "Yes, Sign Out",
+    });
+    if (!confirmed) return;
     localStorage.removeItem("cp_token");
     localStorage.removeItem("cp_user");
     setUser(null);
-    toast.success("Logged out successfully");
+    toast.success("Signed out securely.");
     navigate({ to: "/login" as any });
   };
 

@@ -36,6 +36,7 @@ import { PageHeader, Panel, Pill, Table, inputCls } from "@/components/cp/ui";
 import { WafAttackMap } from "@/components/cp/WafAttackMap";
 import { supportsWaf, wafTabs } from "@/components/cp/waf-data";
 import { useCrossPanelSync } from "@/lib/sync";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 const PROTECTIONS = [
   "Defend against CC attacks",
@@ -195,22 +196,42 @@ export function WafWorkspace() {
   };
 
   const handleClearEvents = async () => {
+    const confirmed = await confirmAction({
+      title: "Clear All WAF Security Events?",
+      description: `Confirm permanently clearing all ${events.length} recorded WAF threat and blockade audit logs.`,
+      target: `${events.length} Security Event(s)`,
+      category: "Security Audit Log",
+      impact: "Cleared threat telemetry cannot be recovered. Export a report first if you need records for compliance or incident review.",
+      tone: "danger",
+      confirmLabel: "Yes, Clear Events",
+    });
+    if (!confirmed) return;
     try {
       await wafApi.clearEvents();
-      toast.success("Cleared WAF security events");
+      toast.success("WAF security event log cleared.");
       await loadOverview(true);
     } catch {
-      toast.error("Failed to clear WAF events");
+      toast.error("Failed to clear WAF events.");
     }
   };
 
   const handleQuickBlockIp = async (ip: string, reason = "Blocked from WAF event") => {
+    const confirmed = await confirmAction({
+      title: `Block IP Address ${ip}?`,
+      description: `Confirm adding ${ip} to the WAF Blacklist and syncing the block rule to Nginx.`,
+      target: ip,
+      category: "WAF IP Enforcement",
+      impact: "All future HTTP/HTTPS requests from this IP address will be immediately rejected by the Web Application Firewall.",
+      tone: "danger",
+      confirmLabel: "Yes, Block IP",
+    });
+    if (!confirmed) return;
     try {
       await wafApi.createIpRule({ address: ip, list: "Blacklist", note: reason, enabled: true });
-      toast.success(`Added ${ip} to Blacklist & updated Nginx WAF config`);
+      toast.success(`Added ${ip} to Blacklist and synced Nginx WAF configuration.`);
       await loadOverview(true);
     } catch {
-      toast.error(`Could not block ${ip}`);
+      toast.error(`Could not block IP address ${ip}.`);
     }
   };
 
@@ -246,12 +267,23 @@ export function WafWorkspace() {
   };
 
   const handleDeleteIpRule = async (ruleId: number) => {
+    const targetRule = ipRules.find((r) => r.id === ruleId);
+    const confirmed = await confirmAction({
+      title: "Delete WAF IP Access Rule?",
+      description: `Confirm permanently removing ${targetRule?.address ?? `rule #${ruleId}`} from the WAF ${targetRule?.list ?? "access"} list.`,
+      target: targetRule ? `${targetRule.address} (${targetRule.list})` : `IP Rule #${ruleId}`,
+      category: "WAF Rule Deletion",
+      impact: "Nginx WAF configuration will be updated immediately. Previously blocked or whitelisted traffic from this IP/CIDR will follow default rules.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Rule",
+    });
+    if (!confirmed) return;
     try {
       await wafApi.deleteIpRule(ruleId);
-      toast.success("Deleted IP rule");
+      toast.success("WAF IP rule deleted and configuration synced.");
       await loadOverview(true);
     } catch {
-      toast.error("Failed to delete IP rule");
+      toast.error("Failed to delete IP rule.");
     }
   };
 
@@ -289,12 +321,23 @@ export function WafWorkspace() {
   };
 
   const handleDeleteCustomRule = async (ruleId: number) => {
+    const targetRule = customRules.find((r) => r.id === ruleId);
+    const confirmed = await confirmAction({
+      title: `Delete Custom WAF Rule${targetRule ? ` "${targetRule.name}"` : ""}?`,
+      description: "Confirm permanently removing this custom WAF inspection rule from your security policy.",
+      target: targetRule ? `${targetRule.name} (${targetRule.field} ${targetRule.operator})` : `Custom Rule #${ruleId}`,
+      category: "WAF Rule Deletion",
+      impact: "Traffic matching this rule will no longer be blocked, challenged, or logged by this custom policy.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Rule",
+    });
+    if (!confirmed) return;
     try {
       await wafApi.deleteCustomRule(ruleId);
-      toast.success("Deleted custom rule");
+      toast.success("Custom WAF rule removed and configuration synced.");
       await loadOverview(true);
     } catch {
-      toast.error("Failed to delete custom rule");
+      toast.error("Failed to delete custom rule.");
     }
   };
 
@@ -446,7 +489,23 @@ export function WafWorkspace() {
           aria-label="Enable WAF"
           checked={config.enabled}
           disabled={saving}
-          onCheckedChange={(checked) => void updateConfig({ enabled: checked }, checked ? "WAF protection enabled" : "WAF protection disabled")}
+          onCheckedChange={async (checked) => {
+            const confirmed = await confirmAction({
+              title: checked ? "Enable Web Application Firewall?" : "Disable Web Application Firewall?",
+              description: checked
+                ? "Confirm activating global WAF request filtering across all protected Nginx websites."
+                : "Confirm disabling global Web Application Firewall protection across this server.",
+              target: "Global WAF Engine",
+              category: "WAF Security Policy",
+              impact: checked
+                ? "Malicious requests matching active SQLi, XSS, CC, and custom rules will be inspected and enforced."
+                : "SECURITY WARNING: Disabling WAF leaves hosted websites unprotected against SQL injection, XSS, and automated attack probes.",
+              tone: checked ? "info" : "danger",
+              confirmLabel: checked ? "Yes, Enable WAF" : "Yes, Disable WAF",
+            });
+            if (!confirmed) return;
+            void updateConfig({ enabled: checked }, checked ? "WAF protection enabled." : "WAF protection disabled.");
+          }}
         />
       </div>
 
@@ -507,12 +566,24 @@ export function WafWorkspace() {
                       aria-label={name}
                       checked={Boolean(config.features[name])}
                       disabled={saving}
-                      onCheckedChange={(value) =>
+                      onCheckedChange={async (value) => {
+                        const confirmed = await confirmAction({
+                          title: `${value ? "Enable" : "Disable"} "${name}"?`,
+                          description: `Confirm ${value ? "activating" : "disabling"} the "${name}" WAF security protection module.`,
+                          target: name,
+                          category: "WAF Module Policy",
+                          impact: value
+                            ? "Requests violating this protection signature will be inspected by the WAF engine."
+                            : "Disabling this module reduces automated protection against this class of web attack.",
+                          tone: value ? "info" : "warning",
+                          confirmLabel: value ? "Yes, Enable Module" : "Yes, Disable Module",
+                        });
+                        if (!confirmed) return;
                         void updateConfig(
                           { features: { ...config.features, [name]: value } },
-                          `${name} ${value ? "enabled" : "disabled"}`,
-                        )
-                      }
+                          `${name} ${value ? "enabled" : "disabled"}.`,
+                        );
+                      }}
                     />
                   </div>
                 ))}
@@ -553,12 +624,24 @@ export function WafWorkspace() {
                     aria-label={`Protect ${site.name}`}
                     disabled={!supported || saving}
                     checked={supported && site.protected}
-                    onCheckedChange={(value) =>
+                    onCheckedChange={async (value) => {
+                      const confirmed = await confirmAction({
+                        title: `${value ? "Enable" : "Disable"} WAF for ${site.name}?`,
+                        description: `Confirm ${value ? "enabling" : "disabling"} Web Application Firewall inspection for "${site.name}".`,
+                        target: site.name,
+                        category: "Site Security Policy",
+                        impact: value
+                          ? "Incoming HTTP/HTTPS traffic to this site will be protected by active WAF rules."
+                          : "Disabling WAF for this website leaves it exposed to direct web exploits.",
+                        tone: value ? "info" : "warning",
+                        confirmLabel: value ? "Yes, Protect Site" : "Yes, Disable Protection",
+                      });
+                      if (!confirmed) return;
                       void updateConfig(
                         { site_states: { ...config.site_states, [site.name]: value } },
-                        `WAF ${value ? "enabled" : "disabled"} for ${site.name}`,
-                      )
-                    }
+                        `WAF ${value ? "enabled" : "disabled"} for ${site.name}.`,
+                      );
+                    }}
                   />
                 </div>
                 <div className="mt-3 flex flex-wrap gap-5 text-xs text-muted-foreground">
@@ -690,11 +773,23 @@ export function WafWorkspace() {
                       aria-label={`Block ${region}`}
                       checked={blocked}
                       disabled={saving}
-                      onCheckedChange={(checked) => {
+                      onCheckedChange={async (checked) => {
+                        const confirmed = await confirmAction({
+                          title: `${checked ? "Block" : "Allow"} Traffic from ${region}?`,
+                          description: `Confirm ${checked ? "blocking" : "allowing"} HTTP requests originating from "${region}".`,
+                          target: region,
+                          category: "Geo-IP Security Policy",
+                          impact: checked
+                            ? "Legitimate visitors and monitoring services from this geographic region will be denied access."
+                            : "Requests originating from this geographic region will be permitted again.",
+                          tone: checked ? "warning" : "info",
+                          confirmLabel: checked ? "Yes, Block Region" : "Yes, Allow Region",
+                        });
+                        if (!confirmed) return;
                         const next = checked
                           ? Array.from(new Set([...config.blocked_regions, region]))
                           : config.blocked_regions.filter((r) => r !== region);
-                        void updateConfig({ blocked_regions: next }, `${region} ${checked ? "blocked" : "allowed"}`);
+                        void updateConfig({ blocked_regions: next }, `${region} traffic ${checked ? "blocked" : "allowed"}.`);
                       }}
                     />
                   </label>

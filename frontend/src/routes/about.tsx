@@ -20,6 +20,7 @@ import { toast } from "sonner";
 import { Panel, PageHeader, Btn, Pill, inputCls } from "@/components/cp/ui";
 import { meta } from "@/components/cp/meta";
 import { systemApi, type UpdateCheckResponse } from "@/api/system.api";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export const Route = createFileRoute("/about")({
   head: () => meta("About", "CrossPanel is an open-source, free forever, cross-platform DevOps workspace."),
@@ -79,6 +80,17 @@ function Page() {
   }, []);
 
   const installVersion = async (tag?: string, source: "auto" | "release" | "branch" = "auto") => {
+    const label = tag || (source === "branch" ? "Branch HEAD" : "Latest Release");
+    const confirmed = await confirmAction({
+      title: `Install CrossPanel Update (${label})?`,
+      description: `Confirm downloading and installing CrossPanel ${label} onto this server.`,
+      target: label,
+      category: "System Update",
+      impact: "Core backend files and UI assets will be replaced. A panel restart will be required to activate the updated build.",
+      tone: "warning",
+      confirmLabel: `Yes, Install ${label}`,
+    });
+    if (!confirmed) return;
     setUpdating(true);
     setUpdateSteps([]);
     try {
@@ -90,15 +102,34 @@ function Page() {
         setUpdateSteps(res.steps);
       }
       if (res.success) {
-        toast.success(res.message || "Update installed! Restart panel to apply.");
+        toast.success(res.message || "Update installed successfully. Restart the panel to apply changes.");
         await checkUpdates(true);
       } else {
-        toast.error(res.message || "Update completed with warnings");
+        toast.error(res.message || "Update completed with warnings. Review the execution log below.");
       }
     } catch (e: any) {
-      toast.error(e?.message || "Failed to download and install update");
+      toast.error(e?.message || "Failed to download and install update.");
     } finally {
       setUpdating(false);
+    }
+  };
+
+  const handleRestartPanel = async () => {
+    const confirmed = await confirmAction({
+      title: "Restart CrossPanel Service?",
+      description: "Are you sure you want to restart the CrossPanel management server now?",
+      target: "CrossPanel Backend",
+      category: "System Control",
+      impact: "Active API calls and browser dashboard connections will briefly disconnect for a few seconds during restart.",
+      tone: "warning",
+      confirmLabel: "Yes, Restart Panel",
+    });
+    if (!confirmed) return;
+    try {
+      const res = await systemApi.restartPanel();
+      toast.success(res.message || "CrossPanel restart initiated. Reconnecting shortly...");
+    } catch (e: any) {
+      toast.error(e?.message || "Failed to restart CrossPanel service.");
     }
   };
 
@@ -281,7 +312,7 @@ function Page() {
             <Btn
               type="button"
               variant="ghost"
-              onClick={() => systemApi.restartPanel().then((r) => toast.success(r.message)).catch(() => toast.error("Restart failed"))}
+              onClick={handleRestartPanel}
             >
               <RotateCw className="h-4 w-4" />
               Restart Panel

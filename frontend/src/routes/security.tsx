@@ -26,6 +26,7 @@ import { systemApi } from "@/api/system.api";
 import type { FirewallRule, FirewallStatus, ListeningPortItem } from "@/types/system.types";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export const Route = createFileRoute("/security")({
   head: () => meta("Security", "Smart firewall for macOS Application Firewall + pf, UFW, and Windows Defender Firewall."),
@@ -144,6 +145,22 @@ function Page() {
   };
 
   const handleQuickPortRule = async (item: ListeningPortItem, nextAction: "ALLOW" | "DENY") => {
+    const confirmed = await confirmAction({
+      title: `${nextAction === "ALLOW" ? "Allow" : "Block"} Port ${item.port} (${item.process})?`,
+      description:
+        nextAction === "ALLOW"
+          ? `Confirm adding an inbound ALLOW firewall rule for port ${item.port} (${item.protocol}).`
+          : `Confirm adding an inbound DENY firewall rule to block incoming connections on port ${item.port} (${item.protocol}).`,
+      target: `${item.process} · :${item.port}/${item.protocol}`,
+      category: "Firewall Rule",
+      impact:
+        nextAction === "DENY"
+          ? "Blocking an active port may terminate remote clients or panel access if this port serves your management session."
+          : "Opening this port allows incoming network traffic to reach this listening process.",
+      tone: nextAction === "DENY" ? "danger" : "warning",
+      confirmLabel: nextAction === "ALLOW" ? "Yes, Allow Port" : "Yes, Block Port",
+    });
+    if (!confirmed) return;
     setBusyKey(`port:${item.port}:${nextAction}`);
     try {
       const res = await systemApi.addFirewallRule({
@@ -155,13 +172,13 @@ function Page() {
         enabled: true,
       });
       if (res.os_result?.applied_to_os) {
-        toast.success(`${nextAction} rule applied for port ${item.port}`);
+        toast.success(`${nextAction} firewall rule applied for port ${item.port}.`);
       } else {
-        toast.success(`${nextAction} rule staged for port ${item.port} — apply to enforce in macOS pf`);
+        toast.success(`${nextAction} rule staged for port ${item.port} — apply to enforce in macOS pf.`);
       }
       await loadAll();
     } catch (err: any) {
-      toast.error((err?.detail as any)?.detail || err?.message || "Failed to create rule");
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to create firewall rule.");
     } finally {
       setBusyKey(null);
     }
@@ -169,13 +186,26 @@ function Page() {
 
   const handleToggleRule = async (rule: FirewallRule) => {
     if (typeof rule.id !== "number") return;
+    const nextEnabled = !rule.enabled;
+    const confirmed = await confirmAction({
+      title: `${nextEnabled ? "Enable" : "Pause"} Firewall Rule "${rule.name}"?`,
+      description: `Confirm ${nextEnabled ? "activating" : "pausing"} this ${rule.action} rule for port ${rule.port} (${rule.protocol}).`,
+      target: `${rule.name} (:${rule.port} ${rule.action})`,
+      category: "Firewall Policy",
+      impact: nextEnabled
+        ? "This rule will take effect immediately in the firewall policy."
+        : "Pausing an active security rule changes how inbound or outbound traffic on this port is filtered.",
+      tone: "warning",
+      confirmLabel: nextEnabled ? "Yes, Enable Rule" : "Yes, Pause Rule",
+    });
+    if (!confirmed) return;
     setBusyKey(`toggle:${rule.id}`);
     try {
       const res = await systemApi.toggleFirewallRule(rule.id);
-      toast.success(`Rule ${res.enabled ? "enabled" : "paused"}`);
+      toast.success(`Firewall rule "${rule.name}" ${res.enabled ? "enabled" : "paused"}.`);
       await loadAll();
     } catch (err: any) {
-      toast.error(err?.message || "Failed to toggle rule");
+      toast.error(err?.message || "Failed to toggle firewall rule.");
     } finally {
       setBusyKey(null);
     }
@@ -184,14 +214,24 @@ function Page() {
   const handleDelete = async (rule: FirewallRule) => {
     const id = rule.id ?? rule.name;
     if (id === undefined || id === "") return;
+    const confirmed = await confirmAction({
+      title: `Delete Firewall Rule "${rule.name}"?`,
+      description: `Confirm permanently removing the ${rule.action} rule for port ${rule.port} (${rule.protocol}).`,
+      target: `${rule.name} · :${rule.port} (${rule.action})`,
+      category: "Firewall Deletion",
+      impact: "Removing this rule immediately modifies host network exposure. Ensure SSH and panel management ports remain accessible.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Rule",
+    });
+    if (!confirmed) return;
     setBusyKey(`del:${id}`);
     try {
       await systemApi.deleteFirewallRule(id);
       setRules((prev) => prev.filter((r) => (r.id ?? r.name) !== (rule.id ?? rule.name)));
-      toast.success("Firewall rule removed");
+      toast.success(`Firewall rule "${rule.name}" permanently removed.`);
       await loadAll();
     } catch (err: any) {
-      toast.error((err?.detail as any)?.detail || err?.message || "Failed to delete firewall rule");
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to delete firewall rule.");
     } finally {
       setBusyKey(null);
     }
@@ -201,15 +241,59 @@ function Page() {
     setting: "firewall" | "stealth" | "block_all" | "allow_signed",
     nextEnabled: boolean
   ) => {
+    const settingMeta: Record<
+      "firewall" | "stealth" | "block_all" | "allow_signed",
+      { label: string; impact: string; tone: "danger" | "warning" }
+    > = {
+      firewall: {
+        label: isMac ? "macOS Application Firewall" : "OS Firewall",
+        impact: nextEnabled
+          ? "Enabling the OS firewall filters unsolicited incoming network connections according to your security rules."
+          : "Disabling the host firewall exposes listening services to direct incoming connections on the network.",
+        tone: nextEnabled ? "warning" : "danger",
+      },
+      stealth: {
+        label: "macOS Stealth Mode",
+        impact: nextEnabled
+          ? "This host will stop responding to ICMP ping and network probe requests."
+          : "This host will respond normally to ICMP ping and network discovery requests.",
+        tone: "warning",
+      },
+      block_all: {
+        label: "Block All Incoming Connections",
+        impact: nextEnabled
+          ? "CRITICAL: Strict lockdown blocks almost all non-essential incoming connections, which may immediately disconnect remote SSH or panel access."
+          : "Relaxing lockdown restores incoming access for explicitly permitted services and applications.",
+        tone: nextEnabled ? "danger" : "warning",
+      },
+      allow_signed: {
+        label: "Allow Signed Software Automatically",
+        impact: nextEnabled
+          ? "Signed applications will automatically be allowed to accept incoming network connections."
+          : "Signed applications will require explicit administrator approval before accepting connections.",
+        tone: "warning",
+      },
+    };
+    const metaInfo = settingMeta[setting];
+    const confirmed = await confirmAction({
+      title: `${nextEnabled ? "Enable" : "Disable"} ${metaInfo.label}?`,
+      description: `Confirm modifying the host security policy to ${nextEnabled ? "enable" : "disable"} ${metaInfo.label}.`,
+      target: metaInfo.label,
+      category: "Host Firewall Security",
+      impact: metaInfo.impact,
+      tone: metaInfo.tone,
+      confirmLabel: nextEnabled ? "Yes, Enable" : "Yes, Disable",
+    });
+    if (!confirmed) return;
     setBusyKey(`os:${setting}`);
     try {
       const res = await systemApi.toggleFirewallSetting(setting, nextEnabled, isMac);
       if (res.status) setFwStatus(res.status);
       if (res.success) {
-        toast.success(res.os_result?.message || "Firewall setting updated");
+        toast.success(res.os_result?.message || `${metaInfo.label} updated successfully.`);
         setPendingCmd(null);
       } else {
-        toast.error(res.os_result?.message || "Administrator authorization required");
+        toast.error(res.os_result?.message || "Administrator authorization required.");
         if (res.os_result?.command) {
           setPendingCmd({
             title: `Update macOS firewall (${setting})`,
@@ -218,23 +302,33 @@ function Page() {
         }
       }
     } catch (err: any) {
-      toast.error((err?.detail as any)?.detail || err?.message || "Failed to update firewall setting");
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to update firewall setting.");
     } finally {
       setBusyKey(null);
     }
   };
 
   const handleApplyPf = async (useAdminPrompt: boolean) => {
+    const confirmed = await confirmAction({
+      title: "Enforce CrossPanel Rules in macOS Kernel Packet Filter (pf)?",
+      description: "Confirm loading the validated CrossPanel firewall anchor into /etc/pf.conf with administrator authorization.",
+      target: "macOS pf (/etc/pf.conf)",
+      category: "Kernel Firewall Enforcement",
+      impact: "Kernel packet filter rules will immediately enforce all active ALLOW and DENY port rules on this host.",
+      tone: "warning",
+      confirmLabel: "Yes, Enforce in pf",
+    });
+    if (!confirmed) return;
     setBusyKey("apply-pf");
     try {
       const res = await systemApi.applyFirewallRules(useAdminPrompt);
       if (res.status) setFwStatus(res.status);
       if (res.success && res.os_result?.applied_to_os) {
-        toast.success(res.os_result.message || "Rules applied to macOS pf!");
+        toast.success(res.os_result.message || "Firewall rules enforced in macOS pf.");
         setPendingCmd(null);
         await loadAll();
       } else {
-        toast.error(res.os_result?.message || "Could not enforce automatically — run command in Terminal");
+        toast.error(res.os_result?.message || "Could not enforce automatically — run command in Terminal.");
         if (res.os_result?.command) {
           setPendingCmd({
             title: "Enforce CrossPanel rules in macOS pf",
@@ -243,7 +337,7 @@ function Page() {
         }
       }
     } catch (err: any) {
-      toast.error((err?.detail as any)?.detail || err?.message || "Failed to apply firewall rules");
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to apply firewall rules.");
     } finally {
       setBusyKey(null);
     }
@@ -254,22 +348,43 @@ function Page() {
       toast.error("Enter an application or binary path (e.g. /Applications/Safari.app)");
       return;
     }
+    const confirmed = await confirmAction({
+      title:
+        act === "remove"
+          ? "Remove macOS Application Firewall Entry?"
+          : `${act === "allow" ? "Allow" : "Block"} Application in macOS Firewall?`,
+      description:
+        act === "remove"
+          ? `Confirm removing the firewall entry for "${path.trim()}" from socketfilterfw.`
+          : `Confirm setting the incoming connection policy to ${act.toUpperCase()} for "${path.trim()}".`,
+      target: path.trim(),
+      category: "Application Firewall Policy",
+      impact:
+        act === "block"
+          ? "Incoming network connections to this binary or app bundle will be rejected by macOS."
+          : act === "remove"
+          ? "This binary will revert to the system default firewall policy."
+          : "Incoming network connections to this binary will be permitted by macOS Application Firewall.",
+      tone: act === "remove" || act === "block" ? "danger" : "warning",
+      confirmLabel: act === "remove" ? "Yes, Remove Entry" : act === "allow" ? "Yes, Allow App" : "Yes, Block App",
+    });
+    if (!confirmed) return;
     setBusyKey(`app:${path}:${act}`);
     try {
       const res = await systemApi.manageMacFirewallApp(path.trim(), act, true);
       if (res.status) setFwStatus(res.status);
       if (res.success) {
-        toast.success(res.os_result?.message || `App ${act}ed in macOS Application Firewall`);
+        toast.success(res.os_result?.message || `Application policy updated (${act}) in macOS Firewall.`);
         setMacAppPath("");
         setPendingCmd(null);
       } else {
-        toast.error(res.os_result?.message || "Administrator authorization required");
+        toast.error(res.os_result?.message || "Administrator authorization required.");
         if (res.os_result?.command) {
           setPendingCmd({ title: `macOS App Firewall (${act})`, command: res.os_result.command });
         }
       }
     } catch (err: any) {
-      toast.error((err?.detail as any)?.detail || err?.message || "Failed to update app firewall rule");
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to update app firewall rule.");
     } finally {
       setBusyKey(null);
     }
@@ -299,9 +414,19 @@ function Page() {
       const parsed = JSON.parse(text);
       const importedRules: FirewallRule[] = Array.isArray(parsed) ? parsed : parsed?.rules;
       if (!Array.isArray(importedRules) || importedRules.length === 0) {
-        toast.error("No valid firewall rules found in backup file");
+        toast.error("No valid firewall rules found in backup file.");
         return;
       }
+      const confirmed = await confirmAction({
+        title: `Restore ${importedRules.length} Firewall Rules?`,
+        description: `Confirm importing ${importedRules.length} firewall rule(s) from "${file.name}" into this host's firewall policy.`,
+        target: file.name,
+        category: "Firewall Restore",
+        impact: "Imported rules will be added and staged or enforced immediately. Verify rules do not block SSH or panel management ports.",
+        tone: "warning",
+        confirmLabel: "Yes, Restore Rules",
+      });
+      if (!confirmed) return;
       let addedCount = 0;
       for (const r of importedRules) {
         if (!r.port) continue;

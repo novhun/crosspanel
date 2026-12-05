@@ -71,4 +71,15 @@ describe("CloudWorkspace", () => {
     expect(screen.getByText("Cloudflare Account ID")).toBeInTheDocument();
     expect(screen.getByPlaceholderText(/32-char hex Account ID/i)).toBeInTheDocument();
   });
+
+  it("shows Remote CrossPanel Node sign-in form and warns when a URL is entered as API token", () => {
+    render(<CloudWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: /Remote CrossPanel Node/i }));
+    expect(screen.getByText("Sign in to Remote CrossPanel Node")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Sign in & Fetch Token/i })).toBeInTheDocument();
+
+    const tokenInput = screen.getByPlaceholderText(/JWT Bearer token or CrossPanel X-API-Key/i);
+    fireEvent.change(tokenInput, { target: { value: "http://159.223.42.78:8000/" } });
+    expect(screen.getByText(/This looks like a URL, not an API token/i)).toBeInTheDocument();
+  });
 });

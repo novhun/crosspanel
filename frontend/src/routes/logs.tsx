@@ -46,6 +46,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { systemApi, type LogStorageResponse } from "@/api/system.api";
 import { useCrossPanelSync } from "@/lib/sync";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export const Route = createFileRoute("/logs")({
   head: () => meta("Log Center", "Inspect live system, service, website, database, terminal, SSH, FTP, and panel logs."),
@@ -227,13 +228,23 @@ function LogsPage() {
   };
 
   const handleClearManaged = async () => {
+    const confirmed = await confirmAction({
+      title: `Clear ${category} Managed Logs?`,
+      description: `Confirm permanently truncating and clearing stored "${category}" log entries on this host.`,
+      target: `${category} Logs`,
+      category: "Audit & Log Cleanup",
+      impact: "Cleared log records cannot be restored. Download a copy first if you need them for security auditing or troubleshooting.",
+      tone: "danger",
+      confirmLabel: "Yes, Clear Logs",
+    });
+    if (!confirmed) return;
     setClearing(true);
     try {
       const res = await systemApi.clearLogs(category);
-      toast.success(res.message || `Cleared ${category} logs${res.freed_formatted ? ` (${res.freed_formatted} freed)` : ""}`);
+      toast.success(res.message || `Cleared ${category} logs${res.freed_formatted ? ` (${res.freed_formatted} freed)` : ""}.`);
       await Promise.all([fetchLogs(category, lineLimit), fetchStorage()]);
     } catch {
-      toast.error("Only administrators can clear managed logs");
+      toast.error("Administrator privileges are required to clear managed logs.");
     } finally {
       setClearing(false);
     }
@@ -265,6 +276,20 @@ function LogsPage() {
     olderThanDays?: number | null;
     includeMetrics?: boolean;
   }) => {
+    const scopeText =
+      opts.olderThanDays != null
+        ? `${opts.category} logs older than ${opts.olderThanDays} day(s)`
+        : `all cleanable ${opts.category} logs`;
+    const confirmed = await confirmAction({
+      title: `Clean ${opts.category} Log Storage?`,
+      description: `Confirm permanently purging ${scopeText} to reclaim disk space.`,
+      target: scopeText,
+      category: "Storage Cleanup",
+      impact: "Deleted historical logs and telemetry records cannot be recovered.",
+      tone: "danger",
+      confirmLabel: "Yes, Purge Logs",
+    });
+    if (!confirmed) return;
     setCleaningTarget(opts.targetKey);
     try {
       const res = await systemApi.cleanLogs({

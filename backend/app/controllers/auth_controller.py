@@ -57,6 +57,27 @@ bearer_scheme = HTTPBearer(auto_error=False, description="JWT Bearer Token from 
 api_key_scheme = APIKeyHeader(name="X-API-Key", auto_error=False, description="CrossPanel API Token")
 
 
+async def _authenticate_api_token(raw_token: str, db: AsyncSession) -> Optional[User]:
+    """Authenticate an active, non-revoked, non-expired CrossPanel API token."""
+    candidate = (raw_token or "").strip()
+    if not candidate:
+        return None
+    res = await db.execute(
+        select(ApiToken).where(ApiToken.token == candidate, ApiToken.is_revoked == False)
+    )
+    api_token = res.scalar_one_or_none()
+    if not api_token:
+        return None
+    if api_token.expires_at and api_token.expires_at <= datetime.utcnow():
+        return None
+    user = await db.get(User, api_token.user_id)
+    if user and user.status == "active":
+        api_token.last_used_at = datetime.utcnow()
+        await db.commit()
+        return user
+    return None
+
+
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
     x_api_key: Optional[str] = Security(api_key_scheme),
@@ -65,6 +86,8 @@ async def get_current_user(
     """Strictly authenticate the user via JWT Bearer token or active API token."""
     if credentials and credentials.credentials:
         token = credentials.credentials.strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
         payload = AuthService.decode_jwt_token(token)
         if payload and "sub" in payload and payload.get("purpose") != "2fa_login":
             try:
@@ -75,17 +98,15 @@ async def get_current_user(
                 user = await db.get(User, user_id)
                 if user and user.status == "active":
                     return user
+        # Also allow CrossPanel API tokens (e.g. cp_live_...) sent via Authorization: Bearer
+        api_user = await _authenticate_api_token(token, db)
+        if api_user:
+            return api_user
 
     if x_api_key:
-        token_hash = AuthService.hash_api_token(x_api_key.strip())
-        res = await db.execute(select(ApiToken).where(ApiToken.token_hash == token_hash, ApiToken.is_active == True))
-        api_token = res.scalar_one_or_none()
-        if api_token:
-            user = await db.get(User, api_token.user_id)
-            if user and user.status == "active":
-                api_token.last_used = datetime.utcnow()
-                await db.commit()
-                return user
+        api_user = await _authenticate_api_token(x_api_key, db)
+        if api_user:
+            return api_user
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,

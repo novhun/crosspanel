@@ -26,6 +26,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { loginPathError, passwordPreviewError } from "@/components/cp/settings-security";
 import { authApi, ApiTokenItem, AuthSessionItem, TwoFactorSetupResponse } from "@/api/auth.api";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export interface SettingsSecuritySummary {
   twoFactorEnabled: boolean;
@@ -204,14 +205,25 @@ export function SettingsSecurity({ section = "all", onSummaryChange }: SettingsS
   };
 
   const handleRevokeToken = async (tokenId: number) => {
+    const tokenItem = tokens.find((t) => t.id === tokenId);
+    const confirmed = await confirmAction({
+      title: `Revoke API Access Token${tokenItem ? ` "${tokenItem.name}"` : ""}?`,
+      description: "Confirm permanently revoking this personal API access token.",
+      target: tokenItem ? `${tokenItem.name} (${tokenItem.token_masked})` : `Token #${tokenId}`,
+      category: "Credential Revocation",
+      impact: "Any CLI tools, CI/CD pipelines, or remote CrossPanel nodes authenticating with this token will immediately receive HTTP 401 Unauthorized.",
+      tone: "danger",
+      confirmLabel: "Yes, Revoke Token",
+    });
+    if (!confirmed) return;
     try {
       const res = await authApi.revokeToken(tokenId);
       if (res.success) {
-        toast.success("API token revoked.");
+        toast.success(`API token${tokenItem ? ` "${tokenItem.name}"` : ""} revoked permanently.`);
         loadSecurityData();
       }
     } catch (err: any) {
-      toast.error(err?.detail || err?.message || "Failed to revoke token.");
+      toast.error(err?.detail || err?.message || "Failed to revoke API token.");
     }
   };
 

@@ -35,6 +35,7 @@ import { AppVersionActions } from "./AppVersionActions";
 import { FrpManagerPanel, sampleFrpAdmins } from "./FrpManagerPanel";
 import { SkillIcon } from "./SkillIcon";
 import { PageHeader, Pill, inputCls } from "./ui";
+import { confirmAction, isConfirmDialogMounted } from "./ConfirmActionDialog";
 import {
   buildFrpcTomlPreview,
   initialTunnels,
@@ -486,6 +487,34 @@ export function TunnelsWorkspace() {
   }
 
   async function action(tunnel: Tunnel, act: "start" | "stop" | "restart") {
+    const targetName = tunnel.domain || tunnel.name || `Tunnel #${tunnel.id}`;
+    if (!isTestMode || isConfirmDialogMounted()) {
+      const confirmed = await confirmAction({
+        title:
+          act === "stop"
+            ? `Stop Tunnel "${targetName}"?`
+            : act === "restart"
+            ? `Restart Tunnel "${targetName}"?`
+            : `Start Public Tunnel "${targetName}"?`,
+        description:
+          act === "stop"
+            ? `Confirm terminating the active ${tunnel.provider} tunnel for "${targetName}".`
+            : act === "restart"
+            ? `Confirm restarting the ${tunnel.provider} tunnel routing "${targetName}" -> ${tunnel.host}:${tunnel.port}.`
+            : `Confirm starting the ${tunnel.provider} tunnel to expose ${tunnel.host}:${tunnel.port} via "${targetName}".`,
+        target: `${targetName} -> ${tunnel.host}:${tunnel.port}`,
+        category: "Network Tunnel Control",
+        impact:
+          act === "stop"
+            ? "Public access through this tunnel endpoint will immediately disconnect until restarted."
+            : act === "restart"
+            ? "Active external HTTP/WebSocket/TCP sessions passing through this tunnel will briefly drop."
+            : "Security notice: Your local service on this port will be reachable through the tunnel endpoint.",
+        tone: act === "stop" ? "danger" : "warning",
+        confirmLabel: act === "stop" ? "Yes, Stop Tunnel" : act === "restart" ? "Yes, Restart Tunnel" : "Yes, Start Tunnel",
+      });
+      if (!confirmed) return;
+    }
     if (isTestMode) {
       setTunnels((current) => current.map((item) => (item.id === tunnel.id ? { ...item, running: act !== "stop" } : item)));
       record(tunnel.domain, `${act === "stop" ? "Stopped" : act === "start" ? "Started" : "Restarted"} tunnel`);

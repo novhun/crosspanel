@@ -278,9 +278,17 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
     "dotnet": {
         "display_name": ".NET Core SDK (C#)",
         "kind": "runtime",
-        "apt_pkg": "dotnet-sdk-8.0",
-        "dnf_pkg": "dotnet-sdk-8.0",
-        "pacman_pkg": "dotnet-sdk",
+        "linux_install_cmd": (
+            "(if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates zlib1g libicu-dev >/dev/null 2>&1 || true; "
+            "elif command -v dnf >/dev/null 2>&1; then dnf install -y curl ca-certificates libicu zlib >/dev/null 2>&1 || true; fi) && "
+            "curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh && "
+            "chmod +x /tmp/dotnet-install.sh && "
+            "bash /tmp/dotnet-install.sh --channel 8.0 --install-dir /usr/share/dotnet && "
+            "ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet && "
+            "printf 'export DOTNET_ROOT=/usr/share/dotnet\\nexport PATH=\"$PATH:/usr/share/dotnet\"\\n' > /etc/profile.d/dotnet.sh && "
+            "rm -f /tmp/dotnet-install.sh && /usr/local/bin/dotnet --version"
+        ),
+        "linux_uninstall_cmd": "rm -rf /usr/share/dotnet /usr/local/bin/dotnet /etc/profile.d/dotnet.sh && (apt-get remove --purge -y 'dotnet-sdk-*' 2>/dev/null || true)",
         "brew_pkg": "dotnet",
         "winget_id": "Microsoft.DotNet.SDK.8",
         "choco_pkg": "dotnet-sdk",
@@ -288,6 +296,35 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "binaries": ["dotnet", "dotnet.exe"],
         "binary_globs_win": [r"C:\Program Files\dotnet\dotnet.exe"],
         "default_port": 5000,
+        "serverless": True,
+    },
+    "flutter": {
+        "display_name": "Flutter SDK",
+        "kind": "runtime",
+        "linux_install_cmd": (
+            "(if command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y git curl unzip xz-utils zip libglu1-mesa >/dev/null 2>&1 || true; "
+            "elif command -v dnf >/dev/null 2>&1; then dnf install -y git curl unzip xz zip mesa-libGLU >/dev/null 2>&1 || true; fi) && "
+            "rm -rf /opt/flutter && "
+            "git clone --depth 1 -b stable https://github.com/flutter/flutter.git /opt/flutter && "
+            "git config --global --add safe.directory /opt/flutter && "
+            "ln -sf /opt/flutter/bin/flutter /usr/local/bin/flutter && "
+            "ln -sf /opt/flutter/bin/dart /usr/local/bin/dart && "
+            "printf 'export PATH=\"$PATH:/opt/flutter/bin\"\\n' > /etc/profile.d/flutter.sh && "
+            "FLUTTER_SUPPRESS_ANALYTICS=true /opt/flutter/bin/flutter --version --suppress-analytics"
+        ),
+        "linux_uninstall_cmd": "rm -rf /opt/flutter /usr/local/bin/flutter /usr/local/bin/dart /etc/profile.d/flutter.sh",
+        "brew_pkg": "flutter",
+        "brew_cask": True,
+        "winget_id": "Google.Flutter",
+        "choco_pkg": "flutter",
+        "service_names": [],
+        "binaries": ["flutter", "flutter.bat", "flutter.exe"],
+        "binary_globs_win": [
+            r"C:\src\flutter\bin\flutter.bat",
+            r"C:\flutter\bin\flutter.bat",
+            r"C:\tools\flutter\bin\flutter.bat",
+        ],
+        "default_port": 8080,
         "serverless": True,
     },
     "python": {
@@ -660,13 +697,450 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
     },
 }
 
+MULTI_VERSION_PROGRAMS = {
+    "nodejs",
+    "python",
+    "php-fpm",
+    "golang",
+    "rust",
+    "dotnet",
+    "flutter",
+    "java",
+    "ruby",
+    "bun",
+    "deno",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "redis",
+    "mongodb",
+    "nginx",
+    "apache",
+    "caddy",
+    "traefik",
+    "rabbitmq",
+    "memcached",
+    "sqlite",
+    "pm2",
+}
+
+_BREW_FORMULA_PREFIXES: Dict[str, Tuple[str, ...]] = {
+    "nodejs": ("node",),
+    "python": ("python",),
+    "php-fpm": ("php",),
+    "java": ("openjdk",),
+    "postgresql": ("postgresql",),
+    "mysql": ("mysql",),
+    "mariadb": ("mariadb",),
+    "golang": ("go",),
+    "ruby": ("ruby",),
+    "dotnet": ("dotnet",),
+    "redis": ("redis",),
+}
+
+
+def normalize_version_slot(version: Optional[str]) -> str:
+    """Normalize labels like '22 LTS', '8.4 LTS', 'v3.12.1' -> clean slot string."""
+    raw = (version or "").strip()
+    if not raw or raw.lower() == "latest":
+        return ""
+    raw = re.sub(r"\s*\bLTS\b", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"^v(?=\d)", "", raw, flags=re.IGNORECASE)
+    return raw
+
 
 class PackageManagerService:
+    _brew_list_cache: Tuple[float, Dict[str, str]] = (0.0, {})
+
     @classmethod
     def managed_services_dir(cls) -> str:
         path = os.path.join(settings.DATA_DIR, "services")
         os.makedirs(path, exist_ok=True)
         return path
+
+    @classmethod
+    def managed_versions_dir(cls, key: Optional[str] = None) -> str:
+        base = os.path.join(settings.DATA_DIR, "versions")
+        path = os.path.join(base, key.lower()) if key else base
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @classmethod
+    def _default_versions_path(cls) -> str:
+        return os.path.join(cls.managed_versions_dir(), "defaults.json")
+
+    @classmethod
+    def _load_default_versions(cls) -> Dict[str, str]:
+        p = cls._default_versions_path()
+        if os.path.isfile(p):
+            try:
+                data = json.loads(open(p, "r", encoding="utf-8").read())
+                if isinstance(data, dict):
+                    return {str(k).lower(): str(v) for k, v in data.items() if v}
+            except Exception:
+                pass
+        return {}
+
+    @classmethod
+    def _save_default_version(cls, key: str, version: str) -> None:
+        data = cls._load_default_versions()
+        data[key.lower()] = version
+        try:
+            with open(cls._default_versions_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    @classmethod
+    def _find_brew_bin(cls) -> Optional[str]:
+        return shutil.which("brew") or (
+            "/opt/homebrew/bin/brew"
+            if os.path.isfile("/opt/homebrew/bin/brew")
+            else ("/usr/local/bin/brew" if os.path.isfile("/usr/local/bin/brew") else None)
+        )
+
+    @classmethod
+    async def _get_brew_installed_map(cls, force: bool = False) -> Dict[str, str]:
+        now = time.monotonic()
+        ts, cached = cls._brew_list_cache
+        if not force and cached and (now - ts) < 10.0:
+            return cached
+        brew_bin = cls._find_brew_bin()
+        if not brew_bin:
+            return {}
+        rc, out, _ = await cls.run_shell(f'"{brew_bin}" list --versions 2>/dev/null', timeout=8.0)
+        mapping: Dict[str, str] = {}
+        if rc == 0 and out:
+            for line in out.splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    mapping[parts[0]] = parts[-1]
+        cls._brew_list_cache = (now, mapping)
+        return mapping
+
+    @classmethod
+    def _resolve_versioned_brew_formula(cls, key: str, version: Optional[str], default_pkg: str) -> str:
+        slot = normalize_version_slot(version)
+        if not slot or not default_pkg:
+            return default_pkg
+        m_maj = re.match(r"^(\d+)", slot)
+        m_min = re.match(r"^(\d+\.\d+)", slot)
+        if key == "nodejs" and m_maj:
+            return f"node@{m_maj.group(1)}"
+        if key == "python" and m_min:
+            return f"python@{m_min.group(1)}"
+        if key == "php-fpm" and m_min:
+            return f"php@{m_min.group(1)}"
+        if key == "java" and m_maj:
+            return f"openjdk@{m_maj.group(1)}"
+        if key == "postgresql" and m_maj:
+            return f"postgresql@{m_maj.group(1)}"
+        if key == "mysql" and m_min:
+            return f"mysql@{m_min.group(1)}"
+        if key == "mariadb" and m_min:
+            return f"mariadb@{m_min.group(1)}"
+        if key == "golang" and m_min:
+            return f"go@{m_min.group(1)}"
+        if key == "ruby" and m_min:
+            return f"ruby@{m_min.group(1)}"
+        if key == "dotnet" and m_maj:
+            return "dotnet" if int(m_maj.group(1)) >= 9 else f"dotnet@{m_maj.group(1)}"
+        if key == "redis" and m_min and m_min.group(1) == "6.2":
+            return "redis@6.2"
+        return default_pkg
+
+    @classmethod
+    def _resolve_versioned_apt_pkg(cls, key: str, version: Optional[str], default_pkg: str) -> str:
+        slot = normalize_version_slot(version)
+        if not slot or not default_pkg:
+            return default_pkg
+        m_maj = re.match(r"^(\d+)", slot)
+        m_min = re.match(r"^(\d+\.\d+)", slot)
+        if key == "php-fpm" and m_min:
+            return f"php{m_min.group(1)}-fpm php{m_min.group(1)}-cli"
+        if key == "python" and m_min:
+            return f"python{m_min.group(1)} python{m_min.group(1)}-venv"
+        if key == "java" and m_maj:
+            return f"openjdk-{m_maj.group(1)}-jdk"
+        if key == "postgresql" and m_maj:
+            return f"postgresql-{m_maj.group(1)}"
+        return default_pkg
+
+    @classmethod
+    def _resolve_versioned_winget_id(cls, key: str, version: Optional[str], default_wid: str) -> str:
+        slot = normalize_version_slot(version)
+        if not slot or not default_wid:
+            return default_wid
+        m_maj = re.match(r"^(\d+)", slot)
+        m_min = re.match(r"^(\d+\.\d+)", slot)
+        if key == "php-fpm" and m_min:
+            return f"PHP.PHP.{m_min.group(1)}"
+        if key == "python" and m_min:
+            return f"Python.Python.{m_min.group(1)}"
+        if key == "postgresql" and m_maj:
+            return f"PostgreSQL.PostgreSQL.{m_maj.group(1)}"
+        if key == "dotnet" and m_maj:
+            return f"Microsoft.DotNet.SDK.{m_maj.group(1)}"
+        if key == "java" and m_maj:
+            return f"EclipseAdoptium.Temurin.{m_maj.group(1)}.JDK"
+        if key == "ruby" and m_min:
+            return f"RubyInstallerTeam.RubyWithDevKit.{m_min.group(1)}"
+        return default_wid
+
+    @classmethod
+    async def detect_installed_versions(
+        cls,
+        key: str,
+        primary_version: str = "",
+        primary_binary: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Discover all side-by-side installed native versions for a program/runtime."""
+        key = key.lower()
+        spec = PACKAGE_CATALOG.get(key) or {}
+        os_name = get_os_type()
+        found: List[Dict[str, Any]] = []
+        seen_keys: set = set()
+
+        def _add(ver: str, path: str = "", source: str = "system", formula: str = "", slot: str = "") -> None:
+            clean_v = (ver or "").strip()
+            if not clean_v:
+                return
+            norm_slot = slot or normalize_version_slot(clean_v)
+            dedup_id = f"{norm_slot or clean_v.lower()}|{formula or source}"
+            # Merge if same exact version already recorded
+            for item in found:
+                if item["version"].lower() == clean_v.lower() or (
+                    norm_slot and item.get("slot") == norm_slot and item.get("source") == source
+                ):
+                    if path and not item.get("path"):
+                        item["path"] = path
+                    if formula and not item.get("formula"):
+                        item["formula"] = formula
+                    return
+            if dedup_id in seen_keys:
+                return
+            seen_keys.add(dedup_id)
+            found.append(
+                {
+                    "version": clean_v,
+                    "slot": norm_slot or clean_v,
+                    "mode": "native",
+                    "source": source,
+                    "path": path,
+                    "formula": formula,
+                    "active": False,
+                }
+            )
+
+        # 1. CrossPanel managed side-by-side versions directory
+        ver_root = os.path.join(settings.DATA_DIR, "versions", key)
+        if os.path.isdir(ver_root):
+            try:
+                for entry in sorted(os.listdir(ver_root), reverse=True):
+                    vdir = os.path.join(ver_root, entry)
+                    if not os.path.isdir(vdir):
+                        continue
+                    bin_hit = ""
+                    for bname in spec.get("binaries", []):
+                        for sub in ("", "bin", os.path.join("pgsql", "bin")):
+                            cand = os.path.join(vdir, sub, bname) if sub else os.path.join(vdir, bname)
+                            if os.path.isfile(cand):
+                                bin_hit = cand
+                                break
+                        if bin_hit:
+                            break
+                    _add(entry, path=bin_hit or vdir, source="managed", slot=normalize_version_slot(entry))
+            except OSError:
+                pass
+
+        # 2. macOS Homebrew versioned formulas (e.g. python@3.11, python@3.12, node@20, php@8.2, postgresql@16)
+        if os_name == "darwin":
+            brew_map = await cls._get_brew_installed_map()
+            prefixes = _BREW_FORMULA_PREFIXES.get(key)
+            if not prefixes and spec.get("brew_pkg") and not spec.get("brew_cask"):
+                base_f = str(spec["brew_pkg"]).split("@")[0]
+                prefixes = (base_f,)
+            if prefixes:
+                brew_opt_base = "/opt/homebrew/opt" if os.path.isdir("/opt/homebrew/opt") else "/usr/local/opt"
+                for formula, fver in brew_map.items():
+                    if any(formula == p or formula.startswith(f"{p}@") for p in prefixes):
+                        opt_bin = os.path.join(brew_opt_base, formula, "bin")
+                        bin_path = ""
+                        for bname in spec.get("binaries", []):
+                            cand = os.path.join(opt_bin, bname)
+                            if os.path.isfile(cand):
+                                bin_path = cand
+                                break
+                        slot = formula.split("@", 1)[1] if "@" in formula else normalize_version_slot(fver)
+                        _add(fver, path=bin_path or opt_bin, source="homebrew", formula=formula, slot=slot)
+
+        # 3. Runtime / SDK multi-version directories (fast pure-filesystem scans across OSes)
+        if key == "dotnet":
+            for sdk_root in (
+                "/usr/share/dotnet/sdk",
+                "/usr/local/share/dotnet/sdk",
+                os.path.expanduser("~/.dotnet/sdk"),
+                r"C:\Program Files\dotnet\sdk",
+            ):
+                if os.path.isdir(sdk_root):
+                    try:
+                        for d in sorted(os.listdir(sdk_root), reverse=True):
+                            if re.match(r"^\d+\.\d+", d) and os.path.isdir(os.path.join(sdk_root, d)):
+                                dotnet_exe = os.path.join(os.path.dirname(sdk_root), "dotnet.exe" if os.name == "nt" else "dotnet")
+                                _add(d, path=dotnet_exe if os.path.isfile(dotnet_exe) else os.path.join(sdk_root, d), source="dotnet-sdk", slot=".".join(d.split(".")[:2]))
+                    except OSError:
+                        pass
+
+        elif key == "nodejs":
+            for nvm_root, src_label in (
+                (os.path.expanduser("~/.nvm/versions/node"), "nvm"),
+                (os.path.expanduser("~/.fnm/node-versions"), "fnm"),
+                (os.path.expanduser("~/.volta/tools/image/node"), "volta"),
+            ):
+                if os.path.isdir(nvm_root):
+                    try:
+                        for d in sorted(os.listdir(nvm_root), reverse=True):
+                            if re.match(r"^v?\d+", d):
+                                node_p = os.path.join(nvm_root, d, "bin", "node")
+                                _add(d.lstrip("v"), path=node_p if os.path.isfile(node_p) else os.path.join(nvm_root, d), source=src_label, slot=d.lstrip("v").split(".")[0])
+                    except OSError:
+                        pass
+
+        elif key == "python":
+            pyenv_root = os.path.expanduser("~/.pyenv/versions")
+            if os.path.isdir(pyenv_root):
+                try:
+                    for d in sorted(os.listdir(pyenv_root), reverse=True):
+                        if re.match(r"^\d+\.\d+", d):
+                            py_p = os.path.join(pyenv_root, d, "bin", "python")
+                            _add(d, path=py_p if os.path.isfile(py_p) else os.path.join(pyenv_root, d), source="pyenv", slot=".".join(d.split(".")[:2]))
+                except OSError:
+                    pass
+            if os_name != "windows":
+                for bin_dir in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+                    if not os.path.isdir(bin_dir):
+                        continue
+                    for cand in sorted(glob.glob(os.path.join(bin_dir, "python3.[0-9]*")), reverse=True):
+                        bn = os.path.basename(cand)
+                        m = re.fullmatch(r"python(3\.\d+)", bn)
+                        if m and os.path.isfile(cand):
+                            _add(m.group(1), path=cand, source="system", slot=m.group(1))
+            else:
+                for pat in (r"C:\Program Files\Python*", r"C:\Users\*\AppData\Local\Programs\Python\Python*"):
+                    for pdir in glob.glob(pat):
+                        py_exe = os.path.join(pdir, "python.exe")
+                        if os.path.isfile(py_exe):
+                            m = re.search(r"Python(\d)(\d+)", os.path.basename(pdir), flags=re.IGNORECASE)
+                            ver_lbl = f"{m.group(1)}.{m.group(2)}" if m else os.path.basename(pdir)
+                            _add(ver_lbl, path=py_exe, source="system", slot=ver_lbl)
+
+        elif key == "php-fpm":
+            if os_name == "linux":
+                for cand in sorted(glob.glob("/usr/sbin/php-fpm[0-9].*") + glob.glob("/usr/bin/php[0-9].*"), reverse=True):
+                    m = re.search(r"(\d+\.\d+)", os.path.basename(cand))
+                    if m and os.path.isfile(cand):
+                        _add(m.group(1), path=cand, source="apt", formula=f"php{m.group(1)}-fpm", slot=m.group(1))
+            elif os_name == "windows":
+                for pat in (r"C:\laragon\bin\php\*", r"C:\php*", r"C:\tools\php*"):
+                    for pdir in glob.glob(pat):
+                        if os.path.isdir(pdir):
+                            m = re.search(r"(\d+\.\d+(?:\.\d+)?)", os.path.basename(pdir))
+                            if m:
+                                exe = os.path.join(pdir, "php.exe")
+                                _add(m.group(1), path=exe if os.path.isfile(exe) else pdir, source="system", slot=".".join(m.group(1).split(".")[:2]))
+
+        elif key == "java":
+            for jvm_root in ("/Library/Java/JavaVirtualMachines", "/usr/lib/jvm", r"C:\Program Files\Eclipse Adoptium", r"C:\Program Files\Java"):
+                if os.path.isdir(jvm_root):
+                    try:
+                        for d in sorted(os.listdir(jvm_root), reverse=True):
+                            m = re.search(r"(\d+(?:\.\d+)*)", d)
+                            if m and os.path.isdir(os.path.join(jvm_root, d)):
+                                _add(m.group(1), path=os.path.join(jvm_root, d), source="jvm", slot=m.group(1).split(".")[0])
+                    except OSError:
+                        pass
+
+        elif key == "postgresql":
+            if os_name == "linux" and os.path.isdir("/usr/lib/postgresql"):
+                try:
+                    for d in sorted(os.listdir("/usr/lib/postgresql"), reverse=True):
+                        if re.match(r"^\d+", d):
+                            _add(d, path=f"/usr/lib/postgresql/{d}/bin/postgres", source="apt", formula=f"postgresql-{d}", slot=d)
+                except OSError:
+                    pass
+            elif os_name == "windows":
+                for pdir in glob.glob(r"C:\Program Files\PostgreSQL\*"):
+                    d = os.path.basename(pdir)
+                    if re.match(r"^\d+", d):
+                        _add(d, path=os.path.join(pdir, "bin", "postgres.exe"), source="system", slot=d)
+
+        elif key == "rust":
+            tc_root = os.path.expanduser("~/.rustup/toolchains")
+            if os.path.isdir(tc_root):
+                try:
+                    for d in sorted(os.listdir(tc_root), reverse=True):
+                        _add(d.split("-")[0], path=os.path.join(tc_root, d, "bin", "rustc"), source="rustup", slot=d.split("-")[0])
+                except OSError:
+                    pass
+
+        elif key == "flutter":
+            for fl_root, src_lbl in (("/opt/flutter-versions", "managed"), (os.path.expanduser("~/fvm/versions"), "fvm")):
+                if os.path.isdir(fl_root):
+                    try:
+                        for d in sorted(os.listdir(fl_root), reverse=True):
+                            if os.path.isdir(os.path.join(fl_root, d)):
+                                _add(d, path=os.path.join(fl_root, d, "bin", "flutter"), source=src_lbl, slot=d)
+                    except OSError:
+                        pass
+
+        elif key == "ruby":
+            rb_root = os.path.expanduser("~/.rbenv/versions")
+            if os.path.isdir(rb_root):
+                try:
+                    for d in sorted(os.listdir(rb_root), reverse=True):
+                        if re.match(r"^\d+\.\d+", d):
+                            _add(d, path=os.path.join(rb_root, d, "bin", "ruby"), source="rbenv", slot=".".join(d.split(".")[:2]))
+                except OSError:
+                    pass
+
+        elif key == "golang":
+            go_sdk = os.path.expanduser("~/sdk")
+            if os.path.isdir(go_sdk):
+                try:
+                    for d in sorted(os.listdir(go_sdk), reverse=True):
+                        m = re.match(r"^go(\d+\.\d+(?:\.\d+)?)", d)
+                        if m:
+                            _add(m.group(1), path=os.path.join(go_sdk, d, "bin", "go"), source="go-sdk", slot=".".join(m.group(1).split(".")[:2]))
+                except OSError:
+                    pass
+
+        # 4. Always include detected primary version if not already captured
+        if primary_version:
+            clean_prim = re.search(r"(\d+\.\d+(?:\.\d+)?)", primary_version)
+            lbl = clean_prim.group(1) if clean_prim else primary_version[:24]
+            _add(lbl, path=primary_binary or "", source="system", slot=normalize_version_slot(lbl))
+
+        # 5. Mark active/default version
+        defaults = cls._load_default_versions()
+        preferred = defaults.get(key, "")
+        active_marked = False
+        if preferred:
+            for item in found:
+                if item["version"] == preferred or item["slot"] == normalize_version_slot(preferred):
+                    item["active"] = True
+                    active_marked = True
+                    break
+        if not active_marked and primary_binary:
+            real_prim = os.path.realpath(primary_binary)
+            for item in found:
+                if item.get("path") and os.path.realpath(item["path"]) == real_prim:
+                    item["active"] = True
+                    active_marked = True
+                    break
+        if not active_marked and found:
+            found[0]["active"] = True
+
+        return found
 
     @classmethod
     def get_service_dir(cls, service_key: str) -> str:
@@ -2506,19 +2980,29 @@ class PackageManagerService:
 
         elif os_name == "darwin":
             brew_pkg = spec.get("brew_pkg")
-            brew_bin = shutil.which("brew") or (
-                "/opt/homebrew/bin/brew" if os.path.isfile("/opt/homebrew/bin/brew")
-                else ("/usr/local/bin/brew" if os.path.isfile("/usr/local/bin/brew") else None)
-            )
+            brew_bin = cls._find_brew_bin()
             if brew_pkg and brew_bin:
-                cask_flag = "--cask " if spec.get("brew_cask") else ""
-                rc, out, _ = await cls.run_shell(f"brew list {cask_flag}--versions {brew_pkg} 2>/dev/null", timeout=8.0)
-                if rc == 0 and out:
-                    installed = True
-                    parts = out.split()
-                    version = parts[1] if len(parts) > 1 else ""
+                if spec.get("brew_cask"):
+                    rc, out, _ = await cls.run_shell(f'"{brew_bin}" list --cask --versions {brew_pkg} 2>/dev/null', timeout=8.0)
+                    if rc == 0 and out:
+                        installed = True
+                        parts = out.split()
+                        version = parts[1] if len(parts) > 1 else ""
+                else:
+                    brew_map = await cls._get_brew_installed_map()
+                    if brew_pkg in brew_map:
+                        installed = True
+                        version = brew_map[brew_pkg]
+                    else:
+                        prefixes = _BREW_FORMULA_PREFIXES.get(key) or (brew_pkg.split("@")[0],)
+                        for f_name, f_ver in brew_map.items():
+                            if any(f_name == p or f_name.startswith(f"{p}@") for p in prefixes):
+                                installed = True
+                                version = f_ver
+                                brew_pkg = f_name
+                                break
                 if installed and not spec.get("serverless") and not spec.get("brew_cask"):
-                    _, sout, _ = await cls.run_shell(f"brew services info {brew_pkg} --json 2>/dev/null", timeout=6.0)
+                    _, sout, _ = await cls.run_shell(f'"{brew_bin}" services info {brew_pkg} --json 2>/dev/null', timeout=6.0)
                     if '"running": true' in sout or '"status": "started"' in sout:
                         running = True
             if not installed and binary_path:
@@ -2582,6 +3066,12 @@ class PackageManagerService:
         if key == "sqlite" and not installed:
             installed = bool(binary_path)
 
+        installed_versions = await cls.detect_installed_versions(key, primary_version=version, primary_binary=binary_path)
+        if installed_versions and not installed:
+            installed = True
+            if not version:
+                version = installed_versions[0]["version"]
+
         install_cmd, uninstall_cmd, manager = cls._build_commands(spec, os_name, active_service, matched_pkg, pkg_key=key)
         return {
             "name": name,
@@ -2591,6 +3081,8 @@ class PackageManagerService:
             "is_active": running,
             "status": "running" if running else "stopped",
             "version": version,
+            "installed_versions": installed_versions,
+            "multi_version": key in MULTI_VERSION_PROGRAMS,
             "binary_path": binary_path,
             "install_command": install_cmd,
             "uninstall_command": uninstall_cmd,
@@ -2680,19 +3172,11 @@ class PackageManagerService:
                 install_cmd = fallback_cmd
                 manager = fallback_mgr
 
-            # Adjust versioned winget ID for PHP / PostgreSQL if user selected a specific version
+            # Adjust versioned winget ID for multi-version runtimes/DBs when user selected a specific version
             win_cmd = install_cmd
             if version and version.lower() not in ("", "latest") and spec.get("winget_id"):
                 wid = spec["winget_id"]
-                target_wid = wid
-                if key == "php-fpm":
-                    m = re.match(r"^(\d+\.\d+)", version.strip())
-                    if m:
-                        target_wid = f"PHP.PHP.{m.group(1)}"
-                elif key == "postgresql":
-                    m = re.match(r"^(\d+)", version.strip())
-                    if m:
-                        target_wid = f"PostgreSQL.PostgreSQL.{m.group(1)}"
+                target_wid = cls._resolve_versioned_winget_id(key, version, wid)
                 if target_wid != wid:
                     win_cmd = win_cmd.replace(wid, target_wid)
 
@@ -2700,13 +3184,15 @@ class PackageManagerService:
             after = await cls.detect_package(key)
             res["installed"] = after["installed"] or bool(res.get("success"))
             res["version"] = after["version"]
+            res["installed_versions"] = after.get("installed_versions", [])
             res["manager"] = manager
             return res
 
         if os_name == "linux":
             if shutil.which("apt-get") and spec.get("apt_pkg"):
-                pkg = spec.get("apt_pkg", "")
+                pkg = cls._resolve_versioned_apt_pkg(key, version, spec.get("apt_pkg", ""))
                 inner_cmd = f"DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y {pkg}"
+                install_cmd = f"sudo apt-get update && sudo apt-get install -y {pkg}"
             elif shutil.which("dnf") and spec.get("dnf_pkg"):
                 pkg = spec.get("dnf_pkg", "")
                 inner_cmd = f"dnf install -y {pkg}"
@@ -2718,16 +3204,42 @@ class PackageManagerService:
             else:
                 inner_cmd = install_cmd.replace("sudo ", "")
 
+            # Honor selected .NET SDK channel (e.g. 9.0, 8.0 LTS, 6.0, 10.0) on Linux — installs side-by-side in /usr/share/dotnet/sdk/
+            if key == "dotnet" and "--channel " in inner_cmd:
+                channel = "8.0"
+                if version and version.lower() not in ("", "latest"):
+                    m_ch = re.match(r"^(\d+\.\d+)", version.strip())
+                    if m_ch:
+                        channel = m_ch.group(1)
+                    elif re.match(r"^(\d+)$", version.strip()):
+                        channel = f"{version.strip()}.0"
+                elif version and version.lower() == "latest":
+                    channel = "9.0"
+                inner_cmd = re.sub(r"--channel\s+\S+", f"--channel {channel}", inner_cmd)
+                install_cmd = re.sub(r"--channel\s+\S+", f"--channel {channel}", install_cmd)
+
+            # Honor selected Flutter SDK channel/tag (e.g. stable, beta, 3.29) side-by-side in /opt/flutter-versions/<ref>
+            if key == "flutter" and " -b " in inner_cmd and version and version.lower() not in ("", "latest"):
+                fl_ref = re.sub(r"[^A-Za-z0-9._-]", "", version.strip())
+                if fl_ref:
+                    target_dir = f"/opt/flutter-versions/{fl_ref}"
+                    inner_cmd = (
+                        f"mkdir -p /opt/flutter-versions && rm -rf {target_dir} && "
+                        f"git clone --depth 1 -b {fl_ref} https://github.com/flutter/flutter.git {target_dir} && "
+                        f"git config --global --add safe.directory {target_dir} && "
+                        f"ln -sf {target_dir}/bin/flutter /usr/local/bin/flutter && "
+                        f"ln -sf {target_dir}/bin/dart /usr/local/bin/dart && "
+                        f"FLUTTER_SUPPRESS_ANALYTICS=true {target_dir}/bin/flutter --version --suppress-analytics"
+                    )
+                    install_cmd = inner_cmd
+
             if not spec.get("serverless") and spec.get("service_names"):
                 svc = spec["service_names"][0]
                 inner_cmd += f" && (systemctl enable --now {svc} 2>/dev/null || true)"
 
             res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd, task_id=task_id)
         elif os_name == "darwin":
-            brew_bin = shutil.which("brew") or (
-                "/opt/homebrew/bin/brew" if os.path.isfile("/opt/homebrew/bin/brew")
-                else ("/usr/local/bin/brew" if os.path.isfile("/usr/local/bin/brew") else None)
-            )
+            brew_bin = cls._find_brew_bin()
             if not brew_bin:
                 return {
                     "success": False,
@@ -2736,23 +3248,86 @@ class PackageManagerService:
                     "message": "Homebrew is not installed on macOS. Install Homebrew and run the command in Terminal.",
                 }
             brew_pkg = spec.get("brew_pkg", "")
-            inner_cmd = install_cmd.replace("brew ", f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" ')
-            if not spec.get("serverless") and not spec.get("brew_cask") and brew_pkg:
-                inner_cmd += f' && ("{brew_bin}" services start {brew_pkg} 2>/dev/null || true)'
-            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd, task_id=task_id)
+            target_formula = (
+                cls._resolve_versioned_brew_formula(key, version, brew_pkg)
+                if not spec.get("brew_cask")
+                else brew_pkg
+            )
+            tap = f"brew tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
+            if spec.get("brew_cask"):
+                versioned_display = f"{tap}brew install --cask {target_formula}"
+            else:
+                versioned_display = f"{tap}brew install {target_formula}"
+            inner_cmd = versioned_display.replace("brew ", f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" ')
+            if not spec.get("serverless") and not spec.get("brew_cask") and target_formula:
+                inner_cmd += f' && ("{brew_bin}" services start {target_formula} 2>/dev/null || true)'
+            res = await cls.run_privileged(inner_cmd, display_cmd=versioned_display, task_id=task_id)
+            await cls._get_brew_installed_map(force=True)
         else:
             res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, task_id=task_id)
 
         after = await cls.detect_package(key)
         res["installed"] = after["installed"]
         res["version"] = after["version"]
+        res["installed_versions"] = after.get("installed_versions", [])
         res["manager"] = manager
         if res["success"] and not after["installed"]:
             res["installed"] = True
         return res
 
     @classmethod
-    async def uninstall_package(cls, name: str) -> Dict[str, Any]:
+    async def set_default_version(cls, name: str, version: str) -> Dict[str, Any]:
+        """Switch the active/default installed native version for a multi-version program."""
+        key = name.lower()
+        spec = PACKAGE_CATALOG.get(key)
+        if not spec:
+            return {"success": False, "message": f"Unknown package '{name}'."}
+        slot = normalize_version_slot(version)
+        info = await cls.detect_package(key)
+        versions = info.get("installed_versions", [])
+        match = next(
+            (v for v in versions if v["version"] == version or v["slot"] == slot or v["version"].startswith(slot)),
+            None,
+        )
+        if not match:
+            return {"success": False, "message": f"Version '{version}' is not currently installed for {spec['display_name']}."}
+
+        os_name = get_os_type()
+        if os_name == "darwin" and match.get("source") == "homebrew" and match.get("formula"):
+            brew_bin = cls._find_brew_bin()
+            if brew_bin:
+                # Unlink sibling formulas then force-link the selected formula
+                for other in versions:
+                    if other.get("source") == "homebrew" and other.get("formula") and other["formula"] != match["formula"]:
+                        await cls.run_shell(f'"{brew_bin}" unlink {other["formula"]} 2>/dev/null || true', timeout=15.0)
+                await cls.run_shell(f'"{brew_bin}" link --overwrite --force {match["formula"]} 2>/dev/null || true', timeout=20.0)
+                await cls._get_brew_installed_map(force=True)
+
+        # Also symlink into CrossPanel's managed bin dir so CrossPanel commands prefer the chosen version
+        managed_bin = os.path.join(settings.DATA_DIR, "bin")
+        os.makedirs(managed_bin, exist_ok=True)
+        target_path = match.get("path") or ""
+        if target_path and os.path.isfile(target_path) and os.name != "nt":
+            primary_bin_name = (spec.get("binaries") or [os.path.basename(target_path)])[0]
+            link_path = os.path.join(managed_bin, primary_bin_name)
+            try:
+                if os.path.lexists(link_path):
+                    os.unlink(link_path)
+                os.symlink(target_path, link_path)
+            except OSError:
+                pass
+
+        cls._save_default_version(key, match["version"])
+        updated = await cls.detect_package(key)
+        return {
+            "success": True,
+            "active_version": match["version"],
+            "installed_versions": updated.get("installed_versions", []),
+            "message": f"Active {spec['display_name']} version switched to {match['version']}.",
+        }
+
+    @classmethod
+    async def uninstall_package(cls, name: str, version: Optional[str] = None) -> Dict[str, Any]:
         key = name.lower()
         spec = PACKAGE_CATALOG.get(key)
         if not spec:
@@ -2761,6 +3336,72 @@ class PackageManagerService:
         os_name = get_os_type()
         info = await cls.detect_package(key)
         active_service = info["system_name"]
+
+        # Version-scoped uninstall: remove ONLY the requested version without touching sibling versions
+        if version and version.strip() and version.strip().lower() != "latest":
+            slot = normalize_version_slot(version)
+            managed_ver_dir = os.path.join(settings.DATA_DIR, "versions", key, slot or version.strip())
+            if os.path.isdir(managed_ver_dir):
+                shutil.rmtree(managed_ver_dir, ignore_errors=True)
+                after = await cls.detect_package(key)
+                return {
+                    "success": True,
+                    "requires_terminal": False,
+                    "installed": after["installed"],
+                    "installed_versions": after.get("installed_versions", []),
+                    "message": f"Removed {spec['display_name']} {version} from managed versions.",
+                }
+            if os_name == "darwin":
+                brew_bin = cls._find_brew_bin()
+                brew_map = await cls._get_brew_installed_map()
+                target_formula = ""
+                for iv in info.get("installed_versions", []):
+                    if iv.get("source") == "homebrew" and (iv["version"] == version or iv["slot"] == slot):
+                        target_formula = iv.get("formula") or ""
+                        break
+                if not target_formula:
+                    cand = cls._resolve_versioned_brew_formula(key, version, spec.get("brew_pkg", ""))
+                    if cand in brew_map:
+                        target_formula = cand
+                if brew_bin and target_formula:
+                    disp = f"brew uninstall {target_formula}"
+                    inner = f'"{brew_bin}" services stop {target_formula} 2>/dev/null || true; "{brew_bin}" uninstall {target_formula}'
+                    res = await cls.run_privileged(inner, display_cmd=disp)
+                    await cls._get_brew_installed_map(force=True)
+                    after = await cls.detect_package(key)
+                    res["installed"] = after["installed"]
+                    res["installed_versions"] = after.get("installed_versions", [])
+                    res["manager"] = "homebrew"
+                    return res
+            elif os_name == "linux":
+                if key == "flutter":
+                    fl_dir = f"/opt/flutter-versions/{re.sub(r'[^A-Za-z0-9._-]', '', version.strip())}"
+                    if os.path.isdir(fl_dir):
+                        res = await cls.run_privileged(f"rm -rf {fl_dir}", display_cmd=f"sudo rm -rf {fl_dir}")
+                        after = await cls.detect_package(key)
+                        res["installed"] = after["installed"]
+                        res["installed_versions"] = after.get("installed_versions", [])
+                        return res
+                if shutil.which("apt-get") and spec.get("apt_pkg"):
+                    ver_pkg = cls._resolve_versioned_apt_pkg(key, version, "")
+                    if ver_pkg:
+                        disp = f"sudo apt-get remove --purge -y {ver_pkg}"
+                        inner = f"DEBIAN_FRONTEND=noninteractive apt-get remove --purge -y {ver_pkg}"
+                        res = await cls.run_privileged(inner, display_cmd=disp)
+                        after = await cls.detect_package(key)
+                        res["installed"] = after["installed"]
+                        res["installed_versions"] = after.get("installed_versions", [])
+                        res["manager"] = "apt"
+                        return res
+            elif os_name == "windows" and spec.get("winget_id"):
+                wid = cls._resolve_versioned_winget_id(key, version, spec["winget_id"])
+                cmd = f"winget uninstall --id {wid} -e --silent"
+                res = await cls.run_privileged(cmd, display_cmd=cmd)
+                after = await cls.detect_package(key)
+                res["installed"] = after["installed"]
+                res["installed_versions"] = after.get("installed_versions", [])
+                res["manager"] = "winget"
+                return res
 
         # Remove CrossPanel portable Windows installation cleanly first if present
         if os_name == "windows":

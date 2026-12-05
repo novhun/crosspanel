@@ -15,6 +15,7 @@ import type {
   GitProviderName,
   GitProvidersResponse,
   GitRepoItem,
+  InstalledProgramVersion,
   PortCheckResult,
 } from "@/types/deploy.types";
 
@@ -23,10 +24,18 @@ const BASE_URL = (import.meta.env["VITE_API_URL"] as string) || "/api";
 export interface DeployInstallResponse {
   success: boolean;
   app_name?: string;
+  app_type?: "program" | "web_app";
+  instance_name?: string;
+  version?: string;
+  port?: number;
   mode: "native" | "docker" | string;
   requires_terminal?: boolean;
   command?: string;
   output?: string;
+  website_created?: boolean;
+  website_id?: number | null;
+  website_domain?: string | null;
+  installed_versions?: InstalledProgramVersion[];
   message: string;
   app?: DeployedApp;
 }
@@ -75,10 +84,30 @@ export const deployApi = {
     version?: string;
     port?: number;
     instance_name?: string;
+    domain?: string;
+    engine?: string;
+    ssl?: boolean;
+    redirect_https?: boolean;
+    create_website?: boolean;
+    create_new?: boolean;
+    env_vars?: Record<string, string>;
   }) => apiClient.post<DeployInstallResponse>("/deploy/install", payload, { timeoutMs: 1800000 }),
 
-  uninstallApp: (payload: { app_name: string; mode: "native" | "docker" }) =>
+  uninstallApp: (payload: {
+    app_name: string;
+    mode: "native" | "docker";
+    version?: string;
+    instance_name?: string;
+  }) =>
     apiClient.post<DeployInstallResponse>("/deploy/uninstall", payload, { timeoutMs: 600000 }),
+
+  setProgramDefaultVersion: (payload: { app_name: string; version: string }) =>
+    apiClient.post<{
+      success: boolean;
+      active_version?: string;
+      installed_versions?: InstalledProgramVersion[];
+      message: string;
+    }>("/deploy/programs/default-version", payload),
 
   deployOneClick: (payload: {
     name: string;
@@ -149,7 +178,15 @@ export const deployApi = {
       `/deploy/apps/${appId}/rotate-webhook`
     ),
 
-  updateSettings: (appId: number, payload: Partial<Omit<DeployProjectSettingsPayload, "port">> & { port?: number }) =>
+  updateSettings: (
+    appId: number,
+    payload: Partial<Omit<DeployProjectSettingsPayload, "port">> & {
+      port?: number;
+      engine?: string;
+      websocket?: boolean;
+      restartNow?: boolean;
+    }
+  ) =>
     apiClient.put<{
       success: boolean;
       message: string;

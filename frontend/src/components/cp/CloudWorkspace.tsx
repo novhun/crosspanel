@@ -40,6 +40,7 @@ import { cn } from "@/lib/utils";
 import { Btn, PageHeader, Panel, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
 import { CloudPanelControl } from "./CloudPanelControl";
+import { confirmAction } from "./ConfirmActionDialog";
 import {
   cloudApi,
   type CloudCapabilityFeature,
@@ -450,6 +451,13 @@ export function CloudWorkspace() {
   });
   const [gdriveLoginBusy, setGdriveLoginBusy] = useState(false);
 
+  // Remote CrossPanel Node direct sign-in state
+  const [cpRemoteUser, setCpRemoteUser] = useState("admin");
+  const [cpRemotePass, setCpRemotePass] = useState("");
+  const [cpRemoteOtp, setCpRemoteOtp] = useState("");
+  const [cpRemoteNeeds2fa, setCpRemoteNeeds2fa] = useState(false);
+  const [cpLoginBusy, setCpLoginBusy] = useState(false);
+
   const loadAll = async () => {
     if (isTestMode) return;
     try {
@@ -602,6 +610,10 @@ export function CloudWorkspace() {
   const openAddModal = (preset?: CloudProviderPreset) => {
     const p = preset || providers[0] || defaultPresets[0]!;
     setEditingId(null);
+    setCpRemoteUser("admin");
+    setCpRemotePass("");
+    setCpRemoteOtp("");
+    setCpRemoteNeeds2fa(false);
     setForm({
       name: p.name,
       provider: p.id,
@@ -617,6 +629,10 @@ export function CloudWorkspace() {
 
   const openEditModal = (c: CloudConnectionItem) => {
     setEditingId(c.id);
+    setCpRemoteUser(String(c.meta?.["remote_username"] || "admin"));
+    setCpRemotePass("");
+    setCpRemoteOtp("");
+    setCpRemoteNeeds2fa(false);
     const normalizedAuthType =
       c.provider === "cloudflare" && c.auth_header.trim().toLowerCase() === "authorization" && c.auth_type === "api_key"
         ? "bearer"
@@ -634,8 +650,73 @@ export function CloudWorkspace() {
     setModalOpen(true);
   };
 
+  const handleCrossPanelRemoteLogin = async () => {
+    const baseUrl = form.base_url.trim();
+    const username = cpRemoteUser.trim();
+    const password = cpRemotePass;
+    if (!baseUrl) {
+      toast.error("Enter the Remote CrossPanel Base API URL first.");
+      return;
+    }
+    if (!username || !password) {
+      toast.error("Enter the remote CrossPanel username and password.");
+      return;
+    }
+    setCpLoginBusy(true);
+    try {
+      const res = await cloudApi.loginRemoteCrossPanel({
+        base_url: baseUrl,
+        username,
+        password,
+        ...(cpRemoteOtp.trim() ? { otp_code: cpRemoteOtp.trim() } : {}),
+        conn_id: editingId,
+        ...(form.name.trim() ? { name: form.name.trim() } : {}),
+        ...(form.region !== undefined ? { region: form.region } : {}),
+      });
+      if (res.requires_2fa) {
+        setCpRemoteNeeds2fa(true);
+        toast.info(res.message || "Enter the 6-digit 2FA code from your authenticator app.");
+        return;
+      }
+      if (res.success && res.access_token) {
+        setCpRemotePass("");
+        setCpRemoteOtp("");
+        setCpRemoteNeeds2fa(false);
+        if (res.connection && editingId !== null) {
+          setConnections((prev) => prev.map((c) => (c.id === editingId ? res.connection! : c)));
+          broadcastSync("cloud", "updated");
+          toast.success(res.message || "Signed in and saved remote CrossPanel token");
+          setModalOpen(false);
+        } else {
+          setForm((f) => ({
+            ...f,
+            base_url: res.base_url || f.base_url,
+            auth_type: "bearer",
+            auth_header: "Authorization",
+            api_token: res.access_token || "",
+            meta: {
+              ...(f.meta || {}),
+              remote_username: res.user?.username || username,
+            },
+          }));
+          toast.success(res.message ? `${res.message} Click Save Connection to finish.` : "Signed in! Click Save Connection to finish.");
+        }
+      } else {
+        toast.error(res.message || "Remote CrossPanel sign-in failed");
+      }
+    } catch (err: any) {
+      toast.error((err?.detail as any)?.detail || err?.message || "Remote CrossPanel sign-in failed");
+    } finally {
+      setCpLoginBusy(false);
+    }
+  };
+
   const handleSaveConnection = async (e: FormEvent) => {
     e.preventDefault();
+    if (form.provider === "crosspanel" && /^https?:\/\//i.test((form.api_token || "").trim())) {
+      toast.error("API Token looks like a URL instead of a credential. Sign in above or paste a valid JWT / cp_live_ API key.");
+      return;
+    }
     try {
       if (editingId !== null) {
         const updated = await cloudApi.updateConnection(editingId, form);
@@ -675,13 +756,23 @@ export function CloudWorkspace() {
   };
 
   const handleDelete = async (c: CloudConnectionItem) => {
+    const confirmed = await confirmAction({
+      title: `Remove Cloud Connection "${c.name}"?`,
+      description: `Confirm permanently deleting the "${c.name}" (${c.provider}) connection profile and its stored credentials from CrossPanel.`,
+      target: `${c.name} (${c.provider})`,
+      category: "Cloud Profile Removal",
+      impact: "Linked tunnels, DNS sync, backup destinations, and remote node controls relying on this connection will stop working.",
+      tone: "danger",
+      confirmLabel: "Yes, Remove Connection",
+    });
+    if (!confirmed) return;
     try {
       await cloudApi.deleteConnection(c.id);
       setConnections((prev) => prev.filter((item) => item.id !== c.id));
       broadcastSync("cloud", "deleted");
-      toast.success(`Removed ${c.name}`);
+      toast.success(`Cloud connection "${c.name}" removed.`);
     } catch (err: any) {
-      toast.error(err?.message || "Failed to delete connection");
+      toast.error(err?.message || "Failed to delete connection.");
     }
   };
 
@@ -693,6 +784,26 @@ export function CloudWorkspace() {
       setDnsIp("");
       setDnsProxied(true);
       return;
+    }
+    const readOnlyActions = new Set(["inspect_dns", "inspect_actions", "status", "list", "inspect"]);
+    if (!readOnlyActions.has(action)) {
+      const lower = action.toLowerCase();
+      const isDanger = ["shutdown", "power_off", "destroy", "delete", "stop", "purge_cache", "terminate"].some((k) =>
+        lower.includes(k)
+      );
+      const actionLabel = action.replace(/_/g, " ");
+      const confirmed = await confirmAction({
+        title: `Execute "${actionLabel}" on "${item.name}"?`,
+        description: `Confirm dispatching remote cloud action "${actionLabel}" against resource "${item.name}" (${item.kind}).`,
+        target: `${item.name} (${item.kind})`,
+        category: "Remote Cloud Action",
+        impact: isDanger
+          ? "This remote cloud operation can cause immediate service downtime, cache invalidation, or irreversible state changes on the provider."
+          : "This operation will be executed immediately via the connected cloud provider API.",
+        tone: isDanger ? "danger" : "warning",
+        confirmLabel: `Yes, Execute ${actionLabel}`,
+      });
+      if (!confirmed) return;
     }
     setBusyTarget(`${item.id}:${action}`);
     try {
@@ -783,6 +894,21 @@ export function CloudWorkspace() {
         toast.error("Custom headers JSON is invalid.");
         return;
       }
+    }
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(reqMethod.toUpperCase())) {
+      const confirmed = await confirmAction({
+        title: `Send ${reqMethod.toUpperCase()} Request to ${selectedConn.name}?`,
+        description: `Confirm executing an authenticated ${reqMethod.toUpperCase()} API call to "${reqPath.trim() || "/"}" on "${selectedConn.name}".`,
+        target: `${reqMethod.toUpperCase()} ${reqPath.trim() || "/"}`,
+        category: "Cloud API Execution",
+        impact:
+          reqMethod.toUpperCase() === "DELETE"
+            ? "DELETE requests can permanently remove remote resources on the target server or cloud provider."
+            : "This API request may modify remote server state, trigger jobs, or alter cloud resources.",
+        tone: reqMethod.toUpperCase() === "DELETE" ? "danger" : "warning",
+        confirmLabel: `Yes, Send ${reqMethod.toUpperCase()}`,
+      });
+      if (!confirmed) return;
     }
     setReqRunning(true);
     try {
@@ -1603,6 +1729,16 @@ export function CloudWorkspace() {
                         variant="outline"
                         disabled={!h.enabled}
                         onClick={async () => {
+                          const confirmed = await confirmAction({
+                            title: `Trigger Webhook "${h.name}" Now?`,
+                            description: `Confirm firing webhook "${h.name}" to execute ${h.feature}.${h.action}(${h.target || "host"}) immediately.`,
+                            target: `${h.feature}.${h.action}(${h.target || "host"})`,
+                            category: "Webhook Execution",
+                            impact: "This executes the real configured panel control action on your server immediately.",
+                            tone: "warning",
+                            confirmLabel: "Yes, Trigger Webhook",
+                          });
+                          if (!confirmed) return;
                           try {
                             const res = await cloudApi.testWebhook(h.id);
                             if (res.success) toast.success(res.message);
@@ -1621,9 +1757,23 @@ export function CloudWorkspace() {
                         size="sm"
                         variant="ghost"
                         onClick={async () => {
+                          const confirmed = await confirmAction({
+                            title: `${h.enabled ? "Pause" : "Enable"} Webhook "${h.name}"?`,
+                            description: h.enabled
+                              ? `Confirm pausing webhook "${h.name}". Incoming HTTP triggers to this endpoint will be rejected until re-enabled.`
+                              : `Confirm enabling webhook "${h.name}" so external callers can invoke ${h.feature}.${h.action}.`,
+                            target: h.name,
+                            category: "Webhook Access Control",
+                            impact: h.enabled
+                              ? "External CI/CD pipelines or automation calls to this URL will fail while paused."
+                              : "External services holding this URL and secret will be able to trigger panel operations.",
+                            tone: "warning",
+                            confirmLabel: h.enabled ? "Yes, Pause Webhook" : "Yes, Enable Webhook",
+                          });
+                          if (!confirmed) return;
                           const updated = await cloudApi.toggleWebhook(h.id);
                           setWebhooks((prev) => prev.map((item) => (item.id === h.id ? updated : item)));
-                          toast.success(updated.enabled ? "Webhook enabled" : "Webhook paused");
+                          toast.success(updated.enabled ? "Webhook enabled." : "Webhook paused.");
                         }}
                       >
                         <Power className="h-3.5 w-3.5" />
@@ -1652,9 +1802,19 @@ export function CloudWorkspace() {
                         size="sm"
                         variant="ghost"
                         onClick={async () => {
+                          const confirmed = await confirmAction({
+                            title: `Rotate Token for Webhook "${h.name}"?`,
+                            description: "Confirm generating a new secret URL token for this automation webhook.",
+                            target: h.name,
+                            category: "Credential Rotation",
+                            impact: "The previous webhook URL will immediately stop working. Update external callers with the newly generated URL.",
+                            tone: "warning",
+                            confirmLabel: "Yes, Rotate Token",
+                          });
+                          if (!confirmed) return;
                           const updated = await cloudApi.rotateWebhook(h.id);
                           setWebhooks((prev) => prev.map((item) => (item.id === h.id ? updated : item)));
-                          toast.success("Rotated webhook URL token");
+                          toast.success("Webhook URL token rotated securely.");
                         }}
                       >
                         <KeyRound className="h-3.5 w-3.5" />
@@ -1667,9 +1827,19 @@ export function CloudWorkspace() {
                         className="ml-auto text-destructive"
                         aria-label={`Delete ${h.name}`}
                         onClick={async () => {
+                          const confirmed = await confirmAction({
+                            title: `Delete Webhook "${h.name}"?`,
+                            description: `Confirm permanently deleting webhook "${h.name}" (${h.feature}.${h.action}).`,
+                            target: h.name,
+                            category: "Webhook Removal",
+                            impact: "This endpoint will be permanently removed and any external services invoking it will receive HTTP 404.",
+                            tone: "danger",
+                            confirmLabel: "Yes, Delete Webhook",
+                          });
+                          if (!confirmed) return;
                           await cloudApi.deleteWebhook(h.id);
                           setWebhooks((prev) => prev.filter((item) => item.id !== h.id));
-                          toast.success("Webhook deleted");
+                          toast.success(`Webhook "${h.name}" deleted.`);
                         }}
                       >
                         <Trash2 className="h-4 w-4" />
@@ -1840,6 +2010,24 @@ export function CloudWorkspace() {
                 <span className="font-mono text-muted-foreground">{reqResult.latency_ms} ms</span>
                 <span className="break-all font-mono text-muted-foreground">{reqResult.url}</span>
               </div>
+              {reqResult.status_code === 401 && selectedConn && (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="font-semibold text-destructive">Authentication required on {selectedConn.name}</p>
+                    <p className="text-muted-foreground">
+                      {selectedConn.provider === "crosspanel"
+                        ? !selectedConn.has_token || selectedConn.masked_token.toLowerCase().startsWith("http")
+                          ? "The saved API token is missing or looks like a URL instead of a JWT / cp_live_ API key. Click Edit & Sign In to authenticate with the remote CrossPanel node."
+                          : "The remote CrossPanel node rejected the saved token (invalid or expired). Click Edit & Sign In to fetch a fresh JWT token or update your API key."
+                        : "The target API rejected the saved credentials. Click Edit Credentials to update the token or auth header."}
+                    </p>
+                  </div>
+                  <Button type="button" size="sm" variant="outline" onClick={() => openEditModal(selectedConn)}>
+                    <KeyRound className="mr-1.5 h-3.5 w-3.5" />
+                    {selectedConn.provider === "crosspanel" ? "Edit & Sign In" : "Edit Credentials"}
+                  </Button>
+                </div>
+              )}
               <pre className="max-h-96 overflow-auto rounded-xl border border-border bg-secondary/60 p-4 font-mono text-xs">
                 {reqResult.error ? reqResult.error : JSON.stringify(reqResult.data, null, 2)}
               </pre>
@@ -2307,16 +2495,100 @@ export function CloudWorkspace() {
               </div>
             )}
 
+            {form.provider === "crosspanel" && (
+              <div className="space-y-3 rounded-xl border border-primary/30 bg-secondary/25 p-4">
+                <div>
+                  <p className="text-sm font-semibold">Sign in to Remote CrossPanel Node</p>
+                  <p className="text-xs text-muted-foreground">
+                    Authenticate with the remote node&apos;s username and password to automatically fetch a JWT Bearer token — or paste a JWT / <code className="font-mono text-foreground">cp_live_</code> API key manually below.
+                  </p>
+                </div>
+
+                {editingId !== null && (() => {
+                  const currentConn = connections.find((c) => c.id === editingId);
+                  if (!currentConn) return null;
+                  if (!currentConn.has_token || currentConn.masked_token.toLowerCase().startsWith("http")) {
+                    return (
+                      <p className="rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                        Current saved token is missing or looks like a URL (<span className="font-mono">{currentConn.masked_token || "empty"}</span>). Sign in below or paste a valid token to fix HTTP 401 errors.
+                      </p>
+                    );
+                  }
+                  return null;
+                })()}
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Remote Username or Email</span>
+                    <input
+                      className={inputCls}
+                      placeholder="admin"
+                      autoComplete="username"
+                      value={cpRemoteUser}
+                      onChange={(e) => setCpRemoteUser(e.target.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Remote Password</span>
+                    <input
+                      type="password"
+                      className={inputCls}
+                      placeholder="Remote panel password"
+                      autoComplete="new-password"
+                      value={cpRemotePass}
+                      onChange={(e) => setCpRemotePass(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                {cpRemoteNeeds2fa && (
+                  <label className="block space-y-1.5 text-sm">
+                    <span>6-Digit 2FA Authenticator Code</span>
+                    <input
+                      className={`${inputCls} font-mono`}
+                      placeholder="123456"
+                      inputMode="numeric"
+                      value={cpRemoteOtp}
+                      onChange={(e) => setCpRemoteOtp(e.target.value)}
+                    />
+                  </label>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Btn
+                    type="button"
+                    disabled={cpLoginBusy}
+                    onClick={() => void handleCrossPanelRemoteLogin()}
+                    className="w-full sm:w-auto"
+                  >
+                    {cpLoginBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                    {editingId !== null ? "Sign in & Save Token" : "Sign in & Fetch Token"}
+                  </Btn>
+                  {Boolean(form.meta?.["remote_username"]) && (
+                    <span className="text-xs text-success">
+                      Authenticated as <span className="font-semibold">{String(form.meta?.["remote_username"])}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             {form.auth_type !== "none" && (
               <label className="block space-y-1.5 text-sm">
                 <span>API Token / Secret {editingId ? "(leave blank to keep existing)" : ""}</span>
                 <input
                   type="password"
+                  autoComplete="new-password"
                   className={inputCls}
                   placeholder={providers.find((p) => p.id === form.provider)?.token_hint || "Paste API token"}
                   value={form.api_token || ""}
                   onChange={(e) => setForm({ ...form, api_token: e.target.value })}
                 />
+                {form.provider === "crosspanel" && /^https?:\/\//i.test((form.api_token || "").trim()) && (
+                  <span className="block text-xs text-destructive">
+                    This looks like a URL, not an API token. Use Sign in above or paste a CrossPanel JWT or cp_live_ key.
+                  </span>
+                )}
               </label>
             )}
 

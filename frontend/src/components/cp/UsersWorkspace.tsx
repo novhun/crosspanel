@@ -24,6 +24,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { PageHeader, Pill, inputCls } from "./ui";
 import { authApi, TwoFactorSetupResponse, UserProfile } from "@/api/auth.api";
 import { cn } from "@/lib/utils";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export function UsersWorkspace() {
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -127,11 +128,21 @@ export function UsersWorkspace() {
 
   const handleDisableUser2FA = async () => {
     if (!twoFaUser) return;
+    const confirmed = await confirmAction({
+      title: `Disable 2FA for @${twoFaUser.username}?`,
+      description: `Confirm resetting and disabling Two-Factor Authentication for account @${twoFaUser.username} (${twoFaUser.email}).`,
+      target: `@${twoFaUser.username}`,
+      category: "Account Security Override",
+      impact: "This account will no longer require a 6-digit TOTP authenticator code at sign-in until the user re-enrolls a new device.",
+      tone: "danger",
+      confirmLabel: "Yes, Disable 2FA",
+    });
+    if (!confirmed) return;
     setTwoFaBusy(true);
     try {
       const res = await authApi.disableUser2FA(twoFaUser.id);
       if (res.success) {
-        toast.success(res.message);
+        toast.success(res.message || `2FA disabled for @${twoFaUser.username}.`);
         setTwoFaUser(null);
         setTwoFaSetup(null);
         loadUsers();

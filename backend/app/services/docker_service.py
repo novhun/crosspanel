@@ -213,7 +213,7 @@ services:
 services:
   phpmyadmin:
     image: phpmyadmin/phpmyadmin:latest
-    container_name: crosspanel_phpmyadmin
+    container_name: {app_name}_phpmyadmin
     restart: always
     ports:
       - "{port}:80"
@@ -454,6 +454,23 @@ services:
     command: sh -c "while true; do sleep 3600; done"
 """
         },
+        "flutter": {
+            "name": "Flutter SDK",
+            "category": "Runtime",
+            "description": "Official Flutter & Dart SDK container for building Flutter Web apps.",
+            "default_port": 8080,
+            "default_env": {},
+            "compose": """version: '3.8'
+services:
+  flutter:
+    image: ghcr.io/cirruslabs/flutter:stable
+    container_name: {app_name}_flutter
+    restart: always
+    ports:
+      - "{port}:8080"
+    command: sh -c "while true; do sleep 3600; done"
+"""
+        },
         "python": {
             "name": "Python Runtime",
             "category": "Runtime",
@@ -656,7 +673,7 @@ services:
     restart: always
     ports:
       - "{port}:15672"
-      - "5672:5672"
+      - "{amqp_port}:5672"
     environment:
       RABBITMQ_DEFAULT_USER: {RABBITMQ_DEFAULT_USER}
       RABBITMQ_DEFAULT_PASS: {RABBITMQ_DEFAULT_PASS}
@@ -759,7 +776,7 @@ services:
     command: server /data --console-address ":9001"
     ports:
       - "{port}:9000"
-      - "9001:9001"
+      - "{console_port}:9001"
     environment:
       MINIO_ROOT_USER: {MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: {MINIO_ROOT_PASSWORD}
@@ -1063,11 +1080,88 @@ services:
                         pass
         return containers
 
+    @staticmethod
+    def _apply_template_version(compose_content: str, template_key: str, version: Optional[str]) -> str:
+        """Apply a requested version/tag cleanly to the primary service image in a compose template."""
+        import re
+
+        raw = (version or "").strip()
+        if not raw or raw.lower() == "latest":
+            return compose_content
+        clean = re.sub(r"\s*\bLTS\b", "", raw, flags=re.IGNORECASE).strip()
+        clean = re.sub(r"^v(?=\d)", "", clean, flags=re.IGNORECASE)
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", clean):
+            return compose_content
+
+        # Per-template suffix rules so official Docker Hub tags resolve reliably
+        tag_rules = {
+            "wordpress": f"wordpress:{clean}",
+            "nodejs": f"node:{clean}-alpine",
+            "react": f"nginx:alpine",
+            "nextjs": f"node:20-alpine",
+            "vuejs": f"nginx:alpine",
+            "express": f"node:20-alpine",
+            "postgres": f"postgres:{clean}-alpine",
+            "mysql": f"mysql:{clean}",
+            "mariadb": f"mariadb:{clean}",
+            "redis": f"redis:{clean}-alpine",
+            "mongodb": f"mongo:{clean}",
+            "nginx": f"nginx:{clean}-alpine",
+            "apache": f"httpd:{clean}-alpine",
+            "caddy": f"caddy:{clean}-alpine",
+            "traefik": f"traefik:v{clean}",
+            "php-fpm": f"php:{clean}-fpm-alpine",
+            "golang": f"golang:{clean}-alpine",
+            "rust": f"rust:{clean}-alpine",
+            "dotnet": f"mcr.microsoft.com/dotnet/sdk:{clean}",
+            "flutter": f"ghcr.io/cirruslabs/flutter:{clean}",
+            "python": f"python:{clean}-slim",
+            "java": f"eclipse-temurin:{clean}-jdk-alpine",
+            "ruby": f"ruby:{clean}-alpine",
+            "bun": f"oven/bun:{clean}-alpine",
+            "deno": f"denoland/deno:{clean}",
+            "memcached": f"memcached:{clean}-alpine",
+            "rabbitmq": f"rabbitmq:{clean}-management-alpine",
+            "phpmyadmin": f"phpmyadmin/phpmyadmin:{clean}",
+            "grafana": f"grafana/grafana:{clean}",
+            "prometheus": f"prom/prometheus:v{clean}",
+            "gitea": f"gitea/gitea:{clean}",
+            "n8n": f"docker.n8n.io/n8nio/n8n:{clean}",
+            "portainer": f"portainer/portainer-ce:{clean}",
+            "uptime-kuma": f"louislam/uptime-kuma:{clean}",
+            "ghost": f"ghost:{clean}-alpine",
+        }
+        new_img = tag_rules.get(template_key)
+        if not new_img:
+            return compose_content
+
+        # Replace the last image line (for wordpress, db is first and wordpress is second)
+        lines = compose_content.splitlines()
+        target_idx = -1
+        for idx, line in enumerate(lines):
+            if line.strip().startswith("image:"):
+                if template_key == "wordpress" and "mariadb" in line:
+                    continue
+                target_idx = idx
+                break
+        if target_idx >= 0:
+            indent = lines[target_idx][: len(lines[target_idx]) - len(lines[target_idx].lstrip())]
+            lines[target_idx] = f"{indent}image: {new_img}"
+            return "\n".join(lines) + ("\n" if compose_content.endswith("\n") else "")
+        return compose_content
+
     @classmethod
-    async def deploy_template(cls, app_name: str, template_key: str, port: int, env_vars: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    async def deploy_template(
+        cls,
+        app_name: str,
+        template_key: str,
+        port: int,
+        env_vars: Optional[Dict[str, str]] = None,
+        version: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if template_key not in cls.TEMPLATES:
             return {"success": False, "message": f"Template {template_key} not found"}
-        
+
         template_def = cls.TEMPLATES[template_key]
         app_dir = os.path.join(settings.PROJECTS_DIR, app_name)
         os.makedirs(app_dir, exist_ok=True)
@@ -1076,13 +1170,23 @@ services:
         if env_vars:
             combined_env.update(env_vars)
 
+        # Avoid secondary host port collisions when running multiple MinIO / RabbitMQ instances
+        console_port = 9001 if int(port) == 9000 else int(port) + 1
+        amqp_port = 5672 if int(port) == 15672 else max(5673, int(port) - 10000)
+
         # Substitute format variables
-        format_dict = {"app_name": app_name.lower().replace(" ", "_"), "port": port}
+        format_dict = {
+            "app_name": app_name.lower().replace(" ", "_").replace(".", "_"),
+            "port": port,
+            "console_port": console_port,
+            "amqp_port": amqp_port,
+        }
         format_dict.update(combined_env)
 
         compose_content = template_def["compose"]
         for k, v in format_dict.items():
             compose_content = compose_content.replace(f"{{{k}}}", str(v))
+        compose_content = cls._apply_template_version(compose_content, template_key, version)
 
         compose_file = os.path.join(app_dir, "docker-compose.yml")
         with open(compose_file, "w", encoding="utf-8") as f:
@@ -1106,6 +1210,43 @@ services:
                 "app_dir": app_dir,
                 "docker_active": False
             }
+
+    @classmethod
+    async def update_compose_port(
+        cls,
+        app_name: str,
+        old_port: int,
+        new_port: int,
+        restart: bool = True,
+    ) -> Dict[str, Any]:
+        """Rewrite host port binding in a compose stack and optionally recreate the container."""
+        import re
+
+        app_dir = os.path.join(settings.PROJECTS_DIR, app_name)
+        compose_file = os.path.join(app_dir, "docker-compose.yml")
+        if not os.path.isfile(compose_file):
+            return {"success": True, "compose_yaml": "", "updated": False}
+        raw = open(compose_file, "r", encoding="utf-8", errors="replace").read()
+        updated = re.sub(
+            rf'(["\']?){int(old_port)}:(\d+)(["\']?)',
+            rf"\g<1>{int(new_port)}:\g<2>\g<3>",
+            raw,
+            count=1,
+        )
+        if updated == raw:
+            # Fallback: rewrite first port mapping entry
+            updated = re.sub(
+                r'(-\s*["\']?)\d+:(\d+)(["\']?)',
+                rf"\g<1>{int(new_port)}:\g<2>\g<3>",
+                raw,
+                count=1,
+            )
+        with open(compose_file, "w", encoding="utf-8") as f:
+            f.write(updated)
+        if restart and await cls.is_docker_running():
+            res = await cls.run_cmd(["docker", "compose", "up", "-d", "--force-recreate"], cwd=app_dir, timeout=120.0)
+            return {"success": res["success"], "compose_yaml": updated, "updated": True, "message": res["stdout"] or res["stderr"]}
+        return {"success": True, "compose_yaml": updated, "updated": True}
 
     @classmethod
     async def deploy_custom_compose(cls, app_name: str, compose_yaml: str) -> Dict[str, Any]:

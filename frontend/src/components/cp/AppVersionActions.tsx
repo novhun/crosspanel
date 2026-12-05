@@ -1,9 +1,20 @@
 import { useState, useEffect } from "react";
-import { Download, PackagePlus, Cpu, Box, Loader2, Trash2 } from "lucide-react";
+import { Download, PackagePlus, Cpu, Box, Loader2, Trash2, Layers, Plus, Globe, Settings2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { inputCls } from "./ui";
 import { serviceApi } from "@/api/service.api";
+import type { InstalledProgramVersion } from "@/types/deploy.types";
+import { confirmAction } from "./ConfirmActionDialog";
+
+function normalizeSlot(v: string): string {
+  return (v || "")
+    .trim()
+    .replace(/\s*\bLTS\b/gi, "")
+    .replace(/^v(?=\d)/i, "")
+    .trim()
+    .toLowerCase();
+}
 
 export function AppVersionActions({
   name,
@@ -21,13 +32,20 @@ export function AppVersionActions({
   defaultMode = "native",
   installCommand,
   uninstallCommand,
+  appType,
+  multiVersion = false,
+  installedVersions,
+  instancesCount = 0,
+  onOpenCreateInstance,
+  onManageVersions,
+  onManageInstances,
 }: {
   name: string;
   versions: string[];
   onInstallPreview?: ((version: string, mode?: "native" | "docker") => void) | undefined;
   onInstall?: ((version: string, mode: "native" | "docker") => Promise<void> | void) | undefined;
   onDownload?: ((version: string, mode: "native" | "docker") => Promise<void> | void) | undefined;
-  onUninstall?: ((mode: "native" | "docker") => Promise<void> | void) | undefined;
+  onUninstall?: ((mode: "native" | "docker", version?: string) => Promise<void> | void) | undefined;
   allowNative?: boolean | undefined;
   allowDocker?: boolean | undefined;
   installed?: boolean | undefined;
@@ -37,6 +55,13 @@ export function AppVersionActions({
   defaultMode?: "native" | "docker" | undefined;
   installCommand?: string | undefined;
   uninstallCommand?: string | undefined;
+  appType?: "program" | "web_app" | undefined;
+  multiVersion?: boolean | undefined;
+  installedVersions?: InstalledProgramVersion[] | undefined;
+  instancesCount?: number | undefined;
+  onOpenCreateInstance?: ((version: string, mode: "native" | "docker") => void) | undefined;
+  onManageVersions?: (() => void) | undefined;
+  onManageInstances?: (() => void) | undefined;
 }) {
   const [selected, setSelected] = useState(versions[0] ?? "custom");
   const [custom, setCustom] = useState("");
@@ -55,6 +80,17 @@ export function AppVersionActions({
       ? Boolean(dockerInstalled)
       : Boolean(nativeInstalled !== undefined ? nativeInstalled : installed);
 
+  const versionsInMode = (installedVersions || []).filter((iv) => (iv.mode || "native") === mode);
+  const selectedSlot = normalizeSlot(version);
+  const selectedVersionInstalled =
+    multiVersion && versionsInMode.length > 0 && selectedSlot
+      ? versionsInMode.some((iv) => {
+          const ivSlot = normalizeSlot(iv.slot || iv.version);
+          const ivVer = normalizeSlot(iv.version);
+          return ivSlot === selectedSlot || ivVer === selectedSlot || ivVer.startsWith(`${selectedSlot}.`);
+        })
+      : isModeInstalled;
+
   const handleInstall = async () => {
     onInstallPreview?.(version, mode);
     if (import.meta.env.MODE === "test") {
@@ -63,6 +99,17 @@ export function AppVersionActions({
       });
       return;
     }
+
+    const confirmed = await confirmAction({
+      title: `Install ${name} (${version || "latest"})?`,
+      description: `Confirm installing "${name}" version "${version || "latest"}" in ${mode === "docker" ? "Docker container" : "Native OS"} mode.`,
+      target: `${name} ${version || "latest"} (${mode})`,
+      category: "Application Installation",
+      impact: "Packages or container images will be downloaded and configured on this server.",
+      tone: "info",
+      confirmLabel: `Yes, Install ${name}`,
+    });
+    if (!confirmed) return;
 
     try {
       setIsInstalling(true);
@@ -89,9 +136,20 @@ export function AppVersionActions({
       return;
     }
     if (!onUninstall) return;
+    const versionToRemove = multiVersion && versionsInMode.length > 1 ? version : undefined;
+    const confirmed = await confirmAction({
+      title: `Uninstall ${name}${versionToRemove ? ` ${versionToRemove}` : ""}?`,
+      description: `Confirm uninstalling "${name}"${versionToRemove ? ` version ${versionToRemove}` : ""} (${mode === "docker" ? "Docker" : "Native OS"}) from this host.`,
+      target: `${name}${versionToRemove ? ` ${versionToRemove}` : ""} (${mode})`,
+      category: "Package Removal",
+      impact: "Any applications or scripts relying on this runtime or binary may stop working immediately.",
+      tone: "danger",
+      confirmLabel: "Yes, Uninstall",
+    });
+    if (!confirmed) return;
     try {
       setIsUninstalling(true);
-      await onUninstall(mode);
+      await onUninstall(mode, versionToRemove);
     } catch (err: any) {
       toast.error(`Uninstall ${name}: ${err?.message || "Operation failed"}`);
     } finally {
@@ -117,6 +175,7 @@ export function AppVersionActions({
   };
 
   const activeCmdHint = isModeInstalled ? uninstallCommand : installCommand;
+  const totalInstalledVersions = (installedVersions || []).length;
 
   return (
     <div className="mt-auto space-y-3">
@@ -160,8 +219,56 @@ export function AppVersionActions({
         </div>
       )}
 
+      {/* Program multi-version chips */}
+      {appType === "program" && totalInstalledVersions > 0 && (
+        <div className="rounded-lg border border-border/70 bg-secondary/35 px-2.5 py-2">
+          <div className="mb-1.5 flex items-center justify-between text-[10px] font-medium text-muted-foreground">
+            <span className="inline-flex items-center gap-1">
+              <Layers className="h-3 w-3 text-cyan" />
+              Installed Versions ({totalInstalledVersions})
+            </span>
+            {onManageVersions && (
+              <button
+                type="button"
+                className="text-cyan hover:underline"
+                onClick={onManageVersions}
+              >
+                Manage
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {(installedVersions || []).slice(0, 4).map((iv, idx) => (
+              <span
+                key={`${iv.mode}-${iv.version}-${idx}`}
+                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] ${
+                  iv.active
+                    ? "border-success/40 bg-success/15 text-success font-semibold"
+                    : "border-border bg-card text-muted-foreground"
+                }`}
+                title={`${iv.source || iv.mode}${iv.path ? ` · ${iv.path}` : ""}`}
+              >
+                v{iv.version}
+                {iv.mode === "docker" ? " (D)" : ""}
+                {iv.active ? " ★" : ""}
+              </span>
+            ))}
+            {totalInstalledVersions > 4 && (
+              <span className="rounded-md bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                +{totalInstalledVersions - 4} more
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       <label className="block space-y-1.5 text-xs text-muted-foreground">
-        <span>Version</span>
+        <span className="flex items-center justify-between">
+          <span>Version</span>
+          {appType === "program" && multiVersion && (
+            <span className="text-[10px] text-cyan">Multi-version supported</span>
+          )}
+        </span>
         <select
           aria-label={`${name} version`}
           value={selected}
@@ -187,42 +294,93 @@ export function AppVersionActions({
         />
       )}
 
-      {import.meta.env.MODE !== "test" && mode === "native" && activeCmdHint && (
+      {import.meta.env.MODE !== "test" && mode === "native" && activeCmdHint && appType !== "web_app" && (
         <p className="truncate font-mono text-[10px] text-muted-foreground" title={activeCmdHint}>
           $ {activeCmdHint}
         </p>
       )}
 
-      <div className={`grid gap-2 ${isModeInstalled && onUninstall ? "grid-cols-2" : "grid-cols-2"}`}>
-        {isModeInstalled && onUninstall ? (
+      {/* Web App / Web Tool Actions: Full Website-Managed Multi-Instance Deploy */}
+      {appType === "web_app" && onOpenCreateInstance ? (
+        <div className="grid grid-cols-2 gap-2">
+          {instancesCount > 0 && onManageInstances ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isInstalling || isUninstalling}
+              onClick={onManageInstances}
+            >
+              <Settings2 className="h-3.5 w-3.5" />
+              Manage ({instancesCount})
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!version || isInstalling || isUninstalling}
+              onClick={handleInstall}
+              title="1-click quick install with default port & domain"
+            >
+              {isInstalling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PackagePlus className="h-3.5 w-3.5" />}
+              Quick Install
+            </Button>
+          )}
           <Button
             size="sm"
-            variant="destructive"
-            disabled={isUninstalling || isInstalling}
-            onClick={handleUninstall}
-          >
-            {isUninstalling ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <Trash2 />}
-            Uninstall
-          </Button>
-        ) : (
-          <Button
-            size="sm"
-            variant="outline"
             disabled={!version || isInstalling || isUninstalling}
-            onClick={handleDownload}
+            onClick={() => onOpenCreateInstance(version, mode)}
           >
-            <Download />Download
+            {instancesCount > 0 ? <Plus className="h-3.5 w-3.5" /> : <Globe className="h-3.5 w-3.5" />}
+            {instancesCount > 0 ? "Create App" : "Deploy Site"}
           </Button>
-        )}
-        <Button
-          size="sm"
-          disabled={!version || isInstalling || isUninstalling}
-          onClick={handleInstall}
-        >
-          {isInstalling ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <PackagePlus />}
-          {isModeInstalled ? "Reinstall" : "Install"}
-        </Button>
-      </div>
+        </div>
+      ) : (
+        /* Program / Standard Actions: Multi-version side-by-side install & manage */
+        <div className="grid grid-cols-2 gap-2">
+          {appType === "program" && multiVersion && onManageVersions && (isModeInstalled || totalInstalledVersions > 0) ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isInstalling || isUninstalling}
+              onClick={onManageVersions}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Versions ({Math.max(totalInstalledVersions, 1)})
+            </Button>
+          ) : isModeInstalled && onUninstall ? (
+            <Button
+              size="sm"
+              variant="destructive"
+              disabled={isUninstalling || isInstalling}
+              onClick={handleUninstall}
+            >
+              {isUninstalling ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <Trash2 />}
+              Uninstall
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!version || isInstalling || isUninstalling}
+              onClick={handleDownload}
+            >
+              <Download />Download
+            </Button>
+          )}
+          <Button
+            size="sm"
+            disabled={!version || isInstalling || isUninstalling}
+            onClick={handleInstall}
+          >
+            {isInstalling ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : <PackagePlus />}
+            {multiVersion && isModeInstalled && !selectedVersionInstalled
+              ? `Add ${selectedSlot || version}`
+              : selectedVersionInstalled
+              ? "Reinstall"
+              : "Install"}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

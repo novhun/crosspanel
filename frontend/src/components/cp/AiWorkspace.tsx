@@ -51,6 +51,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Switch } from "@/components/ui/switch";
 import { PageHeader, Pill, Table, inputCls } from "@/components/cp/ui";
 import { aiTools as fallbackTools } from "@/components/cp/ai-data";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 const tabs = ["Chat", "Connect & Models", "Skills", "Quota", "ChatOps", "Settings"] as const;
 type TabName = (typeof tabs)[number];
@@ -354,6 +355,17 @@ export function AiWorkspace() {
   }
 
   async function handleDeleteConversation(convId: number) {
+    const conv = conversations.find((c) => c.id === convId);
+    const confirmed = await confirmAction({
+      title: "Delete AI Conversation?",
+      description: `Confirm permanently deleting conversation "${conv?.title || `#${convId}`}" and all of its messages.`,
+      target: conv?.title || `Conversation #${convId}`,
+      category: "Conversation Deletion",
+      impact: "Deleted chat history and recorded AI tool outputs cannot be recovered.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Conversation",
+    });
+    if (!confirmed) return;
     try {
       const res = await aiApi.deleteConversation(convId);
       setConversations(res.conversations);
@@ -367,7 +379,7 @@ export function AiWorkspace() {
           setMessages([]);
         }
       }
-      toast.success("Conversation deleted");
+      toast.success("Conversation deleted.");
     } catch (err) {
       toast.error(getErrMsg(err, "Failed to delete conversation"));
     }
@@ -455,6 +467,17 @@ export function AiWorkspace() {
   // -------------------------------------------------------------------------
 
   async function handleInstallRuntime(runtime: "ollama" | "agy") {
+    const label = runtime.toUpperCase();
+    const confirmed = await confirmAction({
+      title: `Install ${label} AI Runtime?`,
+      description: `Confirm downloading and installing the ${label} runtime on this host.`,
+      target: label,
+      category: "AI Runtime Installation",
+      impact: "System packages or CLI binaries will be installed and configured for local AI execution.",
+      tone: "info",
+      confirmLabel: `Yes, Install ${label}`,
+    });
+    if (!confirmed) return;
     setRuntimeBusy(`install-${runtime}`);
     try {
       toast.info(`Installing ${runtime.toUpperCase()}... check Task Queue for live progress.`);
@@ -497,6 +520,22 @@ export function AiWorkspace() {
   }
 
   async function handleOllamaService(action: "start" | "stop") {
+    const confirmed = await confirmAction({
+      title: action === "stop" ? "Stop Local Ollama Server?" : "Start Local Ollama Server?",
+      description:
+        action === "stop"
+          ? "Confirm stopping the local Ollama inference daemon on this host."
+          : "Confirm starting the local Ollama inference daemon to serve local LLM models.",
+      target: "Ollama Local Runtime",
+      category: "AI Service Control",
+      impact:
+        action === "stop"
+          ? "Active local AI chat sessions and API calls routed to Ollama will fail until started again."
+          : "Ollama will launch and load local models into memory when requested.",
+      tone: action === "stop" ? "warning" : "info",
+      confirmLabel: action === "stop" ? "Yes, Stop Ollama" : "Yes, Start Ollama",
+    });
+    if (!confirmed) return;
     setRuntimeBusy(`ollama-${action}`);
     try {
       const res = await aiApi.controlOllama(action);
@@ -529,6 +568,16 @@ export function AiWorkspace() {
   }
 
   async function handleDeleteOllamaModel(modelName: string) {
+    const confirmed = await confirmAction({
+      title: `Delete Local Ollama Model "${modelName}"?`,
+      description: `Confirm permanently deleting model weights for "${modelName}" from local Ollama storage.`,
+      target: modelName,
+      category: "Model Deletion",
+      impact: "This model will be deleted from disk. You will need to download it again if required later.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Model",
+    });
+    if (!confirmed) return;
     setDeletingOllamaModel(modelName);
     try {
       const res = await aiApi.deleteOllamaModel(modelName);
@@ -543,6 +592,16 @@ export function AiWorkspace() {
   }
 
   async function handleUpdateAgy() {
+    const confirmed = await confirmAction({
+      title: "Update AGY CLI Runtime?",
+      description: "Confirm upgrading the installed AGY CLI binary to the latest release.",
+      target: "AGY CLI",
+      category: "AI Runtime Maintenance",
+      impact: "The local AGY CLI package will be upgraded in place.",
+      tone: "warning",
+      confirmLabel: "Yes, Update AGY",
+    });
+    if (!confirmed) return;
     setRuntimeBusy("update-agy");
     try {
       const res = await aiApi.updateAgy();
@@ -662,6 +721,16 @@ export function AiWorkspace() {
   }
 
   async function handleDeleteProvider(provider: AiProviderItem) {
+    const confirmed = await confirmAction({
+      title: `Remove AI Provider "${provider.name}"?`,
+      description: `Confirm permanently deleting AI provider profile "${provider.name}" (${provider.provider_type}) and its stored credentials.`,
+      target: `${provider.name} (${provider.provider_type})`,
+      category: "AI Provider Removal",
+      impact: "Any conversations or ChatOps integrations using this provider will need to select another configured provider.",
+      tone: "danger",
+      confirmLabel: "Yes, Remove Provider",
+    });
+    if (!confirmed) return;
     try {
       const res = await aiApi.deleteProvider(provider.id);
       setProviders(res.providers);
@@ -809,16 +878,36 @@ export function AiWorkspace() {
   }
 
   async function handleDeleteSkill(s: AiSkillItem) {
+    const confirmed = await confirmAction({
+      title: `Delete AI Skill "${s.name}"?`,
+      description: `Confirm permanently deleting skill "${s.name}" from your AI Skills library.`,
+      target: s.name,
+      category: "Skill Removal",
+      impact: "Custom instructions and starter prompts stored in this skill will be permanently removed.",
+      tone: "danger",
+      confirmLabel: "Yes, Delete Skill",
+    });
+    if (!confirmed) return;
     try {
       const res = await aiApi.deleteSkill(s.id);
       setSkills(res.skills);
-      toast.success(`Deleted skill "${s.name}"`);
+      toast.success(`Deleted skill "${s.name}".`);
     } catch (err) {
       toast.error(getErrMsg(err, "Failed to delete skill"));
     }
   }
 
   async function handleResetBuiltinSkills() {
+    const confirmed = await confirmAction({
+      title: "Restore Built-in AI Skills?",
+      description: "Confirm resetting all built-in CrossPanel AI skills back to their default instructions.",
+      target: "Built-in AI Skills",
+      category: "Configuration Reset",
+      impact: "Any manual edits made to built-in skills will be overwritten with CrossPanel defaults.",
+      tone: "warning",
+      confirmLabel: "Yes, Restore Defaults",
+    });
+    if (!confirmed) return;
     try {
       const res = await aiApi.resetSkills();
       setSkills(res.skills);

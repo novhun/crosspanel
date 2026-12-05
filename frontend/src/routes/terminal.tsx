@@ -13,6 +13,7 @@ import {
 import { PageHeader, Pill } from "@/components/cp/ui";
 import { meta } from "@/components/cp/meta";
 import { XTermTerminal, type XTermActions } from "@/components/cp/XTermTerminal";
+import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/terminal")({
@@ -55,7 +56,20 @@ function TerminalPage() {
     setActiveId(id);
   };
 
-  const closeTab = (id: number) => {
+  const closeTab = async (id: number) => {
+    const targetTab = tabs.find((t) => t.id === id);
+    if (targetTab?.connected) {
+      const confirmed = await confirmAction({
+        title: `Close Active Terminal Session "${targetTab.title}"?`,
+        description: `Confirm closing "${targetTab.title}" and terminating its active PTY shell session.`,
+        target: targetTab.title,
+        category: "Terminal Session Control",
+        impact: "Any foreground command or editor running in this shell tab will receive SIGHUP and terminate.",
+        tone: "warning",
+        confirmLabel: "Yes, Close Session",
+      });
+      if (!confirmed) return;
+    }
     setTabs((prev) => {
       if (prev.length <= 1) return prev;
       const filtered = prev.filter((t) => t.id !== id);
@@ -66,8 +80,20 @@ function TerminalPage() {
     });
   };
 
-  const reconnectActive = () => {
+  const reconnectActive = async () => {
     if (!activeTab) return;
+    if (activeTab.connected) {
+      const confirmed = await confirmAction({
+        title: `Reconnect Terminal Session "${activeTab.title}"?`,
+        description: `Confirm restarting the live PTY shell session for "${activeTab.title}".`,
+        target: activeTab.title,
+        category: "Terminal Session Control",
+        impact: "Current shell state and any running foreground processes in this tab will be reset.",
+        tone: "warning",
+        confirmLabel: "Yes, Reconnect PTY",
+      });
+      if (!confirmed) return;
+    }
     setTabs((prev) =>
       prev.map((t) => (t.id === activeTab.id ? { ...t, reconnectNonce: t.reconnectNonce + 1 } : t))
     );

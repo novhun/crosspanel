@@ -23,6 +23,7 @@ import { emptyProjectSettings, WebsiteEnvironment, WebsiteDatabase, WebsiteFolde
 import { websiteApi, type WordPressInfo } from "@/api/website.api";
 import { databaseApi } from "@/api/database.api";
 import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
+import { confirmAction } from "./ConfirmActionDialog";
 
 type ProxySettings = { projectType: string; target: string; proxyPath: string; host: string; websocket: boolean; timeout: string; port: string; serverConfigs: Record<string, string> };
 type Website = ProxySettings & WebsiteProjectSettings & { id: number; domain: string; root: string; runtime: string; ssl: boolean; active: boolean; engine: string; redirect: boolean; index: string; notes: string; mode?: "Native" | "Docker" | undefined; isWordPress?: boolean | undefined; sourceApp?: string | null | undefined; envVars?: string | undefined; sslCertPath?: string | null | undefined; sslKeyPath?: string | null | undefined };
@@ -203,6 +204,42 @@ export function WebsiteWorkspace() {
 
   const runWordPressAction = async (action: string, extra: Record<string, unknown> = {}) => {
     if (!wpModal) return;
+    const isDeletePlugin = action === "delete_plugin";
+    const isMaint = action === "toggle_maintenance";
+    const isDebug = action === "toggle_debug";
+    const slug = typeof extra["slug"] === "string" ? extra["slug"] : "";
+    const confirmed = await confirmAction({
+      title: isDeletePlugin
+        ? `Delete WordPress Plugin "${slug}"?`
+        : isMaint
+        ? `${wpModal.info?.maintenance ? "Disable" : "Enable"} WordPress Maintenance Mode?`
+        : isDebug
+        ? `${wpModal.info?.wp_debug ? "Disable" : "Enable"} WP_DEBUG Mode?`
+        : action === "install_plugin"
+        ? `Install WordPress Plugin "${slug}"?`
+        : `Execute WordPress Action (${action})?`,
+      description: isDeletePlugin
+        ? `Confirm permanently deleting plugin "${slug}" from WordPress site "${wpModal.site.domain}".`
+        : isMaint
+        ? `Confirm toggling WordPress maintenance mode for "${wpModal.site.domain}".`
+        : isDebug
+        ? `Confirm modifying WP_DEBUG inside wp-config.php for "${wpModal.site.domain}".`
+        : `Confirm running "${action.replace(/_/g, " ")}" on WordPress site "${wpModal.site.domain}".`,
+      target: slug ? `${wpModal.site.domain} · ${slug}` : wpModal.site.domain,
+      category: "WordPress Site Control",
+      impact: isDeletePlugin
+        ? "Removing an active plugin can disable site features or shortcodes immediately."
+        : isMaint
+        ? wpModal.info?.maintenance
+          ? "The website will return online for public visitors immediately."
+          : "Visitors will see a maintenance notice until maintenance mode is disabled."
+        : isDebug
+        ? "Enabling WP_DEBUG on production sites may expose PHP notices or stack traces."
+        : "This operation directly modifies your WordPress site files on disk.",
+      tone: isDeletePlugin ? "danger" : isMaint || isDebug ? "warning" : "info",
+      confirmLabel: isDeletePlugin ? "Yes, Delete Plugin" : "Yes, Proceed",
+    });
+    if (!confirmed) return;
     setWpBusy(true);
     try {
       const res = await websiteApi.wordPressAction(wpModal.site.id, { action, ...extra });
@@ -333,7 +370,7 @@ export function WebsiteWorkspace() {
           </Link>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button>{site.isWordPress && !isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openWordPressModal(site)}><Globe className="h-3.5 w-3.5" />WordPress</Button>}{!isTestMode && (site.isWordPress || (site.database && site.database !== "None")) && <Button variant="outline" size="sm" onClick={() => { const parts = (site.database || "").split(" · "); handleDbAutoLogin({ site_id: site.id, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }}><Database className="h-3.5 w-3.5" />DB Admin</Button>}<Button variant="ghost" size="sm" onClick={async () => { if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "toggled"); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website"); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, envVars: payload.envVars ?? payload.envContent ?? "", mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "mode_switched"); toast.success(`${site.domain} switched to ${newMode} mode`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode"); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button>{isTestMode ? <Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button> : <Button size="sm" variant="ghost" onClick={() => openLogsModal(site)}><FileCode2 />Logs</Button>}{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button>{site.isWordPress && !isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openWordPressModal(site)}><Globe className="h-3.5 w-3.5" />WordPress</Button>}{!isTestMode && (site.isWordPress || (site.database && site.database !== "None")) && <Button variant="outline" size="sm" onClick={() => { const parts = (site.database || "").split(" · "); handleDbAutoLogin({ site_id: site.id, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }}><Database className="h-3.5 w-3.5" />DB Admin</Button>}<Button variant="ghost" size="sm" onClick={async () => { const confirmed = await confirmAction({ title: site.active ? `Stop Website "${site.domain}"?` : `Start Website "${site.domain}"?`, description: site.active ? `Confirm taking "${site.domain}" offline in ${site.engine}.` : `Confirm bringing "${site.domain}" online in ${site.engine}.`, target: `${site.domain} (${site.engine})`, category: "Website Control", impact: site.active ? "Incoming HTTP/HTTPS requests to this domain will stop being served until restarted." : "This domain's virtual host configuration will be enabled and served.", tone: site.active ? "danger" : "info", confirmLabel: site.active ? "Yes, Stop Website" : "Yes, Start Website" }); if (!confirmed) return; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "toggled"); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}.`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website."); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; const confirmed = await confirmAction({ title: `Switch "${site.domain}" to ${newMode} Mode?`, description: `Confirm switching execution mode for "${site.domain}" from ${site.mode || "Native"} to ${newMode}.`, target: `${site.domain} -> ${newMode}`, category: "Website Runtime Mode", impact: "Web server configuration and routing metadata will update to reflect the selected runtime mode.", tone: "warning", confirmLabel: `Yes, Switch to ${newMode}` }); if (!confirmed) return; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, envVars: payload.envVars ?? payload.envContent ?? "", mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "mode_switched"); toast.success(`${site.domain} switched to ${newMode} mode.`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode."); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button>{isTestMode ? <Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button> : <Button size="sm" variant="ghost" onClick={() => openLogsModal(site)}><FileCode2 />Logs</Button>}{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
     </article>)}</div>
     {visible.length === 0 && <div className="py-16 text-center"><Globe className="mx-auto mb-4 size-8 text-muted-foreground" /><h3 className="font-semibold">{loading ? "Loading websites..." : "No websites found"}</h3><Button variant="outline" className="mt-4" onClick={() => { setQuery(""); setStatus("All statuses"); setRuntime("All runtimes"); setProjectType("All projects"); setEngineMode("All engines"); }}>Clear filters</Button></div>}
 
