@@ -32,9 +32,12 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+
+
 def _ensure_linux_gui_backend() -> None:
     """On Linux, ensure either GTK (gi) or Qt WebEngine (qtpy) is available for pywebview."""
-    if platform.system() != "Linux":
+    if IS_FROZEN or platform.system() != "Linux":
         return
     has_gtk = importlib.util.find_spec("gi") is not None
     has_qt = False
@@ -87,7 +90,8 @@ except Exception as e:
     sys.exit(1)
 
 # Application Paths
-ROOT_DIR = Path(__file__).resolve().parent
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+ROOT_DIR = BUNDLE_DIR if IS_FROZEN else Path(__file__).resolve().parent
 BACKEND_DIR = ROOT_DIR / "backend"
 FRONTEND_DIR = ROOT_DIR / "frontend"
 
@@ -99,6 +103,97 @@ IS_LINUX = platform.system() == "Linux"
 CHILD_PROCESSES = []
 _SHUTTING_DOWN = False
 _WINDOW_REF = None
+_EMBEDDED_SERVER = None
+
+
+def _get_user_app_dir() -> Path:
+    """Writable per-user application directory for frozen (.exe / .dmg / .deb) installs."""
+    if IS_WINDOWS:
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        app_dir = base / "CrossPanel"
+    elif IS_MAC:
+        app_dir = Path.home() / "Library" / "Application Support" / "CrossPanel"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+        app_dir = base / "crosspanel"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    return app_dir
+
+
+def _resolve_bundled_ui_dir() -> str:
+    candidates = [
+        BUNDLE_DIR / "backend" / "static",
+        BUNDLE_DIR / "frontend" / ".output" / "public",
+        BUNDLE_DIR / "frontend" / "dist" / "client",
+        BUNDLE_DIR / "frontend" / "dist",
+        ROOT_DIR / "backend" / "static",
+        ROOT_DIR / "frontend" / ".output" / "public",
+        ROOT_DIR / "frontend" / "dist",
+    ]
+    for cand in candidates:
+        if cand.is_dir() and ((cand / "index.html").is_file() or (cand / "assets").is_dir()):
+            return str(cand)
+    return ""
+
+
+def _start_embedded_backend(port: int = 8000):
+    """Run FastAPI + built-in production UI inside a background thread (for frozen exe/dmg/deb builds)."""
+    global _EMBEDDED_SERVER
+    if is_port_in_use(port):
+        log("INFO", f"Backend already running on port {port}.")
+        return None
+
+    app_home = _get_user_app_dir()
+    data_dir = app_home / "data"
+    (data_dir / "projects").mkdir(parents=True, exist_ok=True)
+    (data_dir / "playbooks").mkdir(parents=True, exist_ok=True)
+
+    os.environ.setdefault("DATA_DIR", str(data_dir))
+    os.environ.setdefault("PROJECTS_DIR", str(data_dir / "projects"))
+    os.environ.setdefault("PLAYBOOKS_DIR", str(data_dir / "playbooks"))
+    os.environ.setdefault("DATABASE_URL", f"sqlite+aiosqlite:///{(data_dir / 'crosspanel.db').as_posix()}")
+    os.environ["PORT"] = str(port)
+    os.environ["HOST"] = "0.0.0.0"
+
+    ui_dir = _resolve_bundled_ui_dir()
+    if ui_dir:
+        os.environ["CROSSPANEL_UI_DIR"] = ui_dir
+
+    try:
+        os.chdir(str(app_home))
+    except Exception:
+        pass
+
+    for path_cand in (str(BUNDLE_DIR / "backend"), str(BACKEND_DIR)):
+        if os.path.isdir(path_cand) and path_cand not in sys.path:
+            sys.path.insert(0, path_cand)
+
+    log("INFO", f"Starting embedded CrossPanel backend on port {port} (data: {data_dir})...")
+
+    def _run_server():
+        global _EMBEDDED_SERVER
+        try:
+            import uvicorn
+            from app.main import app as fastapi_app
+
+            config = uvicorn.Config(
+                fastapi_app,
+                host="0.0.0.0",
+                port=port,
+                log_level="warning",
+                access_log=False,
+            )
+            server = uvicorn.Server(config)
+            # Disable signal handlers on non-main thread
+            server.install_signal_handlers = lambda: None
+            _EMBEDDED_SERVER = server
+            server.run()
+        except Exception as exc:
+            log("ERROR", f"Embedded backend server failed: {exc}")
+
+    t = threading.Thread(target=_run_server, name="crosspanel-backend", daemon=True)
+    t.start()
+    return t
 
 
 def log(tag: str, message: str) -> None:
@@ -111,7 +206,9 @@ def log(tag: str, message: str) -> None:
         "RESET": "\033[0m",
     }
     prefix = f"[{tag}]"
-    if sys.stdout.isatty() and not IS_WINDOWS:
+    if sys.stdout is None:
+        return
+    if getattr(sys.stdout, "isatty", lambda: False)() and not IS_WINDOWS:
         color = colors.get(tag, colors["RESET"])
         reset = colors["RESET"]
         print(f"{color}{prefix}{reset} {message}")
@@ -196,11 +293,18 @@ def wait_for_service(
 
 
 def cleanup() -> None:
-    """Terminate all background server processes."""
-    global _SHUTTING_DOWN
+    """Terminate all background server processes and embedded backend."""
+    global _SHUTTING_DOWN, _EMBEDDED_SERVER
     if _SHUTTING_DOWN:
         return
     _SHUTTING_DOWN = True
+
+    if _EMBEDDED_SERVER is not None:
+        try:
+            _EMBEDDED_SERVER.should_exit = True
+        except Exception:
+            pass
+        _EMBEDDED_SERVER = None
 
     if not CHILD_PROCESSES:
         return
@@ -933,6 +1037,7 @@ def main():
     parser.add_argument("--backend-port", type=int, default=8000, help="Backend API port (default: 8000)")
     parser.add_argument("--frontend-port", type=int, default=5173, help="Frontend UI port (default: 5173)")
     parser.add_argument("--no-servers", action="store_true", help="Connect to already running servers")
+    parser.add_argument("--production", action="store_true", help="Serve built frontend via embedded FastAPI backend on single port")
     parser.add_argument("--fullscreen", action="store_true", help="Launch in fullscreen mode")
     parser.add_argument("--debug", action="store_true", help="Enable WebView Developer Tools / Inspector")
     parser.add_argument("--width", type=int, default=1366, help="Window initial width (default: 1366)")
@@ -941,30 +1046,41 @@ def main():
 
     # Register process cleanup handlers
     atexit.register(cleanup)
-    signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
-    signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+    try:
+        signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+        signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+    except Exception:
+        pass
 
-    target_url = args.url or f"http://localhost:{args.frontend_port}"
-    api_url = f"http://localhost:{args.backend_port}/healthz"
+    use_embedded = IS_FROZEN or args.production
+    target_url = args.url or (
+        f"http://127.0.0.1:{args.backend_port}" if use_embedded else f"http://localhost:{args.frontend_port}"
+    )
+    api_url = f"http://127.0.0.1:{args.backend_port}/healthz"
     icon_path = get_native_app_icon()
 
     print("====================================================")
     print("      CrossPanel Native Desktop Application         ")
     print("====================================================")
-    print(f" * Backend API:     http://localhost:{args.backend_port}")
-    print(f" * Swagger Docs:    http://localhost:{args.backend_port}/docs")
+    print(f" * Mode:            {'Standalone Production' if use_embedded else 'Development'}")
+    print(f" * Backend API:     http://127.0.0.1:{args.backend_port}")
+    print(f" * Swagger Docs:    http://127.0.0.1:{args.backend_port}/docs")
     print(f" * WebView Window:  {target_url}")
     print(f" * Native OS Icon:  {icon_path or 'Default System Icon'}")
     print("====================================================")
 
     # Start backend & frontend services if needed
     if not args.no_servers:
-        backend_proc = start_backend(args.backend_port)
-        frontend_proc = start_frontend(args.frontend_port)
+        if use_embedded:
+            _start_embedded_backend(args.backend_port)
+            wait_for_service(api_url, "Backend API", timeout=30.0)
+        else:
+            backend_proc = start_backend(args.backend_port)
+            frontend_proc = start_frontend(args.frontend_port)
 
-        # Wait for backend & frontend to respond
-        wait_for_service(api_url, "Backend API", timeout=20.0, proc=backend_proc)
-        wait_for_service(target_url, "Frontend UI", timeout=25.0, proc=frontend_proc)
+            # Wait for backend & frontend to respond
+            wait_for_service(api_url, "Backend API", timeout=20.0, proc=backend_proc)
+            wait_for_service(target_url, "Frontend UI", timeout=25.0, proc=frontend_proc)
 
     # Initialize Native Desktop API Bridge
     api = DesktopApi()

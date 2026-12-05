@@ -1,0 +1,361 @@
+name: CrossPanel Multi-OS Production Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.1). Leave blank to use VERSION from backend/app/core/config.py"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "Create as draft release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate, Build Frontend & Prepare Release Notes
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      frontend_dir: ${{ steps.fe.outputs.frontend_dir }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          CONFIG_VER="$(python3 -c 'import re, pathlib; m = re.search(r"VERSION:\s*str\s*=\s*\"([0-9]+\.[0-9]+\.[0-9]+)\"", pathlib.Path("backend/app/core/config.py").read_text()); print(m.group(1) if m else "")')"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+            case "$TAG" in
+              v*) ;;
+              *) TAG="v${TAG}" ;;
+            esac
+          else
+            TAG="v${CONFIG_VER}"
+          fi
+          VERSION="${TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Invalid semantic version resolved from tag '$TAG'"
+            exit 1
+          fi
+          COMMIT="$(git rev-parse --short HEAD)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG}, version=${VERSION}, commit=${COMMIT} (config.py=${CONFIG_VER})"
+
+      - name: Verify backend Python syntax
+        run: python3 -m compileall -q backend/app desktop.py scripts
+
+      - name: Install frontend dependencies & build production UI
+        id: fe
+        working-directory: frontend
+        run: |
+          set -euo pipefail
+          npm install --legacy-peer-deps
+          npm run build
+          if [ -d ".output/public" ]; then
+            echo "frontend_dir=frontend/.output/public" >> "$GITHUB_OUTPUT"
+          elif [ -d "dist/client" ]; then
+            echo "frontend_dir=frontend/dist/client" >> "$GITHUB_OUTPUT"
+          elif [ -d "dist" ]; then
+            echo "frontend_dir=frontend/dist" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Production frontend build directory not found after npm run build"
+            exit 1
+          fi
+
+      - name: Prepare release notes from version_feature/ or auto-generator
+        shell: bash
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_meta
+          if [ -f "version_feature/v${REL_VERSION}.md" ]; then
+            echo "Using curated release notes from version_feature/v${REL_VERSION}.md"
+            cp "version_feature/v${REL_VERSION}.md" release_meta/RELEASE_NOTES.md
+          else
+            PREV_TAG="$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vx "${REL_TAG}" | head -n 1 || true)"
+            PREV_VER="${PREV_TAG#v}"
+            [ -n "$PREV_VER" ] || PREV_VER="${REL_VERSION}"
+            echo "Auto-generating release notes (${PREV_VER} -> ${REL_VERSION}) via scripts/version_notes.py"
+            python3 scripts/version_notes.py \
+              --root . \
+              --old-version "${PREV_VER}" \
+              --new-version "${REL_VERSION}" \
+              --bump-type release \
+              --ai python
+            cp "version_feature/v${REL_VERSION}.md" release_meta/RELEASE_NOTES.md
+          fi
+
+      - name: Upload built frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: ${{ steps.fe.outputs.frontend_dir }}
+          retention-days: 1
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release_meta/RELEASE_NOTES.md
+          retention-days: 1
+
+  package:
+    name: Build & Package (${{ matrix.target_os }}-${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target_os: linux
+            arch: x64
+          - runner: macos-latest
+            target_os: macos
+            arch: arm64
+          - runner: windows-latest
+            target_os: windows
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Download built frontend assets
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: ${{ needs.prepare.outputs.frontend_dir }}
+
+      - name: Install backend requirements & verify OS boot smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt
+          PYTHONPATH=backend python -c "from app.main import app; from app.core.config import settings; print(f'OK: {settings.PROJECT_NAME} v{settings.VERSION} on {settings.HOST_OS} (routes={len(app.routes)})')"
+
+      - name: Package portable production bundle for ${{ matrix.target_os }}-${{ matrix.arch }}
+        shell: bash
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          REL_COMMIT: ${{ needs.prepare.outputs.commit }}
+          TARGET_OS: ${{ matrix.target_os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          python scripts/package_release.py \
+            --root . \
+            --version "${REL_VERSION}" \
+            --os "${TARGET_OS}" \
+            --arch "${TARGET_ARCH}" \
+            --commit "${REL_COMMIT}" \
+            --out release_dist
+
+      - name: Build native OS installer/executable (.exe / .dmg / .deb)
+        shell: bash
+        continue-on-error: true
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_OS: ${{ matrix.target_os }}
+        run: |
+          set -euo pipefail
+          python -m pip install pyinstaller
+          if [ "${TARGET_OS}" = "linux" ]; then
+            python -m pip install PyQt6 PyQt6-WebEngine qtpy
+          fi
+          python scripts/build_native_pkg.py \
+            --root . \
+            --version "${REL_VERSION}" \
+            --format auto \
+            --out release_dist
+
+      - name: Upload OS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target_os }}-${{ matrix.arch }}
+          path: release_dist/*
+          retention-days: 1
+
+  release:
+    name: Publish GitHub Release (${{ needs.prepare.outputs.tag }})
+    needs: [prepare, package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all OS bundles & release notes
+        uses: actions/download-artifact@v4
+        with:
+          path: release_artifacts
+
+      - name: Collect archives, SHA256SUMS & release-manifest.json
+        shell: bash
+        env:
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          REL_TAG: ${{ needs.prepare.outputs.tag }}
+          REL_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p publish_assets
+          find release_artifacts -maxdepth 2 -type f \( \
+            -name "crosspanel-*.zip" -o \
+            -name "crosspanel-*.tar.gz" -o \
+            -name "CrossPanel-*.exe" -o \
+            -name "CrossPanel-*.dmg" -o \
+            -name "crosspanel_*.deb" \
+          \) -exec cp {} publish_assets/ \;
+          cp release_artifacts/release-notes/RELEASE_NOTES.md publish_assets/RELEASE_NOTES.md
+
+          (
+            cd publish_assets
+            sha256sum crosspanel* CrossPanel* 2>/dev/null | sort -k2 > SHA256SUMS.txt
+          )
+
+          python3 - <<'PY'
+          import datetime as dt, hashlib, json, os, re
+          from pathlib import Path
+
+          pub = Path("publish_assets")
+          assets = []
+          for p in sorted(pub.iterdir()):
+              if not p.is_file() or p.name in ("RELEASE_NOTES.md", "SHA256SUMS.txt", "release-manifest.json"):
+                  continue
+              low = p.name.lower()
+              os_name = "windows" if ("windows" in low or low.endswith(".exe")) else ("macos" if ("macos" in low or low.endswith(".dmg")) else ("linux" if ("linux" in low or low.endswith(".deb")) else "unknown"))
+              arch_name = "arm64" if "arm64" in low else ("x64" if ("x64" in low or "amd64" in low) else "unknown")
+              fmt = "tar.gz" if low.endswith(".tar.gz") else p.suffix.lstrip(".")
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              assets.append({
+                  "name": p.name,
+                  "os": os_name,
+                  "arch": arch_name,
+                  "format": fmt,
+                  "size": p.stat().st_size,
+                  "sha256": h,
+              })
+
+          manifest = {
+              "name": "CrossPanel",
+              "version": os.environ["REL_VERSION"],
+              "tag": os.environ["REL_TAG"],
+              "commit": os.environ["REL_COMMIT"],
+              "released_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "assets": assets,
+          }
+          (pub / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          ls -lh publish_assets
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ needs.prepare.outputs.tag }}
+          REL_VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+          IS_DRAFT: ${{ inputs.draft || false }}
+        run: |
+          set -euo pipefail
+
+          # Ensure tag exists on remote when triggered via workflow_dispatch
+          if ! git rev-parse "refs/tags/${REL_TAG}" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${REL_TAG}" -m "Release ${REL_TAG}"
+            git push origin "${REL_TAG}"
+          fi
+
+          EXTRA_FLAGS=()
+          [ "${IS_PRERELEASE}" = "true" ] && EXTRA_FLAGS+=(--prerelease)
+          [ "${IS_DRAFT}" = "true" ] && EXTRA_FLAGS+=(--draft)
+
+          shopt -s nullglob
+          FILES=(
+            publish_assets/crosspanel-*.zip
+            publish_assets/crosspanel-*.tar.gz
+            publish_assets/CrossPanel-*.exe
+            publish_assets/CrossPanel-*.dmg
+            publish_assets/crosspanel_*.deb
+            publish_assets/SHA256SUMS.txt
+            publish_assets/release-manifest.json
+          )
+
+          if gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            gh release edit "${REL_TAG}" \
+              --title "CrossPanel ${REL_TAG}" \
+              --notes-file publish_assets/RELEASE_NOTES.md
+            gh release upload "${REL_TAG}" "${FILES[@]}" --clobber
+          else
+            gh release create "${REL_TAG}" \
+              "${FILES[@]}" \
+              --title "CrossPanel ${REL_TAG}" \
+              --notes-file publish_assets/RELEASE_NOTES.md \
+              "${EXTRA_FLAGS[@]}"
+          fi
+
+          {
+            echo "## CrossPanel ${REL_TAG} Published"
+            echo ""
+            echo "| Artifact | Size |"
+            echo "| --- | ---: |"
+            for f in "${FILES[@]}"; do
+              echo "| \`$(basename "$f")\` | $(stat -c%s "$f") bytes |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

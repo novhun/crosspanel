@@ -7,9 +7,9 @@
 
 ## Overview
 
-**CrossPanel** is an open-source, cross-platform server management and DevOps control panel built with **FastAPI** (Python, `400` API routes, SQLite) and **React 19 + TanStack Start + TypeScript + Tailwind CSS v4**.
+**CrossPanel** is an open-source, cross-platform server management and DevOps control panel built with **FastAPI** (Python, `400+` API routes, SQLite) and **React 19 + TanStack Start + TypeScript + Tailwind CSS v4**.
 
-It runs natively across **Linux** (`systemd`, `ufw`, `apt`/`dnf`), **macOS** (`brew services`, `socketfilterfw` + `pf`, APFS telemetry, Docker Desktop / Colima), and **Windows** (Windows Services, Defender Firewall, Docker Desktop) with **100% live host telemetry and real system execution** — and serves the built production Web UI directly from FastAPI on `http://localhost:8000/` with no separate Node server required.
+It runs natively across **Linux** (`systemd`, `ufw`, `apt`/`dnf`), **macOS** (`brew services`, `socketfilterfw` + `pf`, APFS telemetry, Docker Desktop / Colima), and **Windows** (Windows Services, Defender Firewall, portable native installers, `winget`/`choco` fallback, UAC elevation, Docker Desktop) with **100% live host telemetry and real system execution** — and serves the built production Web UI directly from FastAPI on `http://localhost:8000/` with no separate Node server required.
 
 ---
 
@@ -26,8 +26,9 @@ It runs natively across **Linux** (`systemd`, `ufw`, `apt`/`dnf`), **macOS** (`b
    - **Load Balancer** upstream pools (`Least Connections`, `Round Robin`, `IP Hash / Sticky Sessions`, per-node weights, backup failover) and **Laravel Reverb** `/app` & `/apps` WebSocket proxying (`3600s` timeout).
    - Live syntax validation (`nginx -t` / `apachectl -t`), **automatic rollback** on syntax error, graceful reload, WordPress control, SSL issuance, and real-time `.env` sync with Deployments.
 
-3. **Vercel-Style Auto-Deploy & Live Build Logs (`/deployments`)**
+3. **Vercel-Style Auto-Deploy, Native App Catalog & Live Build Logs (`/deployments`, `/applications`)**
    - Automatic framework detection & deployment for **Next.js, Nuxt, React/Vite, Vue, Flutter Web, Node.js, FastAPI, Django, Flask, Laravel, C# ASP.NET Core / Blazor (.NET), Go, and Static ZIP** from GitHub/GitLab, Git URLs, or ZIP uploads.
+   - **One-Click Application Catalog (`/applications`)** supporting native Linux, macOS, and Windows installs (portable ZIP/EXE installers, native PHP/phpMyAdmin, `winget`/`choco`/Homebrew/`apt`/`dnf`, and Docker mode) with live streaming logs and real-time progress in the Task Queue.
    - Real-time **SSE Build Log Streaming**, pre-flight port conflict checks (with 1-click free port suggestions), `.env.example` auto-loading, and automatic Swagger/OpenAPI launch URL detection.
 
 4. **RFC 6238 Two-Factor Authentication (2FA), RBAC & Sub-Accounts (`/login`, `/settings`, `/users`, `/sub-accounts`)**
@@ -41,16 +42,18 @@ It runs natively across **Linux** (`systemd`, `ufw`, `apt`/`dnf`), **macOS** (`b
 
 6. **Docker, Databases, Backups & Cloud Storage (`/docker`, `/databases`, `/backups`, `/cloud`)**
    - Full Docker lifecycle (Containers, Images, Volumes, Networks, Compose stacks, Daemon Start/Stop/Restart/Repair).
-   - MySQL, MariaDB, PostgreSQL, Redis, MongoDB, and SQLite management with SQL query runner, backup/restore, and **password-free phpMyAdmin** on Port `888`.
+   - MySQL, MariaDB, PostgreSQL, Redis, MongoDB, and SQLite management with SQL query runner, backup/restore, auto-saved DB credentials, and **1-click password-free phpMyAdmin** (with automatic Windows PHP extension setup).
    - Cloud storage sync (**S3 / Cloudflare R2 / Google Drive OAuth**) and multi-panel control.
 
-7. **Multi-OS Smart Firewall, WAF, Tunnels, DNS, Cron, Automation & AI Ops**
-   - Smart Firewall (`ufw`, macOS `socketfilterfw` + `pf` with native admin prompt, Windows Defender Firewall) & WAF attack map (`/security`, `/waf`).
-   - **Cloudflare Tunnels**, **Ngrok**, **FRP** reverse tunnels (`/tunnels`), and Cloud/Local DNS zones (`/dns`).
-   - Cross-OS **Cron Scheduler** with native OS sync & ChatOps alerts (`/cron`), **Jenkins / Ansible / Terraform** automation (`/automation`), **AI Ops Hub** with Telegram/Discord/Slack/Teams/Lark/Webhook ChatOps (`/ai`), **Web File Manager** (`/files`), **FTP/SFTP** (`/ftp`), and interactive `xterm.js` **Web Terminal** (`/terminal`).
+7. **Multi-OS Smart Firewall, WAF, Tunnels, DNS, Cron, Automation & AI Ops (`/security`, `/waf`, `/tunnels`, `/dns`, `/cron`, `/automation`, `/ai`)**
+   - Smart Firewall (`ufw`, macOS `socketfilterfw` + `pf` with native admin prompt, Windows Defender Firewall) & WAF attack map.
+   - **Cloudflare Tunnels**, **Ngrok**, **FRP** reverse tunnels, and Cloud/Local DNS zones.
+   - Cross-OS **Cron Scheduler** with native OS sync & ChatOps alerts, **Jenkins / Ansible / Terraform** automation, **AI Ops Hub** (native Linux, macOS & Windows portable **Ollama** runtime + Local/Cloud LLM Hub + Telegram/Discord/Slack/Teams/Lark/Webhook ChatOps), **Web File Manager** (`/files`), **FTP/SFTP** (`/ftp`), and interactive `xterm.js` **Web Terminal** (`/terminal`).
 
-8. **Redesigned Settings, Auto-Detected Host OS, GitHub Self-Update & `csp` CLI**
-   - 5-section vertical Settings UI (`/settings`) with automatic Host OS detection, one-click GitHub updates from `novhun/crosspanel`, multi-queue background Task Manager, Native Desktop App (`pywebview`), and global `csp` CLI (`18` numbered commands).
+8. **Release-Tag Self-Updater, Version History & Multi-OS Packaging (`/settings`, `/about`)**
+   - 5-section vertical Settings UI (`/settings`) and `/about` with **GitHub Release Tag update checks**, version selector, release notes preview, SHA256-verified OS bundle installation (preserving `.env`, `data/`, DB, and `venv`), and safe panel restart.
+   - Built-in version & feature history scripts (`version.sh` / `version.cmd`) with **Antigravity CLI (`agy`)** + zero-dependency Python fallback saving changelogs into `version_feature/`.
+   - Local multi-OS release packaging (`build.cmd release` / `./build.sh release`) and automated **GitHub Actions** multi-OS releases (`.github/workflows/release.yml`), Native Desktop App (`pywebview`), and global `csp` CLI (`18` numbered commands).
 
 ---
 
@@ -89,9 +92,11 @@ See [structure.md](./structure.md) for the complete annotated file tree and [fea
 
 ```text
 crosspanel/
+├── .github/workflows/
+│   └── release.yml                      # Auto-build Linux/macOS/Windows bundles & publish GitHub Releases on v* tags
 ├── backend/
 │   ├── app/
-│   │   ├── controllers/                 # 21 FastAPI controllers (400 API routes)
+│   │   ├── controllers/                 # 21 FastAPI controllers (400+ API routes)
 │   │   ├── services/                    # 26 services + CLI (`csp`) + os_manager (linux/mac/windows)
 │   │   ├── models/                      # SQLAlchemy ORM models (settings, user, ai)
 │   │   ├── db/                          # Async SQLAlchemy + SQLite + auto-migration
@@ -106,10 +111,17 @@ crosspanel/
 │   │   ├── components/cp/               # Workspace panels, charts, Nginx/Apache generator, 2FA modals
 │   │   └── test/                        # 23 Vitest test suites (147 tests)
 │   └── package.json
+├── scripts/
+│   ├── build_native_pkg.py              # Native OS installer builder (.exe, Setup .exe, .dmg, .deb / dpkg)
+│   ├── package_release.py               # Portable cross-OS production packager (linux-x64, macos-arm64, windows-x64)
+│   └── version_notes.py                 # Release notes generator (agy CLI -> zero-dependency Python fallback)
+├── version_feature/                     # Versioned release notes (`vX.Y.Z.md`) & cumulative `HISTORY.md`
 ├── desktop.py                           # PyWebView native desktop wrapper
-├── run.sh / run.cmd                     # 1-click dev launcher (Backend :8000 + Vite :5173)
-├── build.sh / build.cmd                 # Production build scripts
+├── desktop.sh / desktop.cmd             # Native desktop launchers (auto-installs Python/Node if missing)
+├── run.sh / run.cmd                     # 1-click dev launcher (auto-installs Python/Node; Backend :8000 + Vite :5173)
+├── build.sh / build.cmd                 # Full-stack & local multi-OS release build scripts (`release_dist/`)
 ├── deploy.sh / deploy.cmd               # VPS deployment & update scripts
+├── version.sh / version.cmd             # Semantic version bumper + feature/fix history generator
 └── docker-compose.yml                   # Multi-container stack
 ```
 
@@ -118,13 +130,14 @@ crosspanel/
 ## Quick Start
 
 ### 1. 1-Click Launcher (Recommended)
+Automatically detects and installs **Python 3.10+** (with `venv` & `pip`) and **Node.js 18+** (with `npm`) if missing on your OS:
 - **Linux / macOS**:
   ```bash
   chmod +x run.sh
   ./run.sh
   ```
 - **Windows**:
-  ```cmd
+  ```powershell
   .\run.cmd
   ```
 - **Single-Port Control Panel (Backend Built-in UI)**: `http://localhost:8000/`
@@ -134,7 +147,7 @@ crosspanel/
 ### 2. Single-Port Backend-Only Mode (No Node Runtime Needed)
 ```bash
 # Build frontend once (outputs to frontend/.output/public)
-cd frontend && npm install && npm run build && cd ..
+cd frontend && npm install --legacy-peer-deps && npm run build && cd ..
 
 # Run FastAPI backend (serves both UI and API on port 8000)
 cd backend && ./run.sh
@@ -145,11 +158,81 @@ cd backend && ./run.sh
 - **Linux / macOS**: `./desktop.sh`
 - **Windows**: `.\desktop.cmd`
 
-### 4. Production Build & VPS Deploy
-- **Build**: `./build.sh` (Linux/macOS) or `.\build.cmd` (Windows)
+### 4. Local Native Installers (`.exe`, `.dmg`, `.deb`) & Multi-OS Bundles (`release_dist/`)
+Build standalone native desktop + embedded FastAPI installers (no Python or Node.js required on the target PC) or portable archives directly into `release_dist/`:
+
+- **Windows (`build.cmd`)**:
+  ```powershell
+  .\build.cmd exe                   # Build standalone CrossPanel-vX.Y.Z-windows-x64.exe (+ Setup .exe if Inno Setup installed)
+  .\build.cmd native                # Auto-detect host OS (.exe on Windows)
+  .\build.cmd release               # Build portable Linux, macOS, and Windows bundles into release_dist\
+  .\build.cmd windows               # Build Windows x64 portable .zip
+  .\build.cmd linux                 # Build Linux x64 portable .tar.gz
+  .\build.cmd macos                 # Build macOS arm64 portable .tar.gz + .zip
+  .\build.cmd clean                 # Remove .output, dist, and release_dist
+  ```
+- **macOS (`build.sh`)**:
+  ```bash
+  ./build.sh dmg                    # Build drag-and-drop CrossPanel-vX.Y.Z-macos-<arch>.dmg (with CrossPanel.app)
+  ./build.sh native                 # Auto-detect host OS (.dmg on macOS)
+  ./build.sh release                # Build portable Linux, macOS, and Windows bundles into release_dist/
+  ```
+- **Linux / Debian / Ubuntu (`build.sh`)**:
+  ```bash
+  ./build.sh deb                    # (or ./build.sh dpkg) Build crosspanel_<VERSION>_<amd64|arm64>.deb
+  sudo dpkg -i release_dist/crosspanel_*.deb
+  ./build.sh native                 # Auto-detect host OS (.deb on Linux)
+  ./build.sh release                # Build portable Linux, macOS, and Windows bundles into release_dist/
+  ```
+  > Note: Native binary installers must be compiled on their matching OS (`.exe` on Windows, `.dmg` on macOS, `.deb` on Linux). To produce **all three native installers (`.exe` + Setup `.exe`, `.dmg`, and `.deb`) at once from any PC**, push a version tag (`.\version.cmd patch --commit --tag --push`) so GitHub Actions builds them in parallel across Windows, macOS, and Linux runners.
 - **VPS Deploy**: `./deploy.sh` (Linux/macOS) or `.\deploy.cmd` (Windows)
 
-### 5. Manual Development Mode
+---
+
+## Version Management, Release History & Auto-Publishing
+
+CrossPanel tracks its version in three synchronized files (`backend/app/core/config.py`, `frontend/src/routes/about.tsx`, and `desktop.py`) and saves structured feature & fix history into [`version_feature/`](./version_feature).
+
+### Bump Version & Generate History (`version.sh` / `version.cmd`)
+When bumping a version, CrossPanel automatically generates `version_feature/v<VERSION>.md` (new features, why updated, bug fixes, affected areas, and commits) and updates `version_feature/HISTORY.md`. It uses **Antigravity CLI (`agy`)** when available on the OS, and automatically falls back to the built-in zero-dependency Python analyzer (`scripts/version_notes.py`) when no AI CLI is present:
+
+```powershell
+# Windows (PowerShell / CMD)
+.\version.cmd                                              # Interactive menu + optional update reason
+.\version.cmd show                                         # Show current version across all files
+.\version.cmd patch                                        # 1.0.0 -> 1.0.1 + save history to version_feature/
+.\version.cmd minor -m "Add Windows installers & AI fixes" # Include explicit reason for the update
+.\version.cmd patch --ai agy                               # Prefer Antigravity CLI (agy)
+.\version.cmd patch --ai python                            # Use Python analyzer directly (offline / no AI)
+.\version.cmd notes                                        # Generate/refresh history for current version only
+.\version.cmd patch --dry-run                              # Preview bump & notes without modifying files
+.\version.cmd patch --commit --tag --push                  # Bump, commit, create tag vX.Y.Z, and push
+```
+
+```bash
+# Linux / macOS / Git Bash
+./version.sh
+./version.sh show
+./version.sh patch --commit --tag --push
+./version.sh minor -m "Add multi-OS release updater" --commit --tag
+./version.sh notes
+```
+
+### Automated GitHub Actions Releases & In-Panel Updates
+1. Pushing a tag matching `v*.*.*` (e.g. `.\version.cmd patch --commit --tag --push`) — or triggering **CrossPanel Multi-OS Production Release** via `workflow_dispatch` — automatically builds and publishes:
+   - `crosspanel-v<VERSION>-linux-x64.tar.gz`
+   - `crosspanel-v<VERSION>-macos-arm64.tar.gz` & `crosspanel-v<VERSION>-macos-arm64.zip`
+   - `crosspanel-v<VERSION>-windows-x64.zip`
+   - `SHA256SUMS.txt` & `release-manifest.json`
+   - Release notes loaded directly from `version_feature/v<VERSION>.md`.
+2. On any running CrossPanel instance, open **`/settings` → System Updates** or **`/about`**:
+   - Click **Check for Updates** to inspect installed vs. latest GitHub Release tag and release notes.
+   - Select any published release tag version and click **Install `vX.Y.Z`** (verifies SHA256, extracts the OS production bundle while preserving `.env`, `data/`, DB, and `venv`, and syncs dependencies), then click **Restart Panel**.
+
+---
+
+## Manual Development & Testing
+
 ```bash
 # Backend (watches only `app/`, never reloads on `data/` writes)
 cd backend
@@ -160,12 +243,12 @@ PYTHONPATH=. python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload 
 
 # Frontend (new terminal)
 cd frontend
-npm install
+npm install --legacy-peer-deps
 npm run dev
 ```
 
-### 6. Testing & Verification
 ```bash
+# Frontend tests & production build
 cd frontend
 npm test        # Run all 23 Vitest test suites (147 tests)
 npm run build   # Build production bundle served on http://localhost:8000/

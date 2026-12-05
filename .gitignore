@@ -10,6 +10,7 @@ crosspanel.db
 # Node
 node_modules/
 dist/
+release_dist/
 .vite/
 npm-debug.log*
 

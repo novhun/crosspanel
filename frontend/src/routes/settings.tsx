@@ -21,6 +21,9 @@ import {
   Clock,
   Cpu,
   Save,
+  Tag,
+  Package,
+  ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader, Pill, inputCls } from "@/components/cp/ui";
@@ -30,7 +33,7 @@ import { meta } from "@/components/cp/meta";
 import { SettingsSecurity, type SettingsSecuritySummary } from "@/components/cp/SettingsSecurity";
 import { authApi, GeneralSettings } from "@/api/auth.api";
 import { serviceApi } from "@/api/service.api";
-import { systemApi } from "@/api/system.api";
+import { systemApi, type UpdateCheckResponse } from "@/api/system.api";
 import type { ManagedService } from "@/types/service.types";
 import { cn } from "@/lib/utils";
 
@@ -91,15 +94,11 @@ function Page() {
   const [operatingSvc, setOperatingSvc] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [installingTag, setInstallingTag] = useState<string | null>(null);
+  const [selectedReleaseTag, setSelectedReleaseTag] = useState<string>("");
   const [restartingPanel, setRestartingPanel] = useState(false);
   const [updateSteps, setUpdateSteps] = useState<Array<{ step: string; success: boolean; output: string }>>([]);
-  const [updateInfo, setUpdateInfo] = useState<{
-    update_available: boolean;
-    local_commit?: string;
-    remote_commit?: string;
-    commits_behind?: number;
-    latest_message?: string;
-  } | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const [securitySummary, setSecuritySummary] = useState<SettingsSecuritySummary>({
     twoFactorEnabled: false,
     tokensCount: 0,
@@ -132,36 +131,56 @@ function Page() {
     );
   }, [services, svcQuery]);
 
-  const handleCheckUpdate = async () => {
+  const releases = updateInfo?.releases ?? [];
+
+  const selectedReleaseObj = useMemo(() => {
+    if (!releases.length) return null;
+    return releases.find((r) => r.tag === selectedReleaseTag) || updateInfo?.latest_release || releases[0];
+  }, [releases, selectedReleaseTag, updateInfo?.latest_release]);
+
+  const handleCheckUpdate = async (silent = false) => {
     setCheckingUpdate(true);
     try {
       const res = await systemApi.checkUpdates();
       setUpdateInfo(res);
-      if (!res.success) {
-        toast.error(res.error || "Could not check for updates");
-      } else if (res.update_available) {
-        toast.info(`Update available (${res.commits_behind ?? 1} commit(s) behind): ${res.remote_commit}`);
-      } else {
-        toast.success(`CrossPanel is up to date (${res.local_commit})`);
+      if (res.latest_tag && !selectedReleaseTag) {
+        setSelectedReleaseTag(res.latest_tag);
+      } else if (res.releases?.[0]?.tag && !selectedReleaseTag) {
+        setSelectedReleaseTag(res.releases[0].tag);
+      }
+      if (!silent) {
+        if (!res.success) {
+          toast.error(res.error || "Could not check for updates");
+        } else if (res.release_update_available && res.latest_tag) {
+          toast.info(`New GitHub Release available: ${res.latest_tag} (current: ${res.current_tag || "v1.0.0"})`);
+        } else if (res.update_available) {
+          toast.info(`Update available (${res.commits_behind ?? 1} commit(s) behind): ${res.remote_commit}`);
+        } else {
+          toast.success(`CrossPanel is up to date (${res.current_tag || res.local_commit || "latest"})`);
+        }
       }
     } catch (e: any) {
-      toast.error(e?.message || "Failed to check for updates");
+      if (!silent) toast.error(e?.message || "Failed to check for updates");
     } finally {
       setCheckingUpdate(false);
     }
   };
 
-  const handleApplyUpdate = async () => {
+  const handleApplyUpdate = async (tag?: string, source: "auto" | "release" | "branch" = "auto") => {
     setApplyingUpdate(true);
+    setInstallingTag(tag || (source === "branch" ? "branch" : "latest"));
     setUpdateSteps([]);
     try {
-      const res = await systemApi.applyUpdate();
+      const res = await systemApi.applyUpdate({
+        ...(tag ? { tag } : {}),
+        source,
+      });
       if (Array.isArray(res.steps)) {
         setUpdateSteps(res.steps);
       }
       if (res.success) {
         toast.success(res.message || "Update downloaded and installed. Restart panel to apply.");
-        await handleCheckUpdate();
+        await handleCheckUpdate(true);
       } else {
         toast.error(res.message || "Update finished with warnings");
       }
@@ -169,6 +188,7 @@ function Page() {
       toast.error(e?.message || "Failed to download and install update");
     } finally {
       setApplyingUpdate(false);
+      setInstallingTag(null);
     }
   };
 
@@ -220,6 +240,13 @@ function Page() {
     loadServices();
   }, []);
 
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    if (activeTab === "updates" && !updateInfo && !checkingUpdate) {
+      handleCheckUpdate(true);
+    }
+  }, [activeTab]);
+
   const handleSaveGeneral = async () => {
     setIsSaving(true);
     try {
@@ -258,7 +285,7 @@ function Page() {
         action={
           <div className="flex flex-wrap items-center gap-2">
             <Pill tone="success">● Port {savedForm.panel_port || "8000"}</Pill>
-            <Button variant="outline" size="sm" onClick={handleCheckUpdate} disabled={checkingUpdate}>
+            <Button variant="outline" size="sm" onClick={() => handleCheckUpdate(false)} disabled={checkingUpdate}>
               <RefreshCw className={cn("mr-1.5 size-3.5", checkingUpdate && "animate-spin")} />
               {checkingUpdate ? "Checking..." : "Check Updates"}
             </Button>
@@ -363,11 +390,13 @@ function Page() {
               {runningServicesCount} / {services.length} Running
             </div>
             <div className="truncate text-[11px] text-muted-foreground">
-              {updateInfo?.update_available
-                ? `Update ready (${updateInfo.remote_commit})`
-                : updateInfo?.local_commit
-                  ? `Build ${updateInfo.local_commit}`
-                  : "System daemons & runtimes"}
+              {updateInfo?.release_update_available && updateInfo?.latest_tag
+                ? `Release ${updateInfo.latest_tag} ready`
+                : updateInfo?.update_available
+                  ? `Update ready (${updateInfo.remote_commit})`
+                  : updateInfo?.current_tag
+                    ? `Version ${updateInfo.current_tag}`
+                    : "System daemons & runtimes"}
             </div>
           </div>
         </button>
@@ -613,53 +642,151 @@ function Page() {
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 px-5 py-4">
                 <div className="flex items-center gap-3">
                   <div className="grid size-9 place-items-center rounded-lg border border-cyan/30 bg-cyan/10 text-cyan">
-                    <GitBranch className="size-4" />
+                    <Tag className="size-4" />
                   </div>
                   <div>
                     <h2 className="font-display text-sm font-semibold text-foreground">
-                      System Updates &amp; Panel Lifecycle
+                      System Updates &amp; GitHub Release Tags
                     </h2>
                     <p className="text-xs text-muted-foreground">
-                      Pull latest upstream builds from <code className="font-mono text-foreground">github.com/novhun/crosspanel</code> and restart safely.
+                      Check and install official versioned releases from{" "}
+                      <code className="font-mono text-foreground">github.com/novhun/crosspanel/releases</code> or pull upstream commits.
                     </p>
                   </div>
                 </div>
-                {updateInfo ? (
-                  <Pill tone={updateInfo.update_available ? "warning" : "success"}>
-                    {updateInfo.update_available
-                      ? `${updateInfo.commits_behind ?? 1} update(s) available`
-                      : `Up to date (${updateInfo.local_commit || "latest"})`}
-                  </Pill>
-                ) : (
-                  <Pill tone="muted">Not checked</Pill>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {updateInfo?.restart_required && (
+                    <Pill tone="warning">Restart required</Pill>
+                  )}
+                  {updateInfo ? (
+                    <Pill tone={updateInfo.update_available ? "warning" : "success"}>
+                      {updateInfo.release_update_available && updateInfo.latest_tag
+                        ? `Release ${updateInfo.latest_tag} available`
+                        : updateInfo.update_available
+                          ? `${updateInfo.commits_behind ?? 1} update(s) available`
+                          : `Up to date (${updateInfo.current_tag || updateInfo.local_commit || "latest"})`}
+                    </Pill>
+                  ) : (
+                    <Pill tone="muted">Not checked</Pill>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-5 p-5">
-                <div className="grid gap-3 sm:grid-cols-3">
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                   <div className="rounded-xl border border-border bg-secondary/30 p-3.5">
-                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">Source Repository</div>
-                    <div className="mt-1 truncate font-mono text-xs font-semibold text-foreground">
-                      novhun/crosspanel
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-border bg-secondary/30 p-3.5">
-                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">Local Commit</div>
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">Installed Version</div>
                     <div className="mt-1 font-mono text-xs font-semibold text-cyan">
-                      {updateInfo?.local_commit || "Click Check Updates"}
+                      {updateInfo?.current_tag || "v1.0.0"}
                     </div>
                   </div>
                   <div className="rounded-xl border border-border bg-secondary/30 p-3.5">
-                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">Remote HEAD</div>
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">Latest Release Tag</div>
                     <div className="mt-1 font-mono text-xs font-semibold text-foreground">
-                      {updateInfo?.remote_commit || "—"}
+                      {updateInfo?.latest_tag || (checkingUpdate ? "Checking..." : "No releases yet")}
                     </div>
                   </div>
+                  <div className="rounded-xl border border-border bg-secondary/30 p-3.5">
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">Host Platform</div>
+                    <div className="mt-1 font-mono text-xs font-semibold text-foreground">
+                      {updateInfo?.host_os ? `${updateInfo.host_os}-${updateInfo.host_arch || "x64"}` : "Auto"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-border bg-secondary/30 p-3.5">
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">Git Commit</div>
+                    <div className="mt-1 font-mono text-xs font-semibold text-foreground">
+                      {updateInfo?.local_commit || "—"}
+                      {updateInfo?.remote_commit && updateInfo.remote_commit !== updateInfo.local_commit
+                        ? ` → ${updateInfo.remote_commit}`
+                        : ""}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Release Tag Selector & Action Bar */}
+                <div className="rounded-xl border border-border bg-secondary/20 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+                      <Package className="size-4 text-cyan" />
+                      Install Specific Release Tag Version
+                    </div>
+                    <a
+                      href={updateInfo?.releases_url || "https://github.com/novhun/crosspanel/releases"}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs text-cyan hover:underline"
+                    >
+                      View GitHub Releases <ExternalLink className="size-3" />
+                    </a>
+                  </div>
+
+                  {releases.length > 0 ? (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-end gap-2.5">
+                        <label className="min-w-[240px] flex-1 space-y-1 text-xs text-muted-foreground">
+                          <span>Select Version Tag</span>
+                          <select
+                            aria-label="Select release version tag"
+                            className={inputCls}
+                            value={selectedReleaseTag || updateInfo?.latest_tag || ""}
+                            onChange={(e) => setSelectedReleaseTag(e.target.value)}
+                            disabled={applyingUpdate}
+                          >
+                            {releases.map((rel) => (
+                              <option key={rel.tag} value={rel.tag}>
+                                {rel.tag}
+                                {rel.is_current ? " (Installed)" : rel.is_newer ? " (Update Available)" : ""}
+                                {rel.has_os_bundle ? ` — Pre-built ${updateInfo?.host_os || "OS"} bundle` : " — Tag source archive"}
+                                {rel.published_at ? ` · ${rel.published_at.slice(0, 10)}` : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <Button
+                          type="button"
+                          onClick={() =>
+                            handleApplyUpdate(selectedReleaseTag || updateInfo?.latest_tag || undefined, "release")
+                          }
+                          disabled={applyingUpdate || checkingUpdate || !(selectedReleaseTag || updateInfo?.latest_tag)}
+                        >
+                          {applyingUpdate && installingTag !== "branch" ? (
+                            <>
+                              <Loader2 className="mr-1.5 size-4 animate-spin" />Installing {installingTag}...
+                            </>
+                          ) : (
+                            <>
+                              <Download className="mr-1.5 size-4" />Install {selectedReleaseTag || updateInfo?.latest_tag}
+                            </>
+                          )}
+                        </Button>
+                      </div>
+
+                      {selectedReleaseObj?.body && (
+                        <div className="rounded-lg border border-border/70 bg-card/60 p-3 text-xs space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-foreground">
+                            <span>Release Notes — {selectedReleaseObj.tag}</span>
+                            {selectedReleaseObj.has_os_bundle && (
+                              <Pill tone="success">{selectedReleaseObj.os_asset_name}</Pill>
+                            )}
+                          </div>
+                          <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded bg-secondary/40 p-2.5 font-mono text-[11px] text-muted-foreground">
+                            {selectedReleaseObj.body}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      No GitHub Release tags detected yet. Push a version tag (e.g.{" "}
+                      <code className="font-mono text-foreground">./version.sh patch --commit --tag --push</code>) to publish multi-OS release bundles automatically, or click{" "}
+                      <strong className="text-foreground">Pull Branch HEAD</strong> below.
+                    </p>
+                  )}
                 </div>
 
                 {updateInfo?.latest_message && (
                   <div className="rounded-xl border border-border bg-secondary/20 px-4 py-3 text-xs">
-                    <span className="font-semibold text-muted-foreground">Latest commit: </span>
+                    <span className="font-semibold text-muted-foreground">Latest upstream: </span>
                     <span className="font-mono text-foreground">{updateInfo.latest_message}</span>
                   </div>
                 )}
@@ -668,7 +795,7 @@ function Page() {
                   <Button
                     type="button"
                     variant="outline"
-                    onClick={handleCheckUpdate}
+                    onClick={() => handleCheckUpdate(false)}
                     disabled={checkingUpdate || applyingUpdate}
                   >
                     <RefreshCw className={cn("mr-1.5 size-4", checkingUpdate && "animate-spin")} />
@@ -676,22 +803,24 @@ function Page() {
                   </Button>
                   <Button
                     type="button"
-                    onClick={handleApplyUpdate}
+                    variant={releases.length > 0 ? "outline" : "default"}
+                    onClick={() => handleApplyUpdate(undefined, releases.length > 0 ? "branch" : "auto")}
                     disabled={applyingUpdate || checkingUpdate}
                   >
-                    {applyingUpdate ? (
+                    {applyingUpdate && installingTag === "branch" ? (
                       <>
-                        <Loader2 className="mr-1.5 size-4 animate-spin" />Downloading &amp; Building...
+                        <Loader2 className="mr-1.5 size-4 animate-spin" />Pulling &amp; Building...
                       </>
                     ) : (
                       <>
-                        <Download className="mr-1.5 size-4" />Download &amp; Install Update
+                        <GitBranch className="mr-1.5 size-4" />
+                        {releases.length > 0 ? "Pull Branch HEAD" : "Download & Install Update"}
                       </>
                     )}
                   </Button>
                   <Button
                     type="button"
-                    variant="outline"
+                    variant={updateInfo?.restart_required ? "default" : "outline"}
                     onClick={handleRestartPanel}
                     disabled={applyingUpdate || restartingPanel}
                   >
@@ -700,6 +829,63 @@ function Page() {
                   </Button>
                 </div>
 
+                {/* Available Releases History List */}
+                {releases.length > 0 && (
+                  <div className="space-y-2 rounded-xl border border-border bg-secondary/25 p-4">
+                    <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Available GitHub Release Versions ({releases.length})
+                    </div>
+                    <div className="divide-y divide-border/60">
+                      {releases.slice(0, 8).map((rel) => (
+                        <div key={rel.tag} className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-xs font-semibold text-foreground">{rel.tag}</span>
+                              {rel.is_current && <Pill tone="success">Installed</Pill>}
+                              {rel.is_newer && <Pill tone="warning">Update</Pill>}
+                              {rel.prerelease && <Pill tone="muted">Pre-release</Pill>}
+                              {rel.has_os_bundle && <Pill tone="primary">OS Bundle</Pill>}
+                            </div>
+                            <div className="truncate text-[11px] text-muted-foreground">
+                              {rel.name}
+                              {rel.published_at ? ` · ${rel.published_at.slice(0, 10)}` : ""}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <a
+                              href={rel.html_url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-xs text-muted-foreground hover:text-cyan"
+                              title="Open release on GitHub"
+                            >
+                              <ExternalLink className="size-3.5" />
+                            </a>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={rel.is_newer ? "default" : "outline"}
+                              className="h-7 px-2.5 text-xs"
+                              disabled={applyingUpdate || checkingUpdate}
+                              onClick={() => {
+                                setSelectedReleaseTag(rel.tag);
+                                handleApplyUpdate(rel.tag, "release");
+                              }}
+                            >
+                              {applyingUpdate && installingTag === rel.tag ? (
+                                <Loader2 className="mr-1 size-3 animate-spin" />
+                              ) : (
+                                <Download className="mr-1 size-3" />
+                              )}
+                              {rel.is_current ? "Reinstall" : "Install"}
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {updateSteps.length > 0 && (
                   <div className="space-y-2 rounded-xl border border-border bg-secondary/35 p-4">
                     <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -707,16 +893,21 @@ function Page() {
                     </div>
                     <div className="divide-y divide-border/60 font-mono text-xs">
                       {updateSteps.map((st, idx) => (
-                        <div key={idx} className="flex items-center justify-between gap-3 py-2 first:pt-0 last:pb-0">
-                          <span className="flex min-w-0 items-center gap-2 truncate">
-                            {st.success ? (
-                              <CheckCircle2 className="size-3.5 shrink-0 text-success" />
-                            ) : (
-                              <XCircle className="size-3.5 shrink-0 text-destructive" />
-                            )}
-                            <span className="truncate text-foreground">{st.step}</span>
-                          </span>
-                          <Pill tone={st.success ? "success" : "danger"}>{st.success ? "OK" : "Failed"}</Pill>
+                        <div key={idx} className="py-2 first:pt-0 last:pb-0">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="flex min-w-0 items-center gap-2 truncate">
+                              {st.success ? (
+                                <CheckCircle2 className="size-3.5 shrink-0 text-success" />
+                              ) : (
+                                <XCircle className="size-3.5 shrink-0 text-destructive" />
+                              )}
+                              <span className="truncate text-foreground">{st.step}</span>
+                            </span>
+                            <Pill tone={st.success ? "success" : "danger"}>{st.success ? "OK" : "Failed"}</Pill>
+                          </div>
+                          {st.output && (
+                            <div className="mt-1 truncate pl-5 text-[11px] text-muted-foreground">{st.output}</div>
+                          )}
                         </div>
                       ))}
                     </div>

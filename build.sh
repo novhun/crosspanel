@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# CrossPanel Full-Stack Build & Preparation Script (Linux / macOS)
+# CrossPanel Full-Stack Build & Local Multi-OS Release Script (Linux / macOS)
 # ==============================================================================
 set -e
 
@@ -31,16 +31,31 @@ show_banner() {
 
 show_help() {
     show_banner
-    echo "Usage: ./build.sh [target]"
+    echo "Usage: ./build.sh [target] [os] [arch]"
     echo ""
     echo "Targets:"
-    echo "  all          Build frontend and configure backend (Default)"
-    echo "  frontend     Install dependencies and build production frontend (.output)"
-    echo "  backend      Set up Python virtualenv and install requirements"
-    echo "  docker       Build production Docker images with docker compose"
-    echo "  desktop      Install optional pywebview dependencies for desktop window"
-    echo "  clean        Remove build artifacts (.output, dist, node_modules caches, __pycache__)"
-    echo "  help         Display this help message"
+    echo "  all                     Build frontend and configure backend (Default)"
+    echo "  frontend                Install dependencies and build production frontend (.output)"
+    echo "  backend                 Set up Python virtualenv and install requirements"
+    echo "  release [all|os] [arch] Package production app bundles into release_dist/"
+    echo "                          (default: all = linux-x64, macos-arm64, windows-x64)"
+    echo "  windows [arch]          Shortcut for: ./build.sh release windows [x64|arm64]"
+    echo "  linux [arch]            Shortcut for: ./build.sh release linux [x64|arm64]"
+    echo "  macos [arch]            Shortcut for: ./build.sh release macos [arm64|x64]"
+    echo "  native                  Build native installer for current OS (.dmg on macOS, .deb on Linux)"
+    echo "  dmg                     Build native macOS .dmg installer (requires macOS)"
+    echo "  deb | dpkg              Build native Debian/Ubuntu .deb package (requires Linux)"
+    echo "  exe                     Build native Windows .exe (requires Windows)"
+    echo "  docker                  Build production Docker images with docker compose"
+    echo "  desktop                 Install optional pywebview dependencies for desktop window"
+    echo "  clean                   Remove build artifacts (.output, dist, release_dist, caches)"
+    echo "  help                    Display this help message"
+    echo ""
+    echo "Examples:"
+    echo "  ./build.sh native               # Build .dmg (macOS) or .deb (Linux) locally"
+    echo "  ./build.sh dmg                  # Build macOS CrossPanel .dmg into release_dist/"
+    echo "  ./build.sh deb                  # Build Linux crosspanel_*.deb (dpkg) into release_dist/"
+    echo "  ./build.sh release              # Build portable Linux, macOS, and Windows bundles locally"
     echo ""
 }
 
@@ -126,6 +141,78 @@ build_backend() {
     cd "$ROOT_DIR"
 }
 
+build_release() {
+    local rel_os="${1:-all}"
+    local rel_arch="${2:-}"
+    [ "$rel_os" = "mac" ] && rel_os="macos"
+
+    log_info "Building production release bundle(s) for OS: $rel_os"
+
+    if [ ! -d "$ROOT_DIR/frontend/.output/public/assets" ] && [ ! -f "$ROOT_DIR/frontend/dist/index.html" ]; then
+        log_info "Pre-built frontend assets not found yet. Building frontend first..."
+        build_frontend
+    fi
+
+    local py_cmd
+    py_cmd="$(resolve_venv_python "$ROOT_DIR/backend/venv")"
+    if [ -z "$py_cmd" ]; then
+        py_cmd="$(find_python)"
+    fi
+    if [ -z "$py_cmd" ]; then
+        log_error "Python 3.10+ is required to package release bundles."
+        exit 1
+    fi
+
+    local pkg_args=(
+        "$ROOT_DIR/scripts/package_release.py"
+        --root "$ROOT_DIR"
+        --os "$rel_os"
+        --out "$ROOT_DIR/release_dist"
+        --manifest
+    )
+    if [ -n "$rel_arch" ]; then
+        pkg_args+=(--arch "$rel_arch")
+    fi
+
+    log_info "Packaging CrossPanel release archive(s) into release_dist/ ..."
+    "$py_cmd" "${pkg_args[@]}"
+
+    echo ""
+    log_success "Local OS release build completed! Output folder: $ROOT_DIR/release_dist"
+    ls -lh "$ROOT_DIR/release_dist"
+}
+
+build_native() {
+    local fmt="${1:-auto}"
+    [ "$fmt" = "dpkg" ] && fmt="deb"
+
+    log_info "Building native OS production package (format: $fmt)..."
+
+    if [ ! -d "$ROOT_DIR/frontend/.output/public/assets" ] && [ ! -f "$ROOT_DIR/frontend/dist/index.html" ]; then
+        log_info "Pre-built frontend assets not found yet. Building frontend first..."
+        build_frontend
+    fi
+
+    local py_cmd
+    py_cmd="$(resolve_venv_python "$ROOT_DIR/backend/venv")"
+    if [ -z "$py_cmd" ]; then
+        py_cmd="$(find_python)"
+    fi
+    if [ -z "$py_cmd" ]; then
+        log_error "Python 3.10+ is required to build native packages."
+        exit 1
+    fi
+
+    "$py_cmd" "$ROOT_DIR/scripts/build_native_pkg.py" \
+        --root "$ROOT_DIR" \
+        --format "$fmt" \
+        --out "$ROOT_DIR/release_dist"
+
+    echo ""
+    log_success "Native package build completed! Output folder: $ROOT_DIR/release_dist"
+    ls -lh "$ROOT_DIR/release_dist"
+}
+
 build_docker() {
     log_info "Building CrossPanel Docker containers..."
     if ! command -v docker >/dev/null 2>&1; then
@@ -160,13 +247,15 @@ build_desktop() {
 
 clean_artifacts() {
     log_info "Cleaning build artifacts and temporary files..."
-    rm -rf "$ROOT_DIR/frontend/.output" "$ROOT_DIR/frontend/dist"
+    rm -rf "$ROOT_DIR/frontend/.output" "$ROOT_DIR/frontend/dist" "$ROOT_DIR/release_dist"
     find "$ROOT_DIR" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
     find "$ROOT_DIR" -type f -name "*.pyc" -delete 2>/dev/null || true
     log_success "Clean completed."
 }
 
 TARGET="${1:-all}"
+ARG2="${2:-}"
+ARG3="${3:-}"
 
 case "$TARGET" in
     frontend)
@@ -176,6 +265,22 @@ case "$TARGET" in
     backend)
         show_banner
         build_backend
+        ;;
+    release)
+        show_banner
+        build_release "${ARG2:-all}" "$ARG3"
+        ;;
+    windows|linux|macos|mac)
+        show_banner
+        build_release "$TARGET" "$ARG2"
+        ;;
+    native)
+        show_banner
+        build_native "auto"
+        ;;
+    exe|dmg|deb|dpkg)
+        show_banner
+        build_native "$TARGET"
         ;;
     docker)
         show_banner
@@ -200,6 +305,7 @@ case "$TARGET" in
         log_success "Full stack build completed successfully!"
         echo " * Run web panel:     ./run.sh"
         echo " * Run desktop app:   ./desktop.sh"
+        echo " * Build OS releases: ./build.sh release"
         echo " * Docker compose:    docker compose up -d"
         echo ""
         ;;

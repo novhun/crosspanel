@@ -115,6 +115,69 @@ export interface LogCleanResponse {
   message: string;
 }
 
+export interface ReleaseAsset {
+  name: string;
+  size: number;
+  download_url: string;
+}
+
+export interface ReleaseInfo {
+  tag: string;
+  version: string;
+  name: string;
+  published_at?: string;
+  prerelease?: boolean;
+  html_url: string;
+  body?: string;
+  is_current?: boolean;
+  is_newer?: boolean;
+  has_os_bundle?: boolean;
+  os_asset_name?: string | null;
+  os_asset_url?: string | null;
+  os_asset_size?: number;
+  checksums_url?: string | null;
+  zipball_url?: string;
+  assets?: ReleaseAsset[];
+  source?: "github-release" | "github-tag" | "git-tag";
+}
+
+export interface UpdateCheckResponse {
+  success: boolean;
+  method: string;
+  repo_url: string;
+  releases_url?: string;
+  branch?: string;
+  local_commit?: string;
+  remote_commit?: string;
+  commits_behind?: number;
+  update_available: boolean;
+  release_update_available?: boolean;
+  current_version?: string;
+  running_version?: string;
+  current_tag?: string;
+  restart_required?: boolean;
+  host_os?: string;
+  host_arch?: string;
+  latest_version?: string | null;
+  latest_tag?: string | null;
+  latest_release?: ReleaseInfo | null;
+  releases?: ReleaseInfo[];
+  latest_message?: string;
+  error?: string;
+}
+
+export interface UpdateApplyResponse {
+  success: boolean;
+  task_id?: string;
+  repo_url: string;
+  previous_version?: string;
+  installed_version?: string;
+  target_tag?: string | null;
+  restart_required?: boolean;
+  steps: Array<{ step: string; success: boolean; output: string }>;
+  message: string;
+}
+
 export const systemApi = {
   getStatus: () => apiClient.get<SystemStatus>("/system/status"),
 
@@ -229,26 +292,28 @@ export const systemApi = {
     apiClient.post<LogCleanResponse>("/system/logs/clean", payload),
 
   checkUpdates: () =>
+    apiClient.get<UpdateCheckResponse>("/system/updates/check"),
+
+  listReleases: (limit = 15) =>
     apiClient.get<{
       success: boolean;
-      method: string;
+      current_version: string;
+      running_version: string;
+      current_tag: string;
+      host_os: string;
+      host_arch: string;
       repo_url: string;
-      branch?: string;
-      local_commit?: string;
-      remote_commit?: string;
-      commits_behind?: number;
-      update_available: boolean;
-      latest_message?: string;
-      error?: string;
-    }>("/system/updates/check"),
+      releases_url: string;
+      latest_release: ReleaseInfo | null;
+      latest_version: string | null;
+      latest_tag: string | null;
+      release_update_available: boolean;
+      releases: ReleaseInfo[];
+      error?: string | null;
+    }>(`/system/updates/releases?limit=${limit}`),
 
-  applyUpdate: () =>
-    apiClient.post<{
-      success: boolean;
-      repo_url: string;
-      steps: Array<{ step: string; success: boolean; output: string }>;
-      message: string;
-    }>("/system/updates/apply", undefined, { timeoutMs: 300000 }),
+  applyUpdate: (payload?: { tag?: string | undefined; source?: "auto" | "release" | "branch"; skip_build?: boolean }) =>
+    apiClient.post<UpdateApplyResponse>("/system/updates/apply", payload, { timeoutMs: 300000 }),
 
   restartPanel: () =>
     apiClient.post<{ success: boolean; message: string }>("/system/restart"),

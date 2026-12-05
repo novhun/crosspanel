@@ -815,16 +815,43 @@ async def clear_system_logs(
     }
 
 
+class UpdateApplyPayload(BaseModel):
+    tag: Optional[str] = None
+    source: str = "auto"  # auto | release | branch
+    skip_build: bool = False
+
+
 @router.get("/updates/check")
 async def check_panel_updates(_admin: User = Depends(require_admin)):
     from app.services.update_service import UpdateService
     return await asyncio.to_thread(UpdateService.check_for_updates)
 
 
-@router.post("/updates/apply")
-async def apply_panel_update(_admin: User = Depends(require_admin)):
+@router.get("/updates/releases")
+async def list_panel_releases(
+    limit: int = Query(15, ge=1, le=30),
+    _admin: User = Depends(require_admin),
+):
     from app.services.update_service import UpdateService
-    return await asyncio.to_thread(UpdateService.apply_update)
+    return await asyncio.to_thread(UpdateService.list_releases, limit)
+
+
+@router.post("/updates/apply")
+async def apply_panel_update(
+    payload: Optional[UpdateApplyPayload] = None,
+    _admin: User = Depends(require_admin),
+):
+    from app.services.update_service import UpdateService
+    target_tag = payload.tag if payload else None
+    source = payload.source if payload else "auto"
+    skip_build = payload.skip_build if payload else False
+    return await asyncio.to_thread(
+        UpdateService.apply_update,
+        False,
+        skip_build,
+        target_tag,
+        source,
+    )
 
 
 @router.post("/restart")
