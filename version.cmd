@@ -96,22 +96,38 @@ function Get-BumpedVersion([string]$Current, [string]$Kind) {
     }
 }
 
+function Find-CommandPath([string]$Name) {
+    try {
+        $found = & where.exe $Name 2>$null | Select-Object -First 1
+        if ($found -and (Test-Path -LiteralPath $found)) {
+            return [string]$found
+        }
+    } catch { }
+    try {
+        $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source) {
+            return [string]$cmd.Source
+        }
+    } catch { }
+    return $null
+}
+
 function Find-Python {
     $venvPy = Join-Path $RootDir 'backend\venv\Scripts\python.exe'
     if (Test-Path -LiteralPath $venvPy) {
         return @{ Exe = $venvPy; Prefix = @() }
     }
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyCmd -and $pyCmd.Source -and ($pyCmd.Source -notlike '*\WindowsApps\*')) {
-        return @{ Exe = $pyCmd.Source; Prefix = @() }
+    $pySrc = Find-CommandPath 'python'
+    if ($pySrc -and ($pySrc -notlike '*\WindowsApps\*')) {
+        return @{ Exe = $pySrc; Prefix = @() }
     }
-    $py3Cmd = Get-Command python3 -ErrorAction SilentlyContinue
-    if ($py3Cmd -and $py3Cmd.Source -and ($py3Cmd.Source -notlike '*\WindowsApps\*')) {
-        return @{ Exe = $py3Cmd.Source; Prefix = @() }
+    $py3Src = Find-CommandPath 'python3'
+    if ($py3Src -and ($py3Src -notlike '*\WindowsApps\*')) {
+        return @{ Exe = $py3Src; Prefix = @() }
     }
-    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    $pyLauncher = Find-CommandPath 'py'
     if ($pyLauncher) {
-        return @{ Exe = $pyLauncher.Source; Prefix = @('-3') }
+        return @{ Exe = $pyLauncher; Prefix = @('-3') }
     }
     return $null
 }
@@ -145,6 +161,28 @@ function Show-Versions {
         $histFiles = @(Get-ChildItem -LiteralPath $FeatureDir -Filter 'v*.md' -File -ErrorAction SilentlyContinue)
         Write-Host ""
         Write-Host "Release history (version_feature/): $($histFiles.Count) version file(s)"
+    }
+
+    $agyPath = Find-CommandPath 'agy'
+    $pyExec = Find-Python
+    Write-Host "Notes generator:"
+    if ($agyPath) {
+        Write-Host "  - AI CLI   : " -NoNewline
+        Write-Host "available" -ForegroundColor Green -NoNewline
+        Write-Host " ($agyPath)"
+    } else {
+        Write-Host "  - AI CLI   : " -NoNewline
+        Write-Host "not installed" -ForegroundColor Yellow -NoNewline
+        Write-Host " (will fall back to Python analyzer)"
+    }
+    if ($pyExec) {
+        Write-Host "  - Python   : " -NoNewline
+        Write-Host "available" -ForegroundColor Green -NoNewline
+        Write-Host " ($($pyExec.Exe))"
+    } else {
+        Write-Host "  - Python   : " -NoNewline
+        Write-Host "not installed" -ForegroundColor Yellow -NoNewline
+        Write-Host " (will use PowerShell fallback)"
     }
 }
 
@@ -211,19 +249,27 @@ function Invoke-ReleaseNotes([string]$OldVer, [string]$NewVer, [string]$BumpType
 
     $aiBody = ''
     $genLabel = 'powershell-fallback'
-    if (($AiMode -eq 'auto' -or $AiMode -eq 'agy') -and (Get-Command agy -ErrorAction SilentlyContinue)) {
+    $agyExe = Find-CommandPath 'agy'
+    if (($AiMode -eq 'auto' -or $AiMode -eq 'agy') -and $agyExe) {
+        Write-Host "  [ai] Running Antigravity CLI (agy) to generate v$NewVer release notes..." -ForegroundColor Cyan
         $prompt = "Write concise Markdown release notes for CrossPanel v$NewVer (from v$OldVer, $BumpType) with sections '## Summary', '## What's New & Features', and '## Why Updated & Fixes' based only on the commits provided on stdin."
         $stdinData = "Author note: $UserNote`n`nCommits:`n$gitLog`n"
         try {
-            $aiOut = ($stdinData | & agy -p $prompt 2>$null) -join "`n"
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $aiOut = ($stdinData | & $agyExe -p $prompt 2>$null) -join "`n"
+            $sw.Stop()
             if ($LASTEXITCODE -eq 0 -and $aiOut.Trim().Length -gt 40) {
                 $aiBody = $aiOut.Trim()
                 $genLabel = 'agy-cli'
-                Write-Host '  [notes] Generated release notes using Antigravity CLI (agy)' -ForegroundColor Cyan
+                Write-Host ("  [ai] Completed via Antigravity CLI (agy) in {0:F1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+            } else {
+                Write-Host '  [ai] agy CLI did not return notes -- using PowerShell git-log fallback' -ForegroundColor Yellow
             }
         } catch {
-            # fall back silently
+            Write-Host '  [ai] agy CLI error -- using PowerShell git-log fallback' -ForegroundColor Yellow
         }
+    } elseif ($AiMode -eq 'auto' -or $AiMode -eq 'agy') {
+        Write-Host '  [ai] agy CLI not found on this OS -- using PowerShell git-log fallback' -ForegroundColor Yellow
     }
 
     $docLines = @(

@@ -2,6 +2,9 @@ name: CrossPanel Multi-OS Production Release
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - "v*.*.*"
   workflow_dispatch:
@@ -20,6 +23,11 @@ on:
         required: false
         type: boolean
         default: false
+      force:
+        description: "Force build & re-publish even if this version release already exists"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -29,13 +37,176 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: Validate, Build Frontend & Prepare Release Notes
+  check-version:
+    name: Check Version Update Gate
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.meta.outputs.version }}
-      tag: ${{ steps.meta.outputs.tag }}
-      commit: ${{ steps.meta.outputs.commit }}
+      should_release: ${{ steps.gate.outputs.should_release }}
+      version: ${{ steps.gate.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+      commit: ${{ steps.gate.outputs.commit }}
+      reason: ${{ steps.gate.outputs.reason }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether version was updated for release
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE_RELEASE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+          VER_LINE_RE = re.compile(r'(?m)^\s*VERSION:\s*str\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"')
+
+          def parse_ver(v: str):
+              m = SEMVER_RE.match((v or "").strip())
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+          def run(cmd):
+              return subprocess.run(cmd, capture_output=True, text=True)
+
+          def emit(should: bool, version: str, tag: str, commit: str, reason: str):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"should_release={'true' if should else 'false'}\n")
+                  f.write(f"version={version}\n")
+                  f.write(f"tag={tag}\n")
+                  f.write(f"commit={commit}\n")
+                  f.write(f"reason={reason}\n")
+              summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+              icon = "✅" if should else "⏭️"
+              state = "Proceeding with Multi-OS Release Build" if should else "Skipped (Version Not Updated)"
+              summary.write_text(
+                  f"### {icon} Version Gate: {state}\n\n"
+                  f"- **Target Tag:** `{tag or 'none'}`\n"
+                  f"- **Config Version:** `{version or 'unknown'}`\n"
+                  f"- **Commit:** `{commit}`\n"
+                  f"- **Reason:** {reason}\n",
+                  encoding="utf-8",
+              )
+              print(f"[VERSION GATE] should_release={should} | tag={tag} | reason={reason}")
+
+          cfg_text = Path("backend/app/core/config.py").read_text(encoding="utf-8")
+          m = VER_LINE_RE.search(cfg_text)
+          config_ver = m.group(1) if m else ""
+          commit = run(["git", "rev-parse", "--short", "HEAD"]).stdout.strip()
+
+          if not parse_ver(config_ver):
+              emit(False, "", "", commit, "Could not parse valid semantic VERSION from backend/app/core/config.py.")
+              raise SystemExit(0)
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_type = os.environ.get("REF_TYPE", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          input_tag = (os.environ.get("INPUT_TAG") or "").strip()
+          force = os.environ.get("FORCE_RELEASE", "false").lower() == "true"
+
+          # Resolve target tag & version
+          if ref_type == "tag":
+              tag = ref_name
+          elif input_tag:
+              tag = input_tag if input_tag.startswith("v") else f"v{input_tag}"
+          else:
+              tag = f"v{config_ver}"
+
+          version = tag.lstrip("v")
+          target_tuple = parse_ver(version)
+          if not target_tuple:
+              emit(False, config_ver, tag, commit, f"Tag '{tag}' is not a valid semantic version (vX.Y.Z).")
+              raise SystemExit(0)
+
+          # Check if GitHub Release already exists for this tag
+          gh_rel = run(["gh", "release", "view", tag])
+          release_exists = gh_rel.returncode == 0
+
+          # Find highest existing semantic release tag in git
+          tags_res = run(["git", "tag", "-l", "v*.*.*"])
+          existing_tags = [t.strip() for t in tags_res.stdout.splitlines() if parse_ver(t.strip())]
+          other_tags = [t for t in existing_tags if t != tag]
+          highest_existing = max(existing_tags, key=lambda t: parse_ver(t)) if existing_tags else ""
+
+          # Case 1: Manual workflow_dispatch
+          if event_name == "workflow_dispatch":
+              if release_exists and not force:
+                  emit(False, version, tag, commit, f"GitHub Release {tag} already exists. Bump version first or re-run with force=true.")
+              else:
+                  emit(True, version, tag, commit, f"Manual release triggered for {tag}" + (" (forced)" if force else "") + ".")
+              raise SystemExit(0)
+
+          # Case 2: Tag push (v*.*.*)
+          if ref_type == "tag":
+              if version != config_ver:
+                  emit(False, config_ver, tag, commit, f"Tag {tag} does not match backend/app/core/config.py VERSION (v{config_ver}). Run version.sh / version.cmd first.")
+                  raise SystemExit(0)
+              if release_exists:
+                  emit(False, version, tag, commit, f"GitHub Release {tag} is already published. Skipping duplicate build.")
+                  raise SystemExit(0)
+              emit(True, version, tag, commit, f"New version tag {tag} matches config.py and has not been released yet.")
+              raise SystemExit(0)
+
+          # Case 3: Branch push (main / master) — ONLY run if VERSION was actually increased!
+          if release_exists:
+              emit(False, version, tag, commit, f"Version {tag} is already released. Bump VERSION in backend/app/core/config.py to trigger a new build.")
+              raise SystemExit(0)
+
+          if tag in existing_tags:
+              emit(False, version, tag, commit, f"Git tag {tag} already exists. Bump VERSION to a newer semver to trigger a release build.")
+              raise SystemExit(0)
+
+          # Compare VERSION before this push vs HEAD
+          before_sha = (os.environ.get("EVENT_BEFORE") or "").strip()
+          base_ref = ""
+          if before_sha and set(before_sha) != {"0"}:
+              if run(["git", "cat-file", "-e", f"{before_sha}^{{commit}}"]).returncode == 0:
+                  base_ref = before_sha
+          if not base_ref and run(["git", "rev-parse", "--verify", "--quiet", "HEAD~1"]).returncode == 0:
+              base_ref = "HEAD~1"
+
+          prev_ver = ""
+          if base_ref:
+              prev_cfg = run(["git", "show", f"{base_ref}:backend/app/core/config.py"])
+              if prev_cfg.returncode == 0:
+                  pm = VER_LINE_RE.search(prev_cfg.stdout)
+                  if pm:
+                      prev_ver = pm.group(1)
+
+          if prev_ver and prev_ver == config_ver:
+              emit(False, version, tag, commit, f"VERSION in backend/app/core/config.py did not change in this push (still v{config_ver}). Skipping build until version is updated.")
+              raise SystemExit(0)
+
+          if prev_ver and parse_ver(prev_ver) and target_tuple <= parse_ver(prev_ver):
+              emit(False, version, tag, commit, f"VERSION did not increase (v{prev_ver} -> v{config_ver}). Skipping release build.")
+              raise SystemExit(0)
+
+          if highest_existing and target_tuple <= parse_ver(highest_existing):
+              emit(False, version, tag, commit, f"VERSION v{config_ver} is not newer than latest tag {highest_existing}. Skipping release build.")
+              raise SystemExit(0)
+
+          emit(True, version, tag, commit, f"VERSION updated (v{prev_ver or 'initial'} -> v{config_ver}). Starting multi-OS production release for {tag}.")
+          PY
+
+  prepare:
+    name: Validate, Build Frontend & Prepare Release Notes
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ needs.check-version.outputs.version }}
+      tag: ${{ needs.check-version.outputs.tag }}
+      commit: ${{ needs.check-version.outputs.commit }}
       frontend_dir: ${{ steps.fe.outputs.frontend_dir }}
     steps:
       - name: Checkout repository
@@ -54,36 +225,6 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
-
-      - name: Resolve release version & tag
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          CONFIG_VER="$(python3 -c 'import re, pathlib; m = re.search(r"VERSION:\s*str\s*=\s*\"([0-9]+\.[0-9]+\.[0-9]+)\"", pathlib.Path("backend/app/core/config.py").read_text()); print(m.group(1) if m else "")')"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [ -n "${INPUT_TAG}" ]; then
-            TAG="${INPUT_TAG}"
-            case "$TAG" in
-              v*) ;;
-              *) TAG="v${TAG}" ;;
-            esac
-          else
-            TAG="v${CONFIG_VER}"
-          fi
-          VERSION="${TAG#v}"
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::Invalid semantic version resolved from tag '$TAG'"
-            exit 1
-          fi
-          COMMIT="$(git rev-parse --short HEAD)"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=${TAG}, version=${VERSION}, commit=${COMMIT} (config.py=${CONFIG_VER})"
 
       - name: Verify backend Python syntax
         run: python3 -m compileall -q backend/app desktop.py scripts
@@ -109,8 +250,8 @@ jobs:
       - name: Prepare release notes from version_feature/ or auto-generator
         shell: bash
         env:
-          REL_VERSION: ${{ steps.meta.outputs.version }}
-          REL_TAG: ${{ steps.meta.outputs.tag }}
+          REL_VERSION: ${{ needs.check-version.outputs.version }}
+          REL_TAG: ${{ needs.check-version.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p release_meta

@@ -169,6 +169,21 @@ show_versions() {
     hist_count="$(find "$FEATURE_DIR" -maxdepth 1 -type f -name 'v*.md' 2>/dev/null | wc -l | tr -d ' ')"
     printf '\nRelease history (%s): %s version file(s)\n' "version_feature/" "$hist_count"
   fi
+
+  local agy_bin py_bin
+  agy_bin="$(command -v agy 2>/dev/null || true)"
+  py_bin="$(find_python 2>/dev/null || true)"
+  printf 'Notes generator:\n'
+  if [ -n "$agy_bin" ]; then
+    printf '  - AI CLI   : %bavailable%b (%s)\n' "$C_GREEN" "$C_RESET" "$agy_bin"
+  else
+    printf '  - AI CLI   : %bnot installed%b (will fall back to Python analyzer)\n' "$C_YELLOW" "$C_RESET"
+  fi
+  if [ -n "$py_bin" ]; then
+    printf '  - Python   : %bavailable%b (%s)\n' "$C_GREEN" "$C_RESET" "$py_bin"
+  else
+    printf '  - Python   : %bnot installed%b (will use shell fallback)\n' "$C_YELLOW" "$C_RESET"
+  fi
 }
 
 # Portable in-place sed replacement (works on GNU Linux, macOS BSD, Git Bash)
@@ -235,11 +250,16 @@ generate_release_notes() {
   local ai_body=""
   local gen_label="shell-fallback"
   if { [ "$AI_MODE" = "auto" ] || [ "$AI_MODE" = "agy" ]; } && command -v agy >/dev/null 2>&1; then
+    printf '  %b[ai]%b Running Antigravity CLI (agy) to generate v%s release notes...\n' "$C_CYAN" "$C_RESET" "$new_ver"
     local prompt="Write concise Markdown release notes for CrossPanel v${new_ver} (from v${old_ver}, ${bump_type}) with sections '## Summary', '## What's New & Features', and '## Why Updated & Fixes' based only on the commits provided on stdin."
     if ai_body="$(printf 'Author note: %s\n\nCommits:\n%s\n' "$USER_NOTE" "$git_log_out" | agy -p "$prompt" 2>/dev/null)" && [ -n "$ai_body" ]; then
       gen_label="agy-cli"
-      printf '  %b[notes]%b Generated release notes using Antigravity CLI (agy)\n' "$C_CYAN" "$C_RESET"
+      printf '  %b[ai]%b Completed via Antigravity CLI (agy)\n' "$C_GREEN" "$C_RESET"
+    else
+      printf '  %b[ai]%b agy CLI did not return notes — using shell git-log fallback\n' "$C_YELLOW" "$C_RESET"
     fi
+  elif [ "$AI_MODE" = "auto" ] || [ "$AI_MODE" = "agy" ]; then
+    printf '  %b[ai]%b agy CLI not found on this OS — using shell git-log fallback\n' "$C_YELLOW" "$C_RESET"
   fi
 
   {

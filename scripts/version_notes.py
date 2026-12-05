@@ -20,6 +20,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -349,6 +351,101 @@ def build_ai_prompt_payload(
     return instruction, "\n".join(lines)
 
 
+def _use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _status(tag: str, message: str, color_code: str = "") -> None:
+    if _use_color() and color_code:
+        print(f"  \033[{color_code}m[{tag}]\033[0m {message}", flush=True)
+    else:
+        print(f"  [{tag}] {message}", flush=True)
+
+
+def run_cmd_with_status(
+    args: List[str],
+    cwd: Path,
+    label: str,
+    stdin_text: Optional[str] = None,
+    timeout: int = 90,
+) -> Tuple[int, str, str, float]:
+    """Run a subprocess while displaying live elapsed time / spinner in the terminal."""
+    start = time.monotonic()
+    is_tty = sys.stdout.isatty()
+    frames = ("|", "/", "-", "\\")
+    use_color = _use_color()
+
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=str(cwd),
+            stdin=subprocess.PIPE if stdin_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError:
+        return 127, "", f"Command not found: {args[0]}", 0.0
+    except Exception as exc:
+        return 1, "", str(exc), 0.0
+
+    result: Dict[str, object] = {"out": "", "err": "", "timed_out": False}
+
+    def _communicate() -> None:
+        try:
+            out, err = proc.communicate(input=stdin_text, timeout=timeout)
+            result["out"] = out or ""
+            result["err"] = err or ""
+        except subprocess.TimeoutExpired:
+            result["timed_out"] = True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                out, err = proc.communicate(timeout=5)
+                result["out"] = out or ""
+                result["err"] = err or ""
+            except Exception:
+                pass
+        except Exception as exc:
+            result["err"] = str(exc)
+
+    worker = threading.Thread(target=_communicate, daemon=True)
+    worker.start()
+
+    tick = 0
+    last_heartbeat = 0.0
+    while worker.is_alive():
+        elapsed = time.monotonic() - start
+        if is_tty:
+            ch = frames[tick % len(frames)]
+            if use_color:
+                line = f"\r  \033[0;36m[ai]\033[0m {ch} {label}... ({elapsed:.1f}s)"
+            else:
+                line = f"\r  [ai] {ch} {label}... ({elapsed:.1f}s)"
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        elif elapsed - last_heartbeat >= 10.0:
+            last_heartbeat = elapsed
+            _status("ai", f"{label}... ({elapsed:.0f}s elapsed)", "0;36")
+        tick += 1
+        worker.join(timeout=0.15)
+
+    elapsed = time.monotonic() - start
+    if is_tty:
+        # Clear live spinner line cleanly before printing final status
+        sys.stdout.write("\r" + (" " * 78) + "\r")
+        sys.stdout.flush()
+
+    if result["timed_out"]:
+        return 124, str(result["out"]), f"Command timed out after {timeout}s", elapsed
+
+    return proc.returncode if proc.returncode is not None else 1, str(result["out"]), str(result["err"]), elapsed
+
+
 def try_generate_with_agy(
     root: Path,
     old_version: str,
@@ -358,25 +455,33 @@ def try_generate_with_agy(
     ctx: Dict,
     timeout: int = 90,
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Attempt to generate release notes via Antigravity CLI (`agy`)."""
+    """Attempt to generate release notes via Antigravity CLI (`agy`) with live status."""
+    _status("ai", "Checking Antigravity CLI (agy)...", "0;36")
     agy_bin = shutil.which("agy")
     if not agy_bin:
-        return None, "agy CLI not found in PATH"
+        return None, "agy CLI not found in PATH on this OS"
 
     instruction, stdin_payload = build_ai_prompt_payload(
         old_version, new_version, bump_type, user_note, ctx
     )
+    payload_kb = max(0.1, len(stdin_payload.encode("utf-8", errors="ignore")) / 1024.0)
+    _status(
+        "ai",
+        f"Found agy CLI ({agy_bin}) — sending {payload_kb:.1f} KB context (timeout: {timeout}s)",
+        "0;36",
+    )
 
-    rc, out, err = run_cmd(
+    rc, out, err, elapsed = run_cmd_with_status(
         [agy_bin, "-p", instruction],
         cwd=root,
+        label=f"Running agy CLI for v{new_version} release notes",
         stdin_text=stdin_payload,
         timeout=timeout,
     )
     if rc != 0:
         msg = (err or out).strip().splitlines()
         short_err = msg[0] if msg else f"exit code {rc}"
-        return None, f"agy CLI failed ({short_err})"
+        return None, f"agy CLI failed after {elapsed:.1f}s ({short_err})"
 
     cleaned = out.strip()
     # Strip accidental wrapping markdown code fences
@@ -385,8 +490,14 @@ def try_generate_with_agy(
         cleaned = re.sub(r"\n```$", "", cleaned).strip()
 
     if len(cleaned) < 40 or "## " not in cleaned:
-        return None, "agy CLI returned incomplete or non-markdown output"
+        return None, f"agy CLI returned incomplete output after {elapsed:.1f}s"
 
+    line_count = len(cleaned.splitlines())
+    _status(
+        "ai",
+        f"Completed via Antigravity CLI (agy) in {elapsed:.1f}s ({line_count} lines, {len(cleaned):,} chars)",
+        "0;32",
+    )
     return cleaned, None
 
 
@@ -721,7 +832,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     old_ver = args.old_version.lstrip("v")
     new_ver = args.new_version.lstrip("v")
 
+    _status("notes", f"Scanning git history & workspace changes for v{new_ver} (mode: {args.ai})...", "0;36")
+    t_scan = time.monotonic()
     ctx = collect_git_context(root, old_ver)
+    scan_s = time.monotonic() - t_scan
+    _status(
+        "notes",
+        f"Context ready in {scan_s:.1f}s: {len(ctx.get('commits', []))} commit(s), "
+        f"{len(ctx.get('file_stats', {}))} file(s), "
+        f"{len(ctx.get('working_files', []))} working change(s), "
+        f"{len(ctx.get('added_symbols', []))} symbol(s) "
+        f"[{ctx.get('branch', 'unknown')} · {ctx.get('range_label', 'workspace')}]",
+        "0;36",
+    )
 
     body_md: Optional[str] = None
     generator_label = "python-analyzer"
@@ -730,10 +853,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.dry_run:
             agy_path = shutil.which("agy")
             if agy_path:
-                print(f"  [dry-run] AI generator available: agy CLI ({agy_path})")
-                print(f"  [dry-run] Fallback available: Python analyzer")
+                _status("dry-run", f"AI engine ready: Antigravity CLI ({agy_path})", "0;33")
+                _status("dry-run", "Fallback ready: Built-in Python release-notes analyzer", "0;33")
             else:
-                print("  [dry-run] agy CLI not found on this OS — will use built-in Python analyzer")
+                _status("dry-run", "agy CLI not found on this OS — will fall back to built-in Python analyzer", "0;33")
             body_md = generate_with_python(old_ver, new_ver, args.bump_type, args.note, ctx)
             generator_label = "agy-cli (previewed via python-analyzer)" if agy_path else "python-analyzer"
         else:
@@ -743,15 +866,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             if ai_md:
                 body_md = ai_md
                 generator_label = "agy-cli"
-                print("  [notes] Generated release notes using Antigravity CLI (agy)")
             else:
-                print(f"  [notes] {ai_err} — falling back to built-in Python analyzer")
+                _status("ai", f"{ai_err} — falling back to built-in Python analyzer", "0;33")
 
     if body_md is None:
+        t_py = time.monotonic()
+        _status("notes", "Running built-in Python analyzer (zero external AI dependencies)...", "0;36")
         body_md = generate_with_python(old_ver, new_ver, args.bump_type, args.note, ctx)
+        py_s = time.monotonic() - t_py
         generator_label = "python-analyzer"
         if not args.dry_run:
-            print("  [notes] Generated release notes using built-in Python analyzer")
+            _status(
+                "notes",
+                f"Python analyzer finished in {py_s:.2f}s ({len(body_md.splitlines())} lines)",
+                "0;32",
+            )
 
     full_doc = compose_release_document(
         old_ver, new_ver, args.bump_type, generator_label, ctx, body_md
@@ -761,8 +890,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     history_file = feature_dir / "HISTORY.md"
 
     if args.dry_run:
-        print(f"  [dry-run] Would write: version_feature/v{new_ver}.md")
-        print(f"  [dry-run] Would update: version_feature/HISTORY.md")
+        _status("dry-run", f"Would write: version_feature/v{new_ver}.md", "0;33")
+        _status("dry-run", "Would update: version_feature/HISTORY.md", "0;33")
         print("")
         print("--- Preview (version_feature/v" + new_ver + ".md) ---")
         preview_lines = full_doc.splitlines()[:35]
@@ -780,8 +909,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         feature_dir, new_ver, old_ver, args.bump_type, generator_label, summary_line
     )
 
-    print(f"  [saved] version_feature/v{new_ver}.md")
-    print(f"  [saved] version_feature/HISTORY.md")
+    _status("saved", f"version_feature/v{new_ver}.md (generator: {generator_label})", "0;32")
+    _status("saved", "version_feature/HISTORY.md", "0;32")
+    _status("summary", summary_line, "0;36")
     return 0
 
 
