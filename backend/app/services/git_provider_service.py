@@ -563,6 +563,42 @@ async def upsert_git_connection(
     return row
 
 
+_TRANSIENT_GIT_NET_ERRORS = (
+    "failed to connect",
+    "could not connect to server",
+    "connection timed out",
+    "operation timed out",
+    "connection reset",
+    "recv failure",
+    "empty reply from server",
+    "could not resolve host",
+    "http/2 stream",
+    "ssl_error_syscall",
+    "gnutls_handshake",
+    "schannel",
+)
+
+
+def _is_transient_git_net_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(sig in low for sig in _TRANSIENT_GIT_NET_ERRORS)
+
+
+def _with_ipv4_and_http11(cmd: List[str]) -> List[str]:
+    """Return a copy of git cmd forcing HTTP/1.1 and IPv4 for clone/fetch/pull/ls-remote."""
+    if not cmd:
+        return cmd
+    out = [cmd[0], "-c", "http.version=HTTP/1.1"]
+    rest = list(cmd[1:])
+    inserted_ipv4 = False
+    for tok in rest:
+        out.append(tok)
+        if not inserted_ipv4 and tok in ("clone", "fetch", "pull", "ls-remote"):
+            out.append("--ipv4")
+            inserted_ipv4 = True
+    return out
+
+
 async def run_git_with_connection(
     cmd_args: List[str],
     conn: Optional[GitConnection] = None,
@@ -570,6 +606,8 @@ async def run_git_with_connection(
     timeout: float = 120.0,
 ) -> Dict[str, Any]:
     """Run git safely using ephemeral GIT_ASKPASS when a GitConnection token exists, scrubbing secrets from output."""
+    import asyncio
+
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     askpass_dir: Optional[str] = None
     token_secret = normalize_token(conn.access_token) if conn and conn.access_token else ""
@@ -607,7 +645,20 @@ async def run_git_with_connection(
             if len(final_cmd) >= 1:
                 final_cmd = [final_cmd[0], "-c", "credential.helper=", *final_cmd[1:]]
 
-        res = await PackageManagerService.run_exec(final_cmd, cwd=cwd, timeout=timeout, env=env)
+        # Retry transient network / IPv6 / HTTP2 timeouts (up to 3 total attempts)
+        is_clone = "clone" in final_cmd[1:5]
+        clone_dest = final_cmd[-1] if is_clone and len(final_cmd) >= 3 else ""
+        res: Dict[str, Any] = {"success": False, "stdout": "", "stderr": ""}
+        for attempt in range(3):
+            attempt_cmd = final_cmd if attempt == 0 else _with_ipv4_and_http11(final_cmd)
+            if attempt > 0 and is_clone and clone_dest and os.path.isdir(clone_dest):
+                shutil.rmtree(clone_dest, ignore_errors=True)
+            res = await PackageManagerService.run_exec(attempt_cmd, cwd=cwd, timeout=timeout, env=env)
+            if res.get("success") or not _is_transient_git_net_error(str(res.get("stderr") or "")):
+                break
+            if attempt < 2:
+                await asyncio.sleep(2.0 * (attempt + 1))
+
         if token_secret:
             for k in ("stdout", "stderr"):
                 if res.get(k):
