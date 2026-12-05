@@ -4,6 +4,12 @@ Automatically updated by `version.sh` / `version.cmd`. Each version links to its
 
 <!-- entries:top -->
 
+<!-- entry:v1.0.2:start -->
+### [v1.0.2](./v1.0.2.md) — 2026-12-05
+- **Change:** `v1.0.1` -> `v1.0.2` (`patch`) · **Generator:** `agy-cli`
+- **Overview:** CrossPanel **v1.0.2** (patch release from `v1.0.1`) expands database management with credential storage, admin password rotation, and full-host engine scanning, while adding standa...
+<!-- entry:v1.0.2:end -->
+
 <!-- entry:v1.0.1:start -->
 ### [v1.0.1](./v1.0.1.md) — 2026-12-05
 - **Change:** `v1.0.0` -> `v1.0.1` (`patch`) · **Generator:** `agy-cli`
