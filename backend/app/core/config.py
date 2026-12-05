@@ -4,7 +4,7 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "CrossPanel"
-    VERSION: str = "1.0.2"
+    VERSION: str = "1.0.3"
     API_PREFIX: str = "/api"
     SECRET_KEY: str = "crosspanel-secret-dev-key-change-in-prod"
     DEBUG: bool = False

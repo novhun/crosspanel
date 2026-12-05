@@ -4,6 +4,12 @@ Automatically updated by `version.sh` / `version.cmd`. Each version links to its
 
 <!-- entries:top -->
 
+<!-- entry:v1.0.3:start -->
+### [v1.0.3](./v1.0.3.md) — 2026-12-05
+- **Change:** `v1.0.2` -> `v1.0.3` (`patch`) · **Generator:** `agy-cli`
+- **Overview:** CrossPanel v1.0.3 is a patch release updating from v1.0.2 that fixes API token authentication and remote CrossPanel node sign-in while expanding application, Docker Engine, and ope...
+<!-- entry:v1.0.3:end -->
+
 <!-- entry:v1.0.2:start -->
 ### [v1.0.2](./v1.0.2.md) — 2026-12-05
 - **Change:** `v1.0.1` -> `v1.0.2` (`patch`) · **Generator:** `agy-cli`
