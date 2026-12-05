@@ -45,12 +45,38 @@ if errorlevel 1 exit /b 1
 echo.
 echo ====================================================
 echo [SUCCESS] Full stack build completed successfully!
+call :print_host_urls
 echo  * Run web panel:     run.cmd
 echo  * Run desktop app:   desktop.cmd
 echo  * Build OS releases: build.cmd release
 echo  * Build native .exe: build.cmd exe
 echo  * Docker compose:    docker compose up -d
 echo ====================================================
+exit /b 0
+
+:detect_public_ip
+set "PUBLIC_IP="
+set "LOCAL_IP="
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; foreach ($u in @('https://api.ipify.org','https://ifconfig.me/ip','https://icanhazip.com','https://checkip.amazonaws.com')) { try { $ip=(Invoke-RestMethod -Uri $u -TimeoutSec 3).ToString().Trim(); if ($ip -match '^\d{1,3}(\.\d{1,3}){3}$') { Write-Output $ip; break } } catch {} }" 2^>nul`) do (
+    if not "%%I"=="" set "PUBLIC_IP=%%I"
+)
+if not defined PUBLIC_IP (
+    for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$ip=(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1 -ExpandProperty IPAddress); if ($ip) { Write-Output $ip }" 2^>nul`) do (
+        if not "%%I"=="" set "LOCAL_IP=%%I"
+    )
+)
+exit /b 0
+
+:print_host_urls
+call :detect_public_ip
+if defined PUBLIC_IP (
+    echo  * Public IP:         !PUBLIC_IP!
+    echo  * Public Web UI:     http://!PUBLIC_IP!:8000/  ^(or http://!PUBLIC_IP!:5173^)
+) else if defined LOCAL_IP (
+    echo  * Network IP:        !LOCAL_IP!
+    echo  * Network Web UI:    http://!LOCAL_IP!:8000/  ^(or http://!LOCAL_IP!:5173^)
+)
+echo  * Local Web UI:      http://localhost:8000/  ^(or http://localhost:5173^)
 exit /b 0
 
 :build_native_auto

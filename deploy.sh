@@ -288,6 +288,65 @@ get_compose_cmd() {
     fi
 }
 
+detect_public_ip() {
+    local ip="" url=""
+    for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com" "https://checkip.amazonaws.com"; do
+        if command -v curl >/dev/null 2>&1; then
+            ip="$(curl -4fsSL --connect-timeout 2 --max-time 3 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        elif command -v wget >/dev/null 2>&1; then
+            ip="$(wget -4qO- --timeout=3 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        fi
+        if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+        ip=""
+    done
+    return 0
+}
+
+detect_local_ip() {
+    local ip=""
+    if command -v hostname >/dev/null 2>&1 && [ "$(uname -s)" = "Linux" ]; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    elif [ "$(uname -s)" = "Darwin" ]; then
+        ip="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+    fi
+    if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        echo "$ip"
+    fi
+}
+
+print_access_urls() {
+    local public_ip local_ip
+    public_ip="$(detect_public_ip)"
+    local_ip="$(detect_local_ip)"
+
+    if [ -n "$DOMAIN" ]; then
+        if [ "$ENABLE_SSL" = true ]; then
+            echo " * Domain Panel URL:              https://${DOMAIN}"
+        else
+            echo " * Domain Panel URL:              http://${DOMAIN}"
+        fi
+    fi
+
+    if [ -n "$public_ip" ]; then
+        echo " * Public IP:                     ${public_ip}"
+        echo " * Public Web UI (Single-Port):   http://${public_ip}:${BACKEND_PORT}/"
+        echo " * Public Frontend SSR Web UI:    http://${public_ip}:${FRONTEND_PORT}"
+        echo " * Public Backend API & Docs:     http://${public_ip}:${BACKEND_PORT}/docs"
+    elif [ -n "$local_ip" ]; then
+        echo " * Network IP:                    ${local_ip}"
+        echo " * Network Web UI (Single-Port):  http://${local_ip}:${BACKEND_PORT}/"
+        echo " * Network Frontend SSR Web UI:   http://${local_ip}:${FRONTEND_PORT}"
+        echo " * Network Backend API & Docs:    http://${local_ip}:${BACKEND_PORT}/docs"
+    fi
+
+    echo " * Local Web UI (Single-Port):    http://localhost:${BACKEND_PORT}/"
+    echo " * Local Frontend SSR Web UI:     http://localhost:${FRONTEND_PORT}"
+    echo " * Local Backend API & Docs:      http://localhost:${BACKEND_PORT}/docs"
+}
+
 deploy_docker_local() {
     show_banner
     ensure_repo_from_git "$FROM_GIT"
@@ -328,9 +387,7 @@ deploy_docker_local() {
     else
         log_warn "Containers started, but backend health check did not respond within 40s. Check '$compose_cmd logs'."
     fi
-    echo " * Built-in Web UI (Single-Port): http://localhost:${BACKEND_PORT}/"
-    echo " * Frontend SSR Web UI:           http://localhost:${FRONTEND_PORT}"
-    echo " * Backend API & Docs:            http://localhost:${BACKEND_PORT}/docs"
+    print_access_urls
 }
 
 run_privileged() {
@@ -1465,13 +1522,7 @@ EOF
 
     echo ""
     log_success "Native VPS deployment completed!"
-    if [ -n "$DOMAIN" ]; then
-        echo " * Panel URL:                     http://${DOMAIN}"
-    else
-        echo " * Built-in Web UI (Single-Port): http://localhost:${BACKEND_PORT}/"
-        echo " * Frontend SSR Web UI:           http://localhost:${FRONTEND_PORT}"
-    fi
-    echo " * Backend API & Docs:            http://localhost:${BACKEND_PORT}/docs"
+    print_access_urls
     echo " * Service Logs:                  sudo journalctl -u crosspanel-backend -u crosspanel-frontend -f"
 }
 
@@ -1596,6 +1647,10 @@ check_status() {
         log_info "Health check (http://127.0.0.1:${BACKEND_PORT}/healthz):"
         curl -fsS "http://127.0.0.1:${BACKEND_PORT}/healthz" && echo "" || log_warn "Backend not reachable on port ${BACKEND_PORT}."
     fi
+
+    echo ""
+    log_info "Access URLs:"
+    print_access_urls
 }
 
 stream_logs() {

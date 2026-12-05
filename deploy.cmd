@@ -438,9 +438,7 @@ echo.
 docker compose ps
 echo.
 echo [SUCCESS] CrossPanel Docker deployment is live!
-echo  * Built-in Web UI ^(Single-Port^): http://localhost:8000/
-echo  * Frontend SSR Web UI:           http://localhost:5173
-echo  * Backend API ^& Docs:            http://localhost:8000/docs
+call :print_access_urls
 exit /b 0
 
 :: ============================================================================
@@ -499,9 +497,7 @@ start "CrossPanel Frontend (Prod)" cmd /k "cd /d "!APP_DIR!\frontend" && set NOD
 
 echo.
 echo [SUCCESS] Native Windows VPS deployment started!
-echo  * Built-in Web UI ^(Single-Port^): http://localhost:8000/
-echo  * Frontend SSR Web UI:           http://localhost:5173
-echo  * Backend API ^& Docs:            http://localhost:8000/docs
+call :print_access_urls
 exit /b 0
 
 :: ============================================================================
@@ -524,6 +520,49 @@ if not errorlevel 1 (
 echo [INFO] Checking local backend health endpoint...
 curl -fsS http://127.0.0.1:8000/healthz 2>nul
 echo.
+echo [INFO] Access URLs:
+call :print_access_urls
+exit /b 0
+
+:: ============================================================================
+:: Public / Network IP Detection & Access URL Summary
+:: ============================================================================
+:detect_public_ip
+set "PUBLIC_IP="
+set "LOCAL_IP="
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; foreach ($u in @('https://api.ipify.org','https://ifconfig.me/ip','https://icanhazip.com','https://checkip.amazonaws.com')) { try { $ip=(Invoke-RestMethod -Uri $u -TimeoutSec 3).ToString().Trim(); if ($ip -match '^\d{1,3}(\.\d{1,3}){3}$') { Write-Output $ip; break } } catch {} }" 2^>nul`) do (
+    if not "%%I"=="" set "PUBLIC_IP=%%I"
+)
+if not defined PUBLIC_IP (
+    for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$ip=(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1 -ExpandProperty IPAddress); if ($ip) { Write-Output $ip }" 2^>nul`) do (
+        if not "%%I"=="" set "LOCAL_IP=%%I"
+    )
+)
+exit /b 0
+
+:print_access_urls
+call :detect_public_ip
+if not "%DOMAIN%"=="" (
+    if /i "%ENABLE_SSL%"=="true" (
+        echo  * Domain Panel URL:              https://%DOMAIN%
+    ) else (
+        echo  * Domain Panel URL:              http://%DOMAIN%
+    )
+)
+if defined PUBLIC_IP (
+    echo  * Public IP:                     !PUBLIC_IP!
+    echo  * Public Web UI ^(Single-Port^):   http://!PUBLIC_IP!:8000/
+    echo  * Public Frontend SSR Web UI:    http://!PUBLIC_IP!:5173
+    echo  * Public Backend API ^& Docs:     http://!PUBLIC_IP!:8000/docs
+) else if defined LOCAL_IP (
+    echo  * Network IP:                    !LOCAL_IP!
+    echo  * Network Web UI ^(Single-Port^):  http://!LOCAL_IP!:8000/
+    echo  * Network Frontend SSR Web UI:   http://!LOCAL_IP!:5173
+    echo  * Network Backend API ^& Docs:    http://!LOCAL_IP!:8000/docs
+)
+echo  * Local Web UI ^(Single-Port^):    http://localhost:8000/
+echo  * Local Frontend SSR Web UI:     http://localhost:5173
+echo  * Local Backend API ^& Docs:      http://localhost:8000/docs
 exit /b 0
 
 :: ============================================================================

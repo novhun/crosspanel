@@ -253,6 +253,49 @@ clean_artifacts() {
     log_success "Clean completed."
 }
 
+detect_public_ip() {
+    local ip="" url=""
+    for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com" "https://checkip.amazonaws.com"; do
+        if command -v curl >/dev/null 2>&1; then
+            ip="$(curl -4fsSL --connect-timeout 2 --max-time 3 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        elif command -v wget >/dev/null 2>&1; then
+            ip="$(wget -4qO- --timeout=3 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+        fi
+        if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+        ip=""
+    done
+    return 0
+}
+
+detect_local_ip() {
+    local ip=""
+    if command -v hostname >/dev/null 2>&1 && [ "$(uname -s)" = "Linux" ]; then
+        ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    elif [ "$(uname -s)" = "Darwin" ]; then
+        ip="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+    fi
+    if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        echo "$ip"
+    fi
+}
+
+print_host_urls() {
+    local pub_ip lan_ip
+    pub_ip="$(detect_public_ip)"
+    lan_ip="$(detect_local_ip)"
+    if [ -n "$pub_ip" ]; then
+        echo " * Public IP:         ${pub_ip}"
+        echo " * Public Web UI:     http://${pub_ip}:8000/  (or http://${pub_ip}:5173)"
+    elif [ -n "$lan_ip" ]; then
+        echo " * Network IP:        ${lan_ip}"
+        echo " * Network Web UI:    http://${lan_ip}:8000/  (or http://${lan_ip}:5173)"
+    fi
+    echo " * Local Web UI:      http://localhost:8000/  (or http://localhost:5173)"
+}
+
 TARGET="${1:-all}"
 ARG2="${2:-}"
 ARG3="${3:-}"
@@ -303,6 +346,7 @@ case "$TARGET" in
         build_frontend
         echo ""
         log_success "Full stack build completed successfully!"
+        print_host_urls
         echo " * Run web panel:     ./run.sh"
         echo " * Run desktop app:   ./desktop.sh"
         echo " * Build OS releases: ./build.sh release"
