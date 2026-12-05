@@ -40,13 +40,28 @@ def _all_node_deps(pkg: Dict[str, Any]) -> Dict[str, str]:
 
 
 def detect_node_package_manager(work_dir: str) -> Tuple[str, Optional[str]]:
-    """Return (pm_name, binary_path) honoring lockfiles when installed, falling back to npm."""
+    """Return (pm_name, binary_path) honoring lockfiles/packageManager when installed, falling back to npm."""
     candidates: List[Tuple[str, List[str]]] = []
-    if os.path.isfile(os.path.join(work_dir, "pnpm-lock.yaml")):
+    pkg_manager_hint = ""
+    pkg_json_path = os.path.join(work_dir, "package.json")
+    if os.path.isfile(pkg_json_path):
+        try:
+            with open(pkg_json_path, "r", encoding="utf-8", errors="ignore") as f:
+                pm_val = str(json.load(f).get("packageManager") or "").strip().lower()
+                if pm_val.startswith("pnpm"):
+                    pkg_manager_hint = "pnpm"
+                elif pm_val.startswith("yarn"):
+                    pkg_manager_hint = "yarn"
+                elif pm_val.startswith("bun"):
+                    pkg_manager_hint = "bun"
+        except Exception:
+            pass
+
+    if os.path.isfile(os.path.join(work_dir, "pnpm-lock.yaml")) or pkg_manager_hint == "pnpm":
         candidates.append(("pnpm", ["pnpm", "pnpm.cmd"]))
-    elif os.path.isfile(os.path.join(work_dir, "yarn.lock")):
+    elif os.path.isfile(os.path.join(work_dir, "yarn.lock")) or pkg_manager_hint == "yarn":
         candidates.append(("yarn", ["yarn", "yarn.cmd"]))
-    elif os.path.isfile(os.path.join(work_dir, "bun.lockb")) or os.path.isfile(os.path.join(work_dir, "bun.lock")):
+    elif os.path.isfile(os.path.join(work_dir, "bun.lockb")) or os.path.isfile(os.path.join(work_dir, "bun.lock")) or pkg_manager_hint == "bun":
         candidates.append(("bun", ["bun", "bun.exe"]))
 
     candidates.append(("npm", ["npm", "npm.cmd"]))
@@ -65,7 +80,7 @@ def node_install_command(pm_name: str, pm_bin: str) -> str:
         return f'"{pm_bin}" install'
     if pm_name == "bun":
         return f'"{pm_bin}" install'
-    return f'"{pm_bin}" install --no-audit --no-fund'
+    return f'"{pm_bin}" install --include=dev --no-audit --no-fund'
 
 
 def node_run_command(pm_name: str, pm_bin: str, script: str) -> str:

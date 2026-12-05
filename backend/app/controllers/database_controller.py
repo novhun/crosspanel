@@ -208,8 +208,19 @@ class UpdateUserPasswordRequest(BaseModel):
     username: str
     new_password: str
     database_name: Optional[str] = None
+    host: str = "127.0.0.1"
+    port: Optional[int] = None
     admin_user: Optional[str] = None
     admin_password: Optional[str] = None
+
+
+class AdminPasswordRequest(BaseModel):
+    engine: str = "MariaDB"
+    new_password: str
+    admin_user: Optional[str] = None
+    current_password: Optional[str] = None
+    host: str = "127.0.0.1"
+    port: Optional[int] = None
 
 
 class EngineInstallRequest(BaseModel):
@@ -609,6 +620,78 @@ async def _exec_subprocess_capture(
     return await asyncio.to_thread(_run_sync)
 
 
+DB_ADMIN_CREDS_FILE = os.path.join(settings.DATA_DIR, "db_admin_creds.json")
+
+
+def _load_db_admin_creds() -> Dict[str, Dict[str, str]]:
+    if not os.path.isfile(DB_ADMIN_CREDS_FILE):
+        return {}
+    try:
+        with open(DB_ADMIN_CREDS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_db_admin_cred(engine: str, username: str, password: str) -> None:
+    canon = _canonical_engine(engine)
+    if canon == "mysql":
+        canon = "mariadb"
+    creds = _load_db_admin_creds()
+    creds[canon] = {"username": username, "password": password}
+    try:
+        os.makedirs(os.path.dirname(DB_ADMIN_CREDS_FILE), exist_ok=True)
+        with open(DB_ADMIN_CREDS_FILE, "w", encoding="utf-8") as f:
+            json.dump(creds, f, indent=2)
+        if os.name != "nt":
+            os.chmod(DB_ADMIN_CREDS_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _get_saved_admin_password(engine: str) -> str:
+    canon = _canonical_engine(engine)
+    if canon == "mysql":
+        canon = "mariadb"
+    entry = _load_db_admin_creds().get(canon) or {}
+    return str(entry.get("password") or "")
+
+
+def _detect_listening_bind(port: int) -> str:
+    """Return actual listening bind IP for a local TCP port (e.g. 0.0.0.0, 127.0.0.1, ::)."""
+    if port <= 0:
+        return "local"
+    try:
+        import psutil
+
+        found_binds: List[str] = []
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status == "LISTEN" and conn.laddr and conn.laddr.port == port:
+                ip = str(conn.laddr.ip or "").strip()
+                if ip:
+                    found_binds.append(ip)
+        if any(ip in ("0.0.0.0", "::", "*") for ip in found_binds):
+            return "0.0.0.0"
+        if found_binds:
+            return found_binds[0]
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def _detect_host_primary_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
 async def _run_mariadb_sql(
     sql: str,
     host: str = "127.0.0.1",
@@ -622,6 +705,35 @@ async def _run_mariadb_sql(
     container = d_maria["container_name"] if d_maria.get("is_active") else (d_mysql["container_name"] if d_mysql.get("is_active") else None)
 
     cli = _find_maria_bin(["mariadb", "mysql", "mariadb.exe", "mysql.exe"])
+    is_local_host = host in ("127.0.0.1", "localhost", "::1", "")
+    is_linux = get_os_type() == "linux"
+
+    # On Linux (Ubuntu/Debian), native MariaDB/MySQL root@localhost commonly uses unix_socket/auth_socket
+    # which ONLY authenticates over the local Unix socket (without -h127.0.0.1).
+    if cli and is_linux and is_local_host and username == "root" and not password:
+        sock_cmd = [cli, f"-u{username}", "--batch", "--raw"]
+        if database:
+            sock_cmd.append(database)
+        sock_res = await _exec_subprocess_capture(
+            sock_cmd,
+            stdin_bytes=sql.encode("utf-8"),
+            env=dict(os.environ),
+            timeout=12.0,
+            timeout_msg="MariaDB/MySQL Unix socket query timed out.",
+        )
+        if sock_res["success"]:
+            return {"success": True, "stdout": sock_res["stdout"], "stderr": sock_res["stderr"]}
+        if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+            sudo_res = await _exec_subprocess_capture(
+                ["sudo", "-n"] + sock_cmd,
+                stdin_bytes=sql.encode("utf-8"),
+                env=dict(os.environ),
+                timeout=12.0,
+                timeout_msg="MariaDB/MySQL sudo Unix socket query timed out.",
+            )
+            if sudo_res["success"]:
+                return {"success": True, "stdout": sudo_res["stdout"], "stderr": sudo_res["stderr"]}
+
     if cli and check_port(host, port, timeout=1.0):
         cmd = [cli, f"-h{host}", f"-P{port}", f"-u{username}", "--batch", "--raw"]
         env = dict(os.environ)
@@ -636,6 +748,22 @@ async def _run_mariadb_sql(
             timeout=12.0,
             timeout_msg="MariaDB/MySQL query timed out.",
         )
+        if res["success"]:
+            return {"success": True, "stdout": res["stdout"], "stderr": res["stderr"]}
+        # If TCP auth failed for local root on Linux (e.g. auth_socket plugin ignores TCP password), try Unix socket
+        if is_linux and is_local_host and username == "root":
+            sock_cmd = [cli, f"-u{username}", "--batch", "--raw"]
+            if database:
+                sock_cmd.append(database)
+            sock_res = await _exec_subprocess_capture(
+                sock_cmd,
+                stdin_bytes=sql.encode("utf-8"),
+                env=dict(os.environ),
+                timeout=12.0,
+                timeout_msg="MariaDB/MySQL Unix socket query timed out.",
+            )
+            if sock_res["success"]:
+                return {"success": True, "stdout": sock_res["stdout"], "stderr": sock_res["stderr"]}
         return {
             "success": res["success"],
             "stdout": res["stdout"],
@@ -644,7 +772,7 @@ async def _run_mariadb_sql(
 
     if container:
         docker_cmd = ["docker", "exec", "-i"]
-        pw = password if password else ("crosspanel" if username == "root" else "")
+        pw = password if password else (_get_saved_admin_password("mariadb") or ("crosspanel" if username == "root" else ""))
         if pw:
             docker_cmd.extend(["-e", f"MYSQL_PWD={pw}"])
         docker_cmd.extend([container, "mariadb" if "mariadb" in container else "mysql", f"-u{username}", "--batch", "--raw"])
@@ -678,7 +806,8 @@ async def _run_postgres_sql(
     container = d_pg["container_name"] if d_pg.get("is_active") else None
 
     if container:
-        cmd = ["docker", "exec", "-i", "-e", f"PGPASSWORD={password or 'crosspanel'}", container, "psql", "-w", "-U", username or "postgres", "-d", database or "postgres"]
+        pw = password or _get_saved_admin_password("postgresql") or "crosspanel"
+        cmd = ["docker", "exec", "-i", "-e", f"PGPASSWORD={pw}", container, "psql", "-w", "-U", username or "postgres", "-d", database or "postgres"]
         if tuples_only:
             cmd.append("-t")
         cmd.extend(["-A", "-F", "\t", "-c", sql])
@@ -686,6 +815,27 @@ async def _run_postgres_sql(
         return res
 
     psql = _find_pg_bin(["psql", "psql.exe"])
+    is_local_host = host in ("127.0.0.1", "localhost", "::1", "")
+    is_linux = get_os_type() == "linux"
+
+    # On Linux (Ubuntu/Debian), native PostgreSQL defaults to peer auth over Unix socket as OS user `postgres`
+    if psql and is_linux and is_local_host and not password and username in ("postgres", ""):
+        peer_args = [psql, "-w", "-d", database or "postgres"]
+        if tuples_only:
+            peer_args.append("-t")
+        peer_args.extend(["-A", "-F", "\t", "-c", sql])
+        for prefix in (["sudo", "-n", "-u", "postgres"], ["runuser", "-u", "postgres", "--"]):
+            if shutil.which(prefix[0]):
+                peer_res = await _exec_subprocess_capture(
+                    prefix + peer_args,
+                    stdin_bytes=None,
+                    env=dict(os.environ),
+                    timeout=12.0,
+                    timeout_msg="PostgreSQL peer query timed out.",
+                )
+                if peer_res["success"]:
+                    return {"success": True, "stdout": peer_res["stdout"], "stderr": peer_res["stderr"]}
+
     if psql and check_port(host, port, timeout=1.0):
         env = dict(os.environ)
         if password:
@@ -701,10 +851,22 @@ async def _run_postgres_sql(
             timeout=12.0,
             timeout_msg="PostgreSQL query timed out.",
         )
-        if not res["success"] and get_os_type() == "linux" and not password and (username in ("postgres", "")):
-            rc2, out2, err2 = await PackageManagerService.run_shell(f"sudo -n -u postgres psql -w -d {database or 'postgres'} -A -F $'\\t' -c {json.dumps(sql)}", timeout=10.0)
-            if rc2 == 0:
-                return {"success": True, "stdout": out2, "stderr": err2}
+        if not res["success"] and is_linux and is_local_host and username in ("postgres", ""):
+            peer_args = [psql, "-w", "-d", database or "postgres"]
+            if tuples_only:
+                peer_args.append("-t")
+            peer_args.extend(["-A", "-F", "\t", "-c", sql])
+            for prefix in (["sudo", "-n", "-u", "postgres"], ["runuser", "-u", "postgres", "--"]):
+                if shutil.which(prefix[0]):
+                    peer_res = await _exec_subprocess_capture(
+                        prefix + peer_args,
+                        stdin_bytes=None,
+                        env=dict(os.environ),
+                        timeout=12.0,
+                        timeout_msg="PostgreSQL peer query timed out.",
+                    )
+                    if peer_res["success"]:
+                        return {"success": True, "stdout": peer_res["stdout"], "stderr": peer_res["stderr"]}
         return {
             "success": res["success"],
             "stdout": res["stdout"],
@@ -730,6 +892,7 @@ def _parse_tab_table(stdout: str, skip_last_row_count: bool = False) -> Dict[str
 @router.get("/engines")
 async def list_database_engines():
     os_type = get_os_type()
+    host_ip = _detect_host_primary_ip()
     engines_out: List[Dict[str, Any]] = []
 
     for spec in DB_ENGINE_SPECS:
@@ -737,6 +900,16 @@ async def list_database_engines():
         native_info = await os_manager_factory.get_service_status(canon)
         native_installed = bool(native_info.get("installed", False))
         native_running = bool(native_info.get("is_active", False))
+        native_version = native_info.get("version") or ""
+
+        # On Ubuntu/Debian, users often install `mysql-server` (`mysql` service) alongside or instead of `mariadb`
+        if canon == "mariadb" and not (native_installed and native_running):
+            mysql_info = await os_manager_factory.get_service_status("mysql")
+            if mysql_info.get("installed") or mysql_info.get("is_active"):
+                native_installed = native_installed or bool(mysql_info.get("installed", False))
+                native_running = native_running or bool(mysql_info.get("is_active", False))
+                if not native_version and mysql_info.get("version"):
+                    native_version = mysql_info.get("version") or ""
 
         docker_installed = False
         docker_running = False
@@ -746,9 +919,14 @@ async def list_database_engines():
             docker_installed = bool(d_info.get("installed", False))
             docker_running = bool(d_info.get("is_active", False))
             docker_available = bool(d_info.get("docker_available", False))
+            if canon == "mariadb" and not docker_running:
+                d_mysql = await DockerService.get_service_container_info("mysql")
+                docker_installed = docker_installed or bool(d_mysql.get("installed", False))
+                docker_running = docker_running or bool(d_mysql.get("is_active", False))
 
         port = spec["default_port"]
         port_open = check_port("127.0.0.1", port, timeout=0.4) if port > 0 else False
+        bind_addr = _detect_listening_bind(port) if port_open else "127.0.0.1"
 
         is_running = native_running or docker_running or port_open
         installed = native_installed or docker_installed or (port_open and canon != "sqlite")
@@ -756,6 +934,7 @@ async def list_database_engines():
             native_installed = True
             installed = True
             is_running = True
+            bind_addr = "local"
 
         active_mode = "docker" if (docker_installed and not native_installed) else "native"
         if docker_running and not native_running:
@@ -764,20 +943,23 @@ async def list_database_engines():
         engines_out.append({
             "name": spec["name"],
             "canonical_name": canon,
-            "version": native_info.get("version") or (spec["default_version"] if installed else ""),
+            "version": native_version or (spec["default_version"] if installed else ""),
             "available_versions": spec.get("available_versions") or [spec["default_version"]],
             "category": spec["category"],
             "description": spec["description"],
             "installed": installed,
             "native_installed": native_installed,
             "native_running": native_running,
-            "native_version": native_info.get("version") or "",
+            "native_version": native_version,
             "docker_installed": docker_installed,
             "docker_running": docker_running,
             "docker_available": docker_available,
             "status": "running" if is_running else "stopped",
             "port": port,
-            "bind": "127.0.0.1",
+            "bind": bind_addr,
+            "host": host_ip if bind_addr in ("0.0.0.0", "::", "*") else ("local" if canon == "sqlite" else bind_addr),
+            "remote_accessible": bind_addr in ("0.0.0.0", "::", "*"),
+            "has_saved_admin_password": bool(_get_saved_admin_password(canon)),
             "native_supported": True,
             "docker_supported": spec["docker_supported"],
             "active_mode": active_mode,
@@ -1052,46 +1234,205 @@ async def control_database_tool(tool_id: str, action: str, req: ToolModeRequest 
 
 # ── Real Databases, Passwords, Connection Strings, Users, Login & SQL ──────────
 
+def _scan_sqlite_files(include_system: bool = False) -> List[Dict[str, Any]]:
+    """Discover SQLite database files across sqlite_dbs/, projects/, and (optionally) panel data."""
+    found: List[Dict[str, Any]] = []
+    seen_paths = set()
+    skip_dirs = {"node_modules", ".venv", "venv", ".git", "__pycache__", ".output", ".next", ".nuxt", "dist"}
+
+    def _inspect_sqlite(fpath: str, display_name: Optional[str] = None) -> None:
+        real = os.path.abspath(fpath)
+        if real in seen_paths or not os.path.isfile(real):
+            return
+        seen_paths.add(real)
+        try:
+            size_mb = round(os.path.getsize(real) / (1024.0 * 1024.0), 3)
+            conn = sqlite3.connect(f"file:{real}?mode=ro", uri=True)
+            tables = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+            conn.close()
+        except Exception:
+            return
+        base = display_name or os.path.splitext(os.path.basename(real))[0]
+        found.append({
+            "name": base,
+            "engine": "SQLite",
+            "user": "local",
+            "password": "",
+            "host": "127.0.0.1",
+            "port": 0,
+            "size_mb": size_mb,
+            "tables_count": tables,
+            "file_path": real,
+            "connection_string": f"sqlite:///{real}",
+        })
+
+    sqlite_dir = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs")
+    if os.path.isdir(sqlite_dir):
+        for fname in sorted(os.listdir(sqlite_dir)):
+            if fname.endswith((".db", ".sqlite", ".sqlite3")):
+                _inspect_sqlite(os.path.join(sqlite_dir, fname))
+
+    if os.path.isdir(settings.PROJECTS_DIR):
+        for root, dirs, files in os.walk(settings.PROJECTS_DIR):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            rel_depth = os.path.relpath(root, settings.PROJECTS_DIR).count(os.sep)
+            if rel_depth > 3:
+                dirs[:] = []
+                continue
+            for fname in sorted(files):
+                if fname.endswith((".db", ".sqlite", ".sqlite3")):
+                    rel = os.path.relpath(os.path.join(root, fname), settings.PROJECTS_DIR)
+                    proj_prefix = rel.split(os.sep)[0] if os.sep in rel else ""
+                    stem = os.path.splitext(fname)[0]
+                    label = f"{proj_prefix}/{stem}" if proj_prefix and proj_prefix != "sqlite_dbs" else stem
+                    _inspect_sqlite(os.path.join(root, fname), display_name=label)
+
+    if include_system:
+        for candidate in (
+            os.path.join(settings.DATA_DIR, "crosspanel.db"),
+            os.path.join(os.path.dirname(settings.DATA_DIR), "crosspanel.db"),
+        ):
+            if os.path.isfile(candidate):
+                _inspect_sqlite(candidate, display_name="crosspanel (system)")
+
+    return found
+
+
+async def _scan_mongodb_databases(host: str = "127.0.0.1", port: int = 27017) -> Dict[str, Any]:
+    """Scan live MongoDB databases via local mongosh/mongo or active Docker container."""
+    d_mo = await DockerService.get_service_container_info("mongodb")
+    mongosh = PackageManagerService.find_binary(["mongosh", "mongo", "mongosh.exe", "mongo.exe"])
+    js = "JSON.stringify(db.adminCommand({listDatabases: 1}).databases || [])"
+    res: Dict[str, Any] = {"success": False, "stdout": "", "stderr": ""}
+    if d_mo.get("is_active"):
+        res = await DockerService.run_cmd(
+            ["docker", "exec", d_mo["container_name"], "mongosh", "--quiet", "--eval", js],
+            timeout=10.0,
+        )
+    elif mongosh and check_port(host, port, timeout=0.6):
+        res = await _exec_subprocess_capture(
+            [mongosh, f"mongodb://{host}:{port}", "--quiet", "--eval", js],
+            timeout=10.0,
+        )
+    else:
+        return {"reachable": False, "databases": [], "error": ""}
+
+    if not res.get("success"):
+        return {"reachable": False, "databases": [], "error": res.get("stderr") or ""}
+
+    dbs: List[Dict[str, Any]] = []
+    try:
+        raw = res.get("stdout") or "[]"
+        start = raw.find("[")
+        end = raw.rfind("]")
+        parsed = json.loads(raw[start : end + 1]) if start != -1 and end != -1 else []
+        for entry in parsed:
+            dname = str(entry.get("name") or "").strip()
+            if not dname:
+                continue
+            size_mb = round(float(entry.get("sizeOnDisk") or 0) / (1024.0 * 1024.0), 3)
+            dbs.append({
+                "name": dname,
+                "engine": "MongoDB",
+                "user": "admin",
+                "password": _get_saved_admin_password("mongodb"),
+                "host": host,
+                "port": port,
+                "size_mb": size_mb,
+                "tables_count": 0,
+                "connection_string": build_connection_string("MongoDB", dname, "", "", host, port),
+            })
+    except Exception:
+        pass
+    return {"reachable": True, "databases": dbs, "error": ""}
+
+
+async def _scan_redis_databases(host: str = "127.0.0.1", port: int = 6379) -> Dict[str, Any]:
+    """Scan live Redis logical databases (db0..db15) via redis-cli or active Docker container."""
+    d_re = await DockerService.get_service_container_info("redis")
+    redis_cli = PackageManagerService.find_binary(["redis-cli", "redis-cli.exe"])
+    saved_pw = _get_saved_admin_password("redis")
+
+    async def _run_redis_info(pw: str) -> Dict[str, Any]:
+        if d_re.get("is_active"):
+            cmd = ["docker", "exec", d_re["container_name"], "redis-cli"]
+            if pw:
+                cmd.extend(["-a", pw, "--no-auth-warning"])
+            cmd.extend(["INFO", "keyspace"])
+            return await DockerService.run_cmd(cmd, timeout=8.0)
+        if redis_cli and check_port(host, port, timeout=0.6):
+            cmd = [redis_cli, "-h", host, "-p", str(port)]
+            if pw:
+                cmd.extend(["-a", pw, "--no-auth-warning"])
+            cmd.extend(["INFO", "keyspace"])
+            return await _exec_subprocess_capture(cmd, timeout=8.0)
+        return {"success": False, "stdout": "", "stderr": ""}
+
+    if not d_re.get("is_active") and not (redis_cli and check_port(host, port, timeout=0.6)):
+        return {"reachable": False, "databases": [], "error": ""}
+
+    res = await _run_redis_info(saved_pw)
+    if (not res.get("success") or "NOAUTH" in (res.get("stdout") or "") + (res.get("stderr") or "")) and saved_pw:
+        res = await _run_redis_info("")
+
+    combined = (res.get("stdout") or "") + "\n" + (res.get("stderr") or "")
+    if not res.get("success") or "NOAUTH" in combined:
+        return {"reachable": False, "databases": [], "error": combined.strip()}
+
+    dbs: List[Dict[str, Any]] = []
+    for ln in (res.get("stdout") or "").splitlines():
+        m = re.match(r"^(db\d+):keys=(\d+)", ln.strip())
+        if m:
+            dname, keys = m.group(1), int(m.group(2))
+            dbs.append({
+                "name": dname,
+                "engine": "Redis",
+                "user": "default",
+                "password": saved_pw,
+                "host": host,
+                "port": port,
+                "size_mb": 0.0,
+                "tables_count": keys,
+                "connection_string": build_connection_string("Redis", dname, "default", saved_pw, host, port),
+            })
+    if not dbs:
+        dbs.append({
+            "name": "db0",
+            "engine": "Redis",
+            "user": "default",
+            "password": saved_pw,
+            "host": host,
+            "port": port,
+            "size_mb": 0.0,
+            "tables_count": 0,
+            "connection_string": build_connection_string("Redis", "db0", "default", saved_pw, host, port),
+        })
+    return {"reachable": True, "databases": dbs, "error": ""}
+
+
 @router.get("/live-inventory")
-async def get_live_inventory(_admin: User = Depends(require_admin)):
+async def get_live_inventory(
+    include_system: bool = Query(False),
+    _admin: User = Depends(require_admin),
+    db: Optional[AsyncSession] = Depends(get_db),
+):
     inventory: List[Dict[str, Any]] = []
     users_list: List[Dict[str, Any]] = []
     reachable_engines: List[str] = []
     auth_warnings: List[Dict[str, Any]] = []
 
-    sqlite_dir = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs")
     reachable_engines.append("SQLite")
-    if os.path.isdir(sqlite_dir):
-        for fname in sorted(os.listdir(sqlite_dir)):
-            if fname.endswith(".db"):
-                fpath = os.path.join(sqlite_dir, fname)
-                size_mb = round(os.path.getsize(fpath) / (1024.0 * 1024.0), 3)
-                tables = 0
-                try:
-                    conn = sqlite3.connect(fpath)
-                    tables = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
-                    conn.close()
-                except Exception:
-                    pass
-                db_n = fname[:-3]
-                inventory.append({
-                    "name": db_n,
-                    "engine": "SQLite",
-                    "user": "local",
-                    "password": "",
-                    "host": "127.0.0.1",
-                    "port": 0,
-                    "size_mb": size_mb,
-                    "tables_count": tables,
-                    "connection_string": build_connection_string("SQLite", db_n),
-                })
+    inventory.extend(_scan_sqlite_files(include_system=include_system))
 
-    # MariaDB / MySQL real databases, sizes, table counts, and users
-    m_res = await _run_mariadb_sql(
+    # MariaDB / MySQL real databases, sizes, table counts, and users (uses Unix socket + saved passwords)
+    maria_where = "" if include_system else "WHERE s.SCHEMA_NAME NOT IN ('information_schema','performance_schema','mysql','sys') "
+    m_res = await _run_mariadb_admin_sql(
         "SELECT s.SCHEMA_NAME, COUNT(t.TABLE_NAME), ROUND(COALESCE(SUM(t.DATA_LENGTH + t.INDEX_LENGTH), 0) / 1048576, 3) "
-        "FROM information_schema.SCHEMATA s LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME "
-        "WHERE s.SCHEMA_NAME NOT IN ('information_schema','performance_schema','mysql','sys') GROUP BY s.SCHEMA_NAME;"
+        f"FROM information_schema.SCHEMATA s LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = s.SCHEMA_NAME "
+        f"{maria_where}GROUP BY s.SCHEMA_NAME;",
+        db=db,
     )
+    maria_saved_pw = _get_saved_admin_password("mariadb")
     if m_res["success"]:
         reachable_engines.append("MariaDB")
         if m_res["stdout"]:
@@ -1105,14 +1446,14 @@ async def get_live_inventory(_admin: User = Depends(require_admin)):
                         "name": dclean,
                         "engine": "MariaDB",
                         "user": "root",
-                        "password": "",
+                        "password": maria_saved_pw,
                         "host": "127.0.0.1",
                         "port": 3306,
                         "size_mb": mb,
                         "tables_count": tbls,
-                        "connection_string": build_connection_string("MariaDB", dclean, "root", "", "127.0.0.1", 3306),
+                        "connection_string": build_connection_string("MariaDB", dclean, "root", maria_saved_pw, "127.0.0.1", 3306),
                     })
-        u_res = await _run_mariadb_sql("SELECT User, Host FROM mysql.user;")
+        u_res = await _run_mariadb_admin_sql("SELECT User, Host FROM mysql.user;", db=db)
         if u_res["success"] and u_res["stdout"]:
             for ln in u_res["stdout"].splitlines()[1:]:
                 parts = ln.split("\t")
@@ -1122,15 +1463,17 @@ async def get_live_inventory(_admin: User = Depends(require_admin)):
         auth_warnings.append({
             "engine": "MariaDB",
             "port": 3306,
-            "message": m_res["stderr"] or "MariaDB is listening on 127.0.0.1:3306; authenticate in Login / SQL Console if a root password is required.",
+            "message": m_res["stderr"] or "MariaDB/MySQL is listening on 127.0.0.1:3306; set or authenticate the root password to browse databases.",
         })
 
-    # PostgreSQL real databases, sizes, and users
-    pg_res = await _run_postgres_sql(
+    # PostgreSQL real databases, sizes, and users (uses peer auth + saved passwords)
+    pg_res = await _run_postgres_admin_sql(
         "SELECT d.datname, pg_catalog.pg_get_userbyid(d.datdba), ROUND(pg_database_size(d.datname)/1048576.0, 3) "
         "FROM pg_database d WHERE d.datistemplate = false;",
+        db=db,
         tuples_only=True,
     )
+    pg_saved_pw = _get_saved_admin_password("postgresql")
     if pg_res["success"]:
         reachable_engines.append("PostgreSQL")
         if pg_res["stdout"]:
@@ -1146,14 +1489,14 @@ async def get_live_inventory(_admin: User = Depends(require_admin)):
                     "name": dname,
                     "engine": "PostgreSQL",
                     "user": owner,
-                    "password": "",
+                    "password": pg_saved_pw if owner == "postgres" else "",
                     "host": "127.0.0.1",
                     "port": 5432,
                     "size_mb": mb,
                     "tables_count": 0,
-                    "connection_string": build_connection_string("PostgreSQL", dname, owner, "", "127.0.0.1", 5432),
+                    "connection_string": build_connection_string("PostgreSQL", dname, owner, pg_saved_pw if owner == "postgres" else "", "127.0.0.1", 5432),
                 })
-        pgu = await _run_postgres_sql("SELECT usename FROM pg_user;", tuples_only=True)
+        pgu = await _run_postgres_admin_sql("SELECT usename FROM pg_user;", db=db, tuples_only=True)
         if pgu["success"] and pgu["stdout"]:
             for ln in pgu["stdout"].splitlines():
                 uclean = ln.strip()
@@ -1163,7 +1506,31 @@ async def get_live_inventory(_admin: User = Depends(require_admin)):
         auth_warnings.append({
             "engine": "PostgreSQL",
             "port": 5432,
-            "message": pg_res["stderr"] or "PostgreSQL is listening on 127.0.0.1:5432; authenticate via Login / SQL Console to browse databases.",
+            "message": pg_res["stderr"] or "PostgreSQL is listening on 127.0.0.1:5432; set or authenticate the postgres password to browse databases.",
+        })
+
+    # MongoDB real databases
+    mo_scan = await _scan_mongodb_databases()
+    if mo_scan["reachable"]:
+        reachable_engines.append("MongoDB")
+        inventory.extend(mo_scan["databases"])
+    elif check_port("127.0.0.1", 27017, timeout=0.5):
+        auth_warnings.append({
+            "engine": "MongoDB",
+            "port": 27017,
+            "message": mo_scan["error"] or "MongoDB is listening on 127.0.0.1:27017.",
+        })
+
+    # Redis logical databases
+    re_scan = await _scan_redis_databases()
+    if re_scan["reachable"]:
+        reachable_engines.append("Redis")
+        inventory.extend(re_scan["databases"])
+    elif check_port("127.0.0.1", 6379, timeout=0.5):
+        auth_warnings.append({
+            "engine": "Redis",
+            "port": 6379,
+            "message": re_scan["error"] or "Redis is listening on 127.0.0.1:6379 (authentication may be required).",
         })
 
     return {
@@ -1174,14 +1541,35 @@ async def get_live_inventory(_admin: User = Depends(require_admin)):
     }
 
 
+@router.post("/scan")
+async def scan_full_host_databases(
+    include_system: bool = Query(True),
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Full host scan: detect every DB engine, bind host/port, database, user, and auth status."""
+    engines = await list_database_engines()
+    live = await get_live_inventory(include_system=include_system, _admin=_admin, db=db)
+    return {
+        "success": True,
+        "host_ip": _detect_host_primary_ip(),
+        "engines": engines,
+        "databases": live["databases"],
+        "users": live["users"],
+        "reachable_engines": live["reachable_engines"],
+        "auth_warnings": live["auth_warnings"],
+    }
+
+
 @router.get("/list")
 async def list_databases(
+    include_system: bool = Query(False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(ManagedDatabase).order_by(ManagedDatabase.created_at.desc()))
     dbs = result.scalars().all()
-    live = await get_live_inventory()
+    live = await get_live_inventory(include_system=include_system, _admin=current_user, db=db)
     live_by_key = {(ld["name"], ld["engine"]): ld for ld in live["databases"]}
     reachable = set(live.get("reachable_engines", []))
 
@@ -1190,7 +1578,11 @@ async def list_databases(
     for d in dbs:
         eng_canon = "MariaDB" if "maria" in d.engine.lower() or "mysql" in d.engine.lower() else (
             "PostgreSQL" if "postgres" in d.engine.lower() else (
-                "SQLite" if "sqlite" in d.engine.lower() else d.engine
+                "SQLite" if "sqlite" in d.engine.lower() else (
+                    "MongoDB" if "mongo" in d.engine.lower() else (
+                        "Redis" if "redis" in d.engine.lower() else d.engine
+                    )
+                )
             )
         )
         live_match = live_by_key.get((d.name, eng_canon))
@@ -1237,12 +1629,16 @@ async def _run_mariadb_admin_sql(
     admin_user: str = "root",
     admin_password: str = "",
 ) -> Dict[str, Any]:
-    """Run administrative MariaDB/MySQL SQL automatically trying empty, saved, and default passwords."""
+    """Run administrative MariaDB/MySQL SQL automatically trying explicit, saved, Unix socket/empty, and default passwords."""
     user = admin_user or "root"
     candidates: List[str] = []
     if admin_password:
         candidates.append(admin_password)
-    candidates.append("")
+    saved_pw = _get_saved_admin_password("mariadb")
+    if saved_pw and saved_pw not in candidates:
+        candidates.append(saved_pw)
+    if "" not in candidates:
+        candidates.append("")
     if db is not None:
         try:
             q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.user == user))
@@ -1273,13 +1669,18 @@ async def _run_postgres_admin_sql(
     port: int = 5432,
     admin_user: str = "postgres",
     admin_password: str = "",
+    tuples_only: bool = False,
 ) -> Dict[str, Any]:
-    """Run administrative PostgreSQL SQL automatically trying empty, saved, and default passwords."""
+    """Run administrative PostgreSQL SQL automatically trying explicit, saved, peer/empty, and default passwords."""
     user = admin_user or "postgres"
     candidates: List[str] = []
     if admin_password:
         candidates.append(admin_password)
-    candidates.append("")
+    saved_pw = _get_saved_admin_password("postgresql")
+    if saved_pw and saved_pw not in candidates:
+        candidates.append(saved_pw)
+    if "" not in candidates:
+        candidates.append("")
     if db is not None:
         try:
             q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.user == user))
@@ -1293,7 +1694,7 @@ async def _run_postgres_admin_sql(
 
     last_res: Dict[str, Any] = {"success": False, "stdout": "", "stderr": ""}
     for pw in candidates:
-        res = await _run_postgres_sql(sql, host=host, port=port, username=user, password=pw)
+        res = await _run_postgres_sql(sql, host=host, port=port, username=user, password=pw, tuples_only=tuples_only)
         if res["success"]:
             return res
         last_res = res
@@ -1484,27 +1885,163 @@ async def create_database_user(req: CreateDbUserRequest, _admin: User = Depends(
     return {"success": True, "message": f"User '{req.username}' created & privileges granted on {req.engine}."}
 
 
+async def _alter_mariadb_or_mysql_password(
+    username: str,
+    new_password: str,
+    db: Optional[AsyncSession] = None,
+    host: str = "127.0.0.1",
+    port: int = 3306,
+    admin_user: str = "root",
+    admin_password: str = "",
+) -> Dict[str, Any]:
+    """Update MariaDB or MySQL 8 user/root password cleanly, including Ubuntu unix_socket/auth_socket switch."""
+    safe_pw = new_password.replace("'", "''")
+    # Discover existing host entries for this user (avoids MySQL 8 syntax error on `ALTER USER IF EXISTS`)
+    hosts_res = await _run_mariadb_admin_sql(
+        f"SELECT Host FROM mysql.user WHERE User = '{username}';",
+        db=db,
+        host=host,
+        port=port,
+        admin_user=admin_user,
+        admin_password=admin_password,
+    )
+    if not hosts_res["success"]:
+        return hosts_res
+
+    user_hosts: List[str] = []
+    for ln in (hosts_res.get("stdout") or "").splitlines()[1:]:
+        h = ln.strip()
+        if h and h not in user_hosts:
+            user_hosts.append(h)
+    if not user_hosts:
+        user_hosts = ["localhost"]
+
+    ver_res = await _run_mariadb_admin_sql(
+        "SELECT VERSION();",
+        db=db,
+        host=host,
+        port=port,
+        admin_user=admin_user,
+        admin_password=admin_password,
+    )
+    ver_str = (ver_res.get("stdout") or "").lower()
+    is_mariadb = "mariadb" in ver_str
+
+    stmts: List[str] = []
+    for uh in user_hosts:
+        safe_uh = uh.replace("'", "''")
+        if is_mariadb:
+            stmts.append(f"ALTER USER '{username}'@'{safe_uh}' IDENTIFIED BY '{safe_pw}';")
+        else:
+            # MySQL 8 on Ubuntu defaults root@localhost to auth_socket; switch to password auth cleanly
+            stmts.append(f"ALTER USER '{username}'@'{safe_uh}' IDENTIFIED WITH mysql_native_password BY '{safe_pw}';")
+    stmts.append("FLUSH PRIVILEGES;")
+
+    res = await _run_mariadb_admin_sql(
+        "\n".join(stmts),
+        db=db,
+        host=host,
+        port=port,
+        admin_user=admin_user,
+        admin_password=admin_password,
+    )
+    if not res["success"] and not is_mariadb:
+        # MySQL 8.4+ removed mysql_native_password by default -> retry with default caching_sha2_password
+        fallback_stmts = [
+            f"ALTER USER '{username}'@'{uh.replace(chr(39), chr(39)*2)}' IDENTIFIED WITH caching_sha2_password BY '{safe_pw}';"
+            for uh in user_hosts
+        ] + ["FLUSH PRIVILEGES;"]
+        res = await _run_mariadb_admin_sql(
+            "\n".join(fallback_stmts),
+            db=db,
+            host=host,
+            port=port,
+            admin_user=admin_user,
+            admin_password=admin_password,
+        )
+    return res
+
+
 @router.post("/users/password")
 async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
-    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.username):
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,62}$", req.username):
         raise HTTPException(status_code=400, detail="Invalid username format.")
     low = req.engine.lower()
     safe_pw = req.new_password.replace("'", "''")
+    host = req.host or "127.0.0.1"
 
     if "maria" in low or "mysql" in low:
-        sql = "\n".join([
-            f"ALTER USER IF EXISTS '{req.username}'@'%' IDENTIFIED BY '{safe_pw}';",
-            f"ALTER USER IF EXISTS '{req.username}'@'localhost' IDENTIFIED BY '{safe_pw}';",
-            "FLUSH PRIVILEGES;",
-        ])
-        res = await _run_mariadb_admin_sql(sql, db=db, admin_user=req.admin_user or "root", admin_password=req.admin_password or "")
+        res = await _alter_mariadb_or_mysql_password(
+            req.username,
+            req.new_password,
+            db=db,
+            host=host,
+            port=req.port or 3306,
+            admin_user=req.admin_user or "root",
+            admin_password=req.admin_password or "",
+        )
         if not res["success"]:
-            raise HTTPException(status_code=400, detail=res["stderr"] or "Failed to update password")
+            raise HTTPException(status_code=400, detail=res["stderr"] or "Failed to update MariaDB/MySQL password")
+        if req.username == "root":
+            _save_db_admin_cred("mariadb", "root", req.new_password)
     elif "postgres" in low:
         sql = f'ALTER USER "{req.username}" WITH PASSWORD \'{safe_pw}\';'
-        res = await _run_postgres_admin_sql(sql, db=db, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
+        res = await _run_postgres_admin_sql(
+            sql,
+            db=db,
+            host=host,
+            port=req.port or 5432,
+            admin_user=req.admin_user or "postgres",
+            admin_password=req.admin_password or "",
+        )
         if not res["success"]:
             raise HTTPException(status_code=400, detail=res["stderr"] or "Failed to update PostgreSQL password")
+        if req.username == "postgres":
+            _save_db_admin_cred("postgresql", "postgres", req.new_password)
+    elif "redis" in low:
+        redis_cli = PackageManagerService.find_binary(["redis-cli", "redis-cli.exe"])
+        d_re = await DockerService.get_service_container_info("redis")
+        cur_pw = req.admin_password or _get_saved_admin_password("redis")
+        if d_re.get("is_active"):
+            cmd = ["docker", "exec", d_re["container_name"], "redis-cli"]
+            if cur_pw:
+                cmd.extend(["-a", cur_pw, "--no-auth-warning"])
+            cmd.extend(["CONFIG", "SET", "requirepass", req.new_password])
+            res = await DockerService.run_cmd(cmd, timeout=10.0)
+        elif redis_cli and check_port(host, req.port or 6379, timeout=1.0):
+            cmd = [redis_cli, "-h", host, "-p", str(req.port or 6379)]
+            if cur_pw:
+                cmd.extend(["-a", cur_pw, "--no-auth-warning"])
+            cmd.extend(["CONFIG", "SET", "requirepass", req.new_password])
+            res = await _exec_subprocess_capture(cmd, timeout=10.0)
+            if res["success"]:
+                rewrite_cmd = [redis_cli, "-h", host, "-p", str(req.port or 6379)]
+                if req.new_password:
+                    rewrite_cmd.extend(["-a", req.new_password, "--no-auth-warning"])
+                rewrite_cmd.extend(["CONFIG", "REWRITE"])
+                await _exec_subprocess_capture(rewrite_cmd, timeout=8.0)
+        else:
+            raise HTTPException(status_code=400, detail="Redis server is not reachable.")
+        if not res.get("success") or "ERR" in (res.get("stdout") or ""):
+            raise HTTPException(status_code=400, detail=res.get("stderr") or res.get("stdout") or "Failed to update Redis password")
+        _save_db_admin_cred("redis", req.username or "default", req.new_password)
+    elif "mongo" in low:
+        d_mo = await DockerService.get_service_container_info("mongodb")
+        mongosh = PackageManagerService.find_binary(["mongosh", "mongo", "mongosh.exe", "mongo.exe"])
+        js = (
+            f"const adb = db.getSiblingDB('admin');"
+            f"try {{ adb.changeUserPassword('{req.username}', '{safe_pw}'); }} "
+            f"catch (e) {{ adb.createUser({{user:'{req.username}', pwd:'{safe_pw}', roles:[{{role:'root', db:'admin'}}]}}); }}"
+        )
+        if d_mo.get("is_active"):
+            res = await DockerService.run_cmd(["docker", "exec", d_mo["container_name"], "mongosh", "--quiet", "--eval", js], timeout=12.0)
+        elif mongosh and check_port(host, req.port or 27017, timeout=1.0):
+            res = await _exec_subprocess_capture([mongosh, f"mongodb://{host}:{req.port or 27017}", "--quiet", "--eval", js], timeout=12.0)
+        else:
+            raise HTTPException(status_code=400, detail="MongoDB server is not reachable.")
+        if not res.get("success"):
+            raise HTTPException(status_code=400, detail=res.get("stderr") or "Failed to update MongoDB password")
+        _save_db_admin_cred("mongodb", req.username or "admin", req.new_password)
     elif "sqlite" in low:
         pass
     else:
@@ -1519,10 +2056,10 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
         row.db_password = req.new_password
         row.connection_string = build_connection_string(row.engine, row.name, row.user, req.new_password, row.host, row.port)
     if req.database_name and not matched_rows:
-        default_port = 5432 if "postgres" in low else 3306 if ("maria" in low or "mysql" in low) else 0
+        default_port = 5432 if "postgres" in low else 3306 if ("maria" in low or "mysql" in low) else 27017 if "mongo" in low else 6379 if "redis" in low else 0
         db_q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == req.database_name))
         existing_db = db_q.scalar_one_or_none()
-        conn_str = build_connection_string(req.engine, req.database_name, req.username, req.new_password, "127.0.0.1", default_port)
+        conn_str = build_connection_string(req.engine, req.database_name, req.username, req.new_password, host, req.port or default_port)
         if existing_db:
             existing_db.user = req.username
             existing_db.db_password = req.new_password
@@ -1535,8 +2072,8 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
                     user=req.username,
                     db_password=req.new_password,
                     connection_string=conn_str,
-                    host="127.0.0.1",
-                    port=default_port,
+                    host=host,
+                    port=req.port or default_port,
                     size_mb=0,
                     tables_count=0,
                     run_mode="native",
@@ -1544,6 +2081,36 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
             )
     await db.commit()
     return {"success": True, "message": f"Password updated for '{req.username}' ({req.engine})."}
+
+
+@router.post("/admin-password")
+async def change_database_admin_password(
+    req: AdminPasswordRequest,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Convenience endpoint to update the engine's superuser/admin password (root, postgres, default, admin)."""
+    canon = _canonical_engine(req.engine)
+    default_admin = (
+        "postgres" if canon == "postgresql"
+        else "default" if canon == "redis"
+        else "admin" if canon == "mongodb"
+        else "root"
+    )
+    target_user = (req.admin_user or default_admin).strip() or default_admin
+    return await update_user_password(
+        UpdateUserPasswordRequest(
+            engine=req.engine,
+            username=target_user,
+            new_password=req.new_password,
+            host=req.host,
+            port=req.port,
+            admin_user=target_user,
+            admin_password=req.current_password or "",
+        ),
+        _admin=_admin,
+        db=db,
+    )
 
 
 @router.delete("/users/{engine_name}/{username}")

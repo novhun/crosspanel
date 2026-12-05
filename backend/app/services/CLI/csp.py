@@ -140,7 +140,7 @@ async def cmd_overview(as_json: bool = False) -> None:
         ["[2]", "csp system <cmd>", "hardware | processes | kill <pid> | logs [System|Service|Website]"],
         ["[3]", "csp service <cmd>", "list | start | stop | restart | install | uninstall | logs | config"],
         ["[4]", "csp docker <cmd>", "status | ps | start | stop | restart | rm | logs | images | pull | volumes | networks | stacks"],
-        ["[5]", "csp db <cmd>", "engines | list | create | delete | backup | backups | restore | query | phpmyadmin"],
+        ["[5]", "csp db <cmd>", "scan | engines | list | users | admin-password | password | create | delete | backup | restore | query | phpmyadmin"],
         ["[6]", "csp deploy <cmd>", "apps | catalog | install | git | start | stop | restart | delete | logs"],
         ["[7]", "csp tunnel <cmd>", "list | create <name> <port> | stop <name>"],
         ["[8]", "csp firewall <cmd>", "list | add <port> | delete <name> | backup <file> | restore <file>"],
@@ -548,8 +548,11 @@ async def cmd_docker(args: argparse.Namespace) -> None:
 async def cmd_db(args: argparse.Namespace) -> None:
     await _ensure_db()
     from app.controllers.database_controller import (
+        AdminPasswordRequest,
         CreateDatabaseRequest,
         DbQueryRequest,
+        UpdateUserPasswordRequest,
+        change_database_admin_password,
         create_database,
         create_database_backup,
         delete_database,
@@ -559,21 +562,163 @@ async def cmd_db(args: argparse.Namespace) -> None:
         list_database_engines,
         list_databases,
         restore_backup,
+        scan_full_host_databases,
+        update_user_password,
     )
 
-    sub = getattr(args, "sub", "list") or "list"
+    sub = getattr(args, "sub", "scan") or "scan"
     as_json = getattr(args, "json", False)
 
     cli_admin = _cli_admin_user()
     async with AsyncSessionLocal() as db:
-        if sub == "engines":
+        if sub == "scan":
+            include_sys = bool(getattr(args, "all", False))
+            res = await scan_full_host_databases(include_system=include_sys, _admin=cli_admin, db=db)
+            managed = await list_databases(include_system=include_sys, current_user=cli_admin, db=db)
+            if as_json:
+                out_json({**res, "managed_databases": managed})
+                return
+
+            print(_c("1;36", f"Host Database Engines & Listeners (Host IP: {res.get('host_ip', '127.0.0.1')}):"))
+            print_table(
+                ["Engine", "Status", "Installed", "Host:Port", "Bind", "Mode", "Version"],
+                [
+                    [
+                        e["name"],
+                        e["status"],
+                        "yes" if e["installed"] else "no",
+                        f"{e.get('host', '127.0.0.1')}:{e['port']}" if e["port"] else "local file",
+                        e.get("bind", "127.0.0.1"),
+                        e["active_mode"],
+                        e["native_version"] or e.get("version") or "-",
+                    ]
+                    for e in (res.get("engines") or [])
+                ],
+            )
+            print("")
+            print(_c("1;36", f"Discovered Databases ({len(managed)}):"))
+            print_table(
+                ["ID", "Name", "Engine", "User", "Password", "Host:Port", "Size MB", "Tables"],
+                [
+                    [
+                        d["id"],
+                        d["name"],
+                        d["engine"],
+                        d["user"],
+                        d.get("password") or "-",
+                        f"{d['host']}:{d['port']}" if d.get("port") else "local",
+                        d["size_mb"],
+                        d["tables_count"],
+                    ]
+                    for d in managed
+                ],
+            )
+            users = res.get("users") or []
+            if users:
+                print("")
+                print(_c("1;36", f"Database Users / Admins ({len(users)}):"))
+                print_table(
+                    ["Username", "Host", "Engine"],
+                    [[u.get("username"), u.get("host"), u.get("engine")] for u in users],
+                )
+            for w in (res.get("auth_warnings") or []):
+                warn(f"{w.get('engine')} (port {w.get('port')}): {w.get('message')}")
+            print("")
+            print("  Tips:")
+            print("    csp 5 scan --all                               Include system DBs (mysql, information_schema, crosspanel)")
+            print("    csp 5 admin-password mariadb                   Change root/postgres/redis/mongodb admin password")
+            print("    csp 5 password --engine mariadb --user app     Change any database user's password")
+            print("    csp 5 create mydb --engine mariadb --user app  Create a database & user")
+        elif sub == "engines":
             items = await list_database_engines()
             out_json(items) if as_json else print_table(
-                ["Engine", "Status", "Installed", "Mode", "Port", "Version"],
-                [[e["name"], e["status"], "yes" if e["installed"] else "no", e["active_mode"], e["port"], e["native_version"] or "-"] for e in items],
+                ["Engine", "Status", "Installed", "Host:Port", "Bind", "Mode", "Version"],
+                [
+                    [
+                        e["name"],
+                        e["status"],
+                        "yes" if e["installed"] else "no",
+                        f"{e.get('host', '127.0.0.1')}:{e['port']}" if e["port"] else "local file",
+                        e.get("bind", "127.0.0.1"),
+                        e["active_mode"],
+                        e["native_version"] or e.get("version") or "-",
+                    ]
+                    for e in items
+                ],
             )
+        elif sub == "users":
+            res = await scan_full_host_databases(include_system=False, _admin=cli_admin, db=db)
+            users = res.get("users") or []
+            out_json(users) if as_json else print_table(
+                ["Username", "Host", "Engine"],
+                [[u.get("username"), u.get("host"), u.get("engine")] for u in users],
+            )
+        elif sub in ("admin-password", "password", "passwd"):
+            # Support `csp 5 admin-password mariadb` (positional engine in args.name) or `--engine mariadb`
+            engine = args.engine
+            if sub == "admin-password" and args.name and engine == "sqlite":
+                engine = args.name
+            elif sub in ("password", "passwd") and args.name and args.user == "root" and engine != "sqlite":
+                args.user = args.name
+
+            if engine.lower() == "sqlite":
+                if sys.stdin.isatty():
+                    engine = input("Database engine [mariadb|postgresql|redis|mongodb] (default: mariadb): ").strip() or "mariadb"
+                else:
+                    engine = "mariadb"
+
+            default_admin = (
+                "postgres" if "postgres" in engine.lower()
+                else "default" if "redis" in engine.lower()
+                else "admin" if "mongo" in engine.lower()
+                else "root"
+            )
+            target_user = default_admin if sub == "admin-password" else (args.user or default_admin)
+            if sub != "admin-password" and not getattr(args, "user", None) and sys.stdin.isatty():
+                target_user = input(f"Database username [{default_admin}]: ").strip() or default_admin
+
+            new_pw = args.password or ""
+            cur_pw = getattr(args, "current_password", None) or ""
+            if not new_pw and sys.stdin.isatty():
+                new_pw = getpass.getpass(f"New password for '{target_user}' ({engine}): ")
+                confirm = getpass.getpass("Confirm new password: ")
+                if new_pw != confirm:
+                    err("Passwords do not match.")
+                    return
+            if not new_pw:
+                err(f"Usage: csp db {sub} --engine mariadb --user {default_admin} --password <new_password>")
+                return
+
+            if sub == "admin-password":
+                res = await change_database_admin_password(
+                    AdminPasswordRequest(
+                        engine=engine,
+                        new_password=new_pw,
+                        admin_user=target_user,
+                        current_password=cur_pw,
+                        host=args.host,
+                        port=args.port,
+                    ),
+                    _admin=cli_admin,
+                    db=db,
+                )
+            else:
+                res = await update_user_password(
+                    UpdateUserPasswordRequest(
+                        engine=engine,
+                        username=target_user,
+                        new_password=new_pw,
+                        host=args.host,
+                        port=args.port,
+                        admin_password=cur_pw,
+                    ),
+                    _admin=cli_admin,
+                    db=db,
+                )
+            out_json(res) if as_json else ok(res.get("message", f"Password updated for '{target_user}' ({engine})."))
         elif sub == "list":
-            items = await list_databases(current_user=cli_admin, db=db)
+            include_sys = bool(getattr(args, "all", False))
+            items = await list_databases(include_system=include_sys, current_user=cli_admin, db=db)
             out_json(items) if as_json else print_table(
                 ["ID", "Name", "Engine", "User", "Password", "Host:Port", "Size MB", "Tables"],
                 [
@@ -583,7 +728,7 @@ async def cmd_db(args: argparse.Namespace) -> None:
                         d["engine"],
                         d["user"],
                         d.get("password") or "-",
-                        f"{d['host']}:{d['port']}",
+                        f"{d['host']}:{d['port']}" if d.get("port") else "local",
                         d["size_mb"],
                         d["tables_count"],
                     ]
@@ -1370,16 +1515,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true")
 
     # db
-    p_db = subparsers.add_parser("db", aliases=["database"], help="Manage databases, engines, backups, SQL")
-    p_db.add_argument("sub", nargs="?", default="list", choices=["engines", "list", "create", "delete", "backup", "backups", "restore", "query", "phpmyadmin"])
-    p_db.add_argument("name", nargs="?", help="Database name")
+    p_db = subparsers.add_parser("db", aliases=["database"], help="Scan host databases, engines, users, passwords, backups, SQL")
+    p_db.add_argument(
+        "sub",
+        nargs="?",
+        default="scan",
+        choices=["scan", "engines", "list", "users", "admin-password", "password", "passwd", "create", "delete", "backup", "backups", "restore", "query", "phpmyadmin"],
+    )
+    p_db.add_argument("name", nargs="?", help="Database name (or engine name for admin-password)")
     p_db.add_argument("--engine", default="sqlite")
     p_db.add_argument("--user", default="root")
     p_db.add_argument("--password", default="")
+    p_db.add_argument("--current-password", dest="current_password", default="")
     p_db.add_argument("--host", default="127.0.0.1")
     p_db.add_argument("--port", type=int, default=None)
     p_db.add_argument("--sql", default=None)
     p_db.add_argument("--filename", default=None)
+    p_db.add_argument("--all", action="store_true", help="Include system databases during scan/list")
     p_db.add_argument("--json", action="store_true")
 
     # deploy

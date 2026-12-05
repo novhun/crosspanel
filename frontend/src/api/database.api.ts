@@ -44,6 +44,9 @@ export interface LiveDatabaseEngine {
   status: string;
   port: number;
   bind: string;
+  host?: string;
+  remote_accessible?: boolean;
+  has_saved_admin_password?: boolean;
   native_supported: boolean;
   docker_supported: boolean;
   active_mode: "native" | "docker";
@@ -110,13 +113,33 @@ export const databaseApi = {
   controlTool: (toolId: string, action: "start" | "stop" | "restart", mode?: "native" | "docker", port?: number) =>
     apiClient.post<EngineActionResponse>(`/database/tools/${toolId}/${action}`, { mode, port }, { timeoutMs: 120000 }),
 
-  getLiveInventory: () =>
+  getLiveInventory: (includeSystem = false) =>
     apiClient.get<{
       databases: ManagedDatabaseRecord[];
       users: Array<{ username: string; host: string; engine: string }>;
       reachable_engines?: string[];
       auth_warnings?: Array<{ engine: string; port: number; message: string }>;
-    }>("/database/live-inventory"),
+    }>(`/database/live-inventory${includeSystem ? "?include_system=true" : ""}`),
+
+  scanHostDatabases: (includeSystem = true) =>
+    apiClient.post<{
+      success: boolean;
+      host_ip: string;
+      engines: LiveDatabaseEngine[];
+      databases: ManagedDatabaseRecord[];
+      users: Array<{ username: string; host: string; engine: string }>;
+      reachable_engines: string[];
+      auth_warnings: Array<{ engine: string; port: number; message: string }>;
+    }>(`/database/scan?include_system=${includeSystem ? "true" : "false"}`),
+
+  changeAdminPassword: (payload: {
+    engine: string;
+    new_password: string;
+    admin_user?: string | undefined;
+    current_password?: string | undefined;
+    host?: string | undefined;
+    port?: number | undefined;
+  }) => apiClient.post<{ success: boolean; message: string }>("/database/admin-password", payload),
 
   list: () => apiClient.get<ManagedDatabaseRecord[]>("/database/list"),
 

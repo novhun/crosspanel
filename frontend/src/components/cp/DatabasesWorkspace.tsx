@@ -612,11 +612,20 @@ export function DatabasesWorkspace() {
               variant="outline"
               size="sm"
               onClick={async () => {
-                await loadLiveDatabaseData();
-                toast.success("Host database inventory refreshed");
+                try {
+                  const scan = await databaseApi.scanHostDatabases(true);
+                  await loadLiveDatabaseData();
+                  const activeEngines = (scan.engines || []).filter((e) => e.installed).length;
+                  toast.success(
+                    `Scanned host (${scan.host_ip}): ${activeEngines} engine(s), ${scan.databases.length} database(s), ${scan.users.length} user(s)`
+                  );
+                } catch {
+                  await loadLiveDatabaseData();
+                  toast.success("Host database inventory refreshed");
+                }
               }}
             >
-              <RefreshCw />Refresh
+              <RefreshCw />Scan Host DBs
             </Button>
           </div>
         }
@@ -691,7 +700,9 @@ export function DatabasesWorkspace() {
                   </div>
                   <p className="my-4 break-all font-mono text-xs text-muted-foreground">
                     {engine.installed
-                      ? (Number(engine.port) > 0 ? `${engine.bind}:${engine.port}` : "Embedded local engine")
+                      ? (Number(engine.port) > 0
+                          ? `Host: ${meta?.host || engine.bind}:${engine.port} (bind ${engine.bind})`
+                          : "Embedded local engine")
                       : "Not installed on host or Docker"}
                   </p>
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
@@ -722,6 +733,28 @@ export function DatabasesWorkspace() {
                             <Trash2 className="size-3.5" />
                           </Button>
                         </>
+                      )}
+                      {isLive && engine.installed && !isEmbedded && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-8 px-2 text-xs"
+                          onClick={() => {
+                            const adminUser =
+                              engine.name === "PostgreSQL"
+                                ? "postgres"
+                                : engine.name === "Redis"
+                                  ? "default"
+                                  : engine.name === "MongoDB"
+                                    ? "admin"
+                                    : "root";
+                            setChangePwTarget({ engine: engine.name, username: adminUser });
+                            setChangePwForm({ newPassword: "" });
+                          }}
+                          title={`Change ${engine.name} admin password`}
+                        >
+                          <KeyRound className="size-3.5 mr-1" />Admin PW
+                        </Button>
                       )}
                       {isLive && engine.installed && (
                         <Button

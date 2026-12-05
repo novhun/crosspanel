@@ -1037,6 +1037,199 @@ def _active_task_for(app_id: Optional[int]) -> Optional[str]:
     return tid
 
 
+_MISSING_NODE_PKG_RE = re.compile(
+    r"Cannot find (?:module|package)\s+['\"]([^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+_SAFE_NPM_PKG_RE = re.compile(r"^(?:@[a-z0-9._-]+/)?[a-z0-9._-]+$", re.IGNORECASE)
+_CORRUPT_NPM_SIGNALS = (
+    "cannot find module",
+    "cannot find package",
+    "nuxt_b1018",
+    "err_module_not_found",
+    "module_not_found",
+    "enotempty",
+    "tar_entry_error",
+    "ebadplatform",
+    "rolldown",
+    "resolve-from",
+    "optionaldependencies",
+    "native binding",
+)
+
+
+def _extract_missing_node_packages(lines: List[str]) -> List[str]:
+    """Extract safe bare npm package names from Node module-not-found log lines."""
+    found: List[str] = []
+    for line in lines:
+        for m in _MISSING_NODE_PKG_RE.finditer(line):
+            raw = m.group(1).strip()
+            if not raw or raw.startswith((".", "/", "\\", "node:", "file:")):
+                continue
+            # Convert subpath imports like 'pkg/sub' or '@scope/pkg/sub' to package root
+            parts = raw.split("/")
+            pkg = f"{parts[0]}/{parts[1]}" if raw.startswith("@") and len(parts) >= 2 else parts[0]
+            if _SAFE_NPM_PKG_RE.match(pkg) and pkg not in found:
+                found.append(pkg)
+    return found
+
+
+def _build_node_install_env(env_map: Dict[str, str]) -> Dict[str, str]:
+    """Build env for Node package installation so devDependencies always install cleanly."""
+    install_env = {
+        k: v
+        for k, v in env_map.items()
+        if k not in ("NODE_ENV", "NPM_CONFIG_PRODUCTION", "npm_config_production")
+    }
+    install_env["NODE_ENV"] = "development"
+    install_env["NPM_CONFIG_PRODUCTION"] = "false"
+    install_env["npm_config_include"] = "dev"
+    try:
+        import psutil  # local optional import
+
+        if psutil.virtual_memory().total <= 2 * 1024 * 1024 * 1024:
+            install_env.setdefault("NPM_CONFIG_MAXSOCKETS", "6")
+    except Exception:
+        pass
+    return install_env
+
+
+def _build_node_build_env(env_map: Dict[str, str]) -> Dict[str, str]:
+    """Build env for Node framework builds (do not force NODE_ENV=development)."""
+    build_env = {k: v for k, v in env_map.items() if k != "NODE_ENV"}
+    if env_map.get("NODE_ENV") and env_map["NODE_ENV"].lower() != "development":
+        build_env["NODE_ENV"] = env_map["NODE_ENV"]
+    return build_env
+
+
+def _clean_corrupted_node_install(work_dir: str, log_lines: List[str], remove_lockfile: bool = True) -> None:
+    """Remove partial/corrupted node_modules (and optional cross-OS package-lock.json) before clean retry."""
+    nm_dir = os.path.join(work_dir, "node_modules")
+    if os.path.isdir(nm_dir):
+        log_lines.append("[npm install] Cleaning partial/corrupted node_modules directory...")
+        shutil.rmtree(nm_dir, ignore_errors=True)
+    if remove_lockfile:
+        lock_file = os.path.join(work_dir, "package-lock.json")
+        if os.path.isfile(lock_file):
+            log_lines.append("[npm install] Removing stale/cross-OS package-lock.json so npm resolves native Linux/host dependencies cleanly...")
+            try:
+                os.remove(lock_file)
+            except OSError:
+                pass
+
+
+async def _install_node_dependencies(
+    pm_name: str,
+    pm_bin: str,
+    work_dir: str,
+    env_map: Dict[str, str],
+    scripts: Dict[str, Any],
+    log_lines: List[str],
+    label: Optional[str] = None,
+    timeout: float = 360.0,
+) -> bool:
+    """Install Node.js dependencies with automatic recovery for cross-OS lockfiles, missing transitive deps, and postinstall errors."""
+    install_env = _build_node_install_env(env_map)
+    step_label = label or f"{pm_name} install"
+
+    # If repo has pnpm-lock.yaml (and no package-lock.json) but pnpm wasn't found, try corepack pnpm when available
+    if (
+        pm_name == "npm"
+        and os.path.isfile(os.path.join(work_dir, "pnpm-lock.yaml"))
+        and not os.path.isfile(os.path.join(work_dir, "package-lock.json"))
+    ):
+        corepack_bin = PackageManagerService.find_binary(["corepack", "corepack.cmd"])
+        if corepack_bin:
+            log_lines.append("[node] Detected pnpm-lock.yaml without global pnpm; installing with corepack pnpm...")
+            ok_cp = await _run_shell_step(
+                f'"{corepack_bin}" pnpm install --no-frozen-lockfile',
+                work_dir,
+                install_env,
+                log_lines,
+                "corepack pnpm install",
+                timeout=timeout,
+            )
+            if ok_cp:
+                return True
+            log_lines.append("[node] corepack pnpm failed; falling back to clean npm install...")
+
+    start_idx = len(log_lines)
+    inst_cmd = node_install_command(pm_name, pm_bin)
+    ok_inst = await _run_shell_step(inst_cmd, work_dir, install_env, log_lines, step_label, timeout=timeout)
+    if ok_inst or pm_name != "npm":
+        return ok_inst
+
+    attempt1_logs = log_lines[start_idx:]
+    joined_1 = "\n".join(attempt1_logs).lower()
+    needs_clean_retry = any(sig in joined_1 for sig in _CORRUPT_NPM_SIGNALS)
+
+    # Stage 2: Clean corrupted node_modules / cross-OS lockfile and retry with --legacy-peer-deps
+    if needs_clean_retry:
+        log_lines.append("[npm install] Detected missing module / lockfile mismatch; performing clean reinstall with --legacy-peer-deps...")
+        _clean_corrupted_node_install(work_dir, log_lines, remove_lockfile=True)
+    else:
+        log_lines.append("[npm install] Retrying with --legacy-peer-deps for peer dependency compatibility...")
+
+    start_idx_2 = len(log_lines)
+    ok_inst = await _run_shell_step(
+        f'"{pm_bin}" install --include=dev --legacy-peer-deps --no-audit --no-fund',
+        work_dir,
+        install_env,
+        log_lines,
+        "npm install (clean legacy)" if needs_clean_retry else "npm install (legacy)",
+        timeout=timeout,
+    )
+    if ok_inst:
+        return True
+
+    # Stage 3: If postinstall (e.g. `nuxt prepare`) still fails on a missing transitive module,
+    # complete the tree with --ignore-scripts, install missing packages explicitly, then run postinstall.
+    attempt2_logs = log_lines[start_idx_2:]
+    missing_pkgs = _extract_missing_node_packages(attempt2_logs) or _extract_missing_node_packages(attempt1_logs)
+    joined_2 = "\n".join(attempt2_logs).lower()
+    if missing_pkgs or "postinstall" in joined_2 or "nuxt prepare" in joined_2:
+        log_lines.append(
+            "[npm install] Retrying clean install with --ignore-scripts"
+            + (f" and explicitly restoring missing packages ({', '.join(missing_pkgs)})" if missing_pkgs else "")
+            + "..."
+        )
+        _clean_corrupted_node_install(work_dir, log_lines, remove_lockfile=True)
+        ok_base = await _run_shell_step(
+            f'"{pm_bin}" install --include=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund',
+            work_dir,
+            install_env,
+            log_lines,
+            "npm install (ignore-scripts)",
+            timeout=timeout,
+        )
+        if not ok_base:
+            return False
+
+        if missing_pkgs:
+            pkg_args = " ".join(missing_pkgs)
+            await _run_shell_step(
+                f'"{pm_bin}" install --no-save --legacy-peer-deps --ignore-scripts --no-audit --no-fund {pkg_args}',
+                work_dir,
+                install_env,
+                log_lines,
+                "npm install (missing deps)",
+                timeout=180.0,
+            )
+
+        if "postinstall" in scripts:
+            return await _run_shell_step(
+                node_run_command(pm_name, pm_bin, "postinstall"),
+                work_dir,
+                install_env,
+                log_lines,
+                "npm postinstall",
+                timeout=240.0,
+            )
+        return True
+
+    return False
+
+
 async def _run_shell_step(cmd: str, cwd: str, env_vars: Dict[str, str], log_lines: List[str], label: str, timeout: float = 180.0) -> bool:
     """Run a build step and stream stdout/stderr line-by-line into the live build log."""
     if not cmd or not cmd.strip():
@@ -1588,30 +1781,26 @@ async def _execute_deployment_build(
                     log_lines.append("[node] FAILED: Node.js / npm is not installed on this host. Install Node.js in Applications or use Docker mode.")
                     build_ok = False
                 else:
-                    # Keep NODE_ENV unset/development during install so devDependencies (vite, typescript, next, nuxt) install properly
-                    install_env = {k: v for k, v in env_map.items() if k != "NODE_ENV"}
                     if not app_row.install_command:
-                        inst_cmd = node_install_command(pm_name, pm_bin)
-                        ok_inst = await _run_shell_step(inst_cmd, work_dir, install_env, log_lines, f"{pm_name} install", timeout=360.0)
-                        if not ok_inst and pm_name == "npm":
-                            log_lines.append("[npm install] Retrying with --legacy-peer-deps for peer dependency compatibility...")
-                            ok_inst = await _run_shell_step(
-                                f'"{pm_bin}" install --legacy-peer-deps --no-audit --no-fund',
-                                work_dir,
-                                install_env,
-                                log_lines,
-                                "npm install (legacy)",
-                                timeout=360.0,
-                            )
+                        ok_inst = await _install_node_dependencies(
+                            pm_name,
+                            pm_bin,
+                            work_dir,
+                            env_map,
+                            scripts,
+                            log_lines,
+                            timeout=360.0,
+                        )
                         if not ok_inst:
                             build_ok = False
 
+                    build_env = _build_node_build_env(env_map)
                     if build_ok and not app_row.build_command:
                         if "build" in scripts:
                             if not await _run_shell_step(
                                 node_run_command(pm_name, pm_bin, "build"),
                                 work_dir,
-                                install_env,
+                                build_env,
                                 log_lines,
                                 f"{fw_info.get('display_name', 'node')} build",
                                 timeout=420.0,
@@ -1619,11 +1808,11 @@ async def _execute_deployment_build(
                                 build_ok = False
                         elif fw == "nextjs":
                             npx_bin = PackageManagerService.find_binary(["npx", "npx.cmd"]) or "npx"
-                            if not await _run_shell_step(f'"{npx_bin}" next build', work_dir, install_env, log_lines, "next build", timeout=420.0):
+                            if not await _run_shell_step(f'"{npx_bin}" next build', work_dir, build_env, log_lines, "next build", timeout=420.0):
                                 build_ok = False
                         elif fw == "nuxt":
                             npx_bin = PackageManagerService.find_binary(["npx", "npx.cmd"]) or "npx"
-                            if not await _run_shell_step(f'"{npx_bin}" nuxi build', work_dir, install_env, log_lines, "nuxt build", timeout=420.0):
+                            if not await _run_shell_step(f'"{npx_bin}" nuxi build', work_dir, build_env, log_lines, "nuxt build", timeout=420.0):
                                 build_ok = False
 
             # Auto-install & Prep for FastAPI, Django, Flask, Python (isolated .venv)
@@ -1751,9 +1940,9 @@ async def _execute_deployment_build(
                     if build_ok and not app_row.build_command and "build" in laravel_scripts:
                         pm_name, pm_bin = detect_node_package_manager(work_dir)
                         if pm_bin:
-                            install_env = {k: v for k, v in env_map.items() if k != "NODE_ENV"}
-                            if await _run_shell_step(node_install_command(pm_name, pm_bin), work_dir, install_env, log_lines, "laravel assets install", timeout=240.0):
-                                await _run_shell_step(node_run_command(pm_name, pm_bin, "build"), work_dir, install_env, log_lines, "laravel assets build", timeout=240.0)
+                            if await _install_node_dependencies(pm_name, pm_bin, work_dir, env_map, laravel_scripts, log_lines, label="laravel assets install", timeout=240.0):
+                                build_env = _build_node_build_env(env_map)
+                                await _run_shell_step(node_run_command(pm_name, pm_bin, "build"), work_dir, build_env, log_lines, "laravel assets build", timeout=240.0)
                 elif not app_row.install_command and os.path.isfile(os.path.join(work_dir, "composer.json")) and composer_bin:
                     if not await _run_shell_step(
                         f'"{composer_bin}" install --no-interaction --prefer-dist',
