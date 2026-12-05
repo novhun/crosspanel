@@ -127,6 +127,43 @@ crosspanel/
 
 ---
 
+## System Requirements
+
+### Hardware Requirements
+
+| Resource | Minimum (Small VPS / Dev) | Recommended (Production) | AI Ops (Local Ollama LLM) |
+| :--- | :--- | :--- | :--- |
+| **CPU** | 1 vCPU (`x86_64` / `arm64`) | 2+ vCPU (`x86_64` / `arm64`) | 4+ vCPU (or Apple Silicon / NVIDIA GPU) |
+| **RAM** | 1 GB *(+ 1–2 GB swap for frontend builds)* | 2–4 GB+ | 8–16 GB+ |
+| **Disk Space** | 2 GB free SSD *(panel, venv, build & logs)* | 10–20 GB+ SSD *(apps, DBs & backups)* | 20–50 GB+ SSD *(LLM model weights)* |
+| **Network** | Outbound HTTPS (`443`) for Git & packages | Static Public IPv4 / Domain for SSL | Outbound HTTPS (`443`) |
+
+### Supported Operating Systems & Architectures
+- **Linux (`x86_64` & `arm64`)**: Ubuntu 20.04 / 22.04 / 24.04 LTS, Debian 11 / 12, RHEL / Rocky / AlmaLinux 8 / 9, Fedora, Arch Linux, Alpine Linux (`systemd`, `ufw`, `apt`/`dnf`/`pacman`/`zypper`/`apk`).
+- **macOS (`arm64` Apple Silicon & `x86_64` Intel)**: macOS 12 (Monterey) or newer (`Homebrew`, `socketfilterfw`/`pf`, Docker Desktop / Colima).
+- **Windows (`x64` & `arm64`)**: Windows 10, Windows 11, Windows Server 2019 / 2022 (`PowerShell 5.1+`, Windows Services, Defender Firewall, `winget`/`choco`).
+
+### Software & Runtime Prerequisites
+> **Zero-Manual-Setup Note:** [`deploy.sh`](./deploy.sh), [`deploy.cmd`](./deploy.cmd), and [`desktop.cmd`](./desktop.cmd) automatically detect and install **Git**, **Python 3.10+**, and **Node.js 18+** if missing. Standalone native installers (`.exe`, `.dmg`, `.deb`) bundle Python and the built UI with **zero runtime dependencies**.
+
+| Component | Requirement | Notes |
+| :--- | :--- | :--- |
+| **Git** | Any recent version | Auto-installed by `deploy.sh` / `deploy.cmd` / `desktop.cmd` |
+| **Python** | `3.10+` (`3.12` recommended) with `venv` & `pip` | Auto-installed if missing; powers FastAPI backend (`:8000`) |
+| **Node.js & npm** | `18+` (`20` / `22 LTS` recommended) | Auto-installed if missing; needed to build UI (not required at runtime in Single-Port `:8000` mode) |
+| **Privileges** | `root` / `sudo` (Linux) or Administrator (Windows) | Required for systemd services, Nginx, UFW/Defender firewall, and system package installs |
+| **Optional Stack** | Docker Engine + Compose v2, Nginx / Apache, Certbot, MySQL/MariaDB/PostgreSQL/Redis/MongoDB, Ollama | Auto-installed on demand via `deploy.sh` or `/applications` |
+
+### Required Network Ports & Browsers
+- **Ports**:
+  - `8000/tcp` — CrossPanel Backend API + Built-in Single-Port Web UI (`http://<PUBLIC_IP>:8000/`)
+  - `5173/tcp` — Frontend SSR / Vite UI *(optional if serving on port `8000` or behind Nginx)*
+  - `80/tcp` & `443/tcp` — HTTP / HTTPS reverse proxy (Nginx / Apache + Let's Encrypt SSL)
+  - `22/tcp` — SSH *(for remote VPS deployment)*
+- **Browsers**: Latest Chrome / Chromium, Edge, Firefox, or Safari (with WebSocket & SSE support for Live Terminal and Build Logs).
+
+---
+
 ## Quick Start
 
 ### 1. Direct Download & Deploy (No Git Clone Needed)
@@ -312,4 +349,4 @@ npm run build   # Build production bundle served on http://localhost:8000/
 ---
 
 ## License
-Distributed under the **MIT License**. Free forever for personal, team, and commercial use.
+Distributed under the **[MIT License](./LICENSE)**. Free forever for personal, team, and commercial use.
