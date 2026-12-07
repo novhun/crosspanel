@@ -1,3 +1,5 @@
+import asyncio
+import base64
 import html
 import os
 import secrets
@@ -13,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.models.settings import GitConnection, SystemSetting
+from app.services.framework_detector import detect_project_framework, resolve_framework_icon
 from app.services.package_manager import PackageManagerService
 
 PROVIDER_SPECS: Dict[str, Dict[str, str]] = {
@@ -163,29 +166,405 @@ async def verify_provider_token(
     }
 
 
-def map_language_to_runtime(language: Optional[str]) -> str:
+def map_language_to_runtime(language: Optional[str], repo_name: str = "", description: str = "") -> str:
     lang = (language or "").strip().lower()
-    if lang in ("typescript", "javascript", "vue", "svelte"):
+    hint = f"{repo_name} {description}".lower()
+
+    # Check strong repo-name / description hints when GitHub's byte-count language
+    # is ambiguous (e.g. Angular projects often report "HTML", Flutter repos report "C++").
+    ambiguous_langs = ("", "html", "css", "scss", "less", "c++", "c", "cmake", "shell", "makefile")
+    if lang in ambiguous_langs:
+        if "flutter" in hint:
+            return "Flutter Web"
+        if any(k in hint for k in ("angular", "nextjs", "next-web", "next.js", "nuxt", "react", "vue", "svelte", "solid", "remix", "nestjs", "express", "node", "vite", "astro", "adonis")):
+            return "Node.js"
+        if any(k in hint for k in ("spring", "quarkus", "micronaut", "java")):
+            return "Java"
+        if any(k in hint for k in ("kotlin", "ktor")):
+            return "Kotlin"
+        if any(k in hint for k in ("laravel", "symfony", "wordpress", "php")):
+            return "PHP"
+        if any(k in hint for k in ("django", "fastapi", "flask", "streamlit", "python")):
+            return "Python"
+        if any(k in hint for k in ("dotnet", "aspnet", "blazor", "csharp", "-cs")):
+            return "C# (.NET)"
+        if any(k in hint for k in ("rails", "sinatra", "ruby")):
+            return "Ruby"
+        if any(k in hint for k in ("phoenix", "elixir")):
+            return "Elixir"
+        if any(k in hint for k in ("vapor", "swift")):
+            return "Swift"
+        if any(k in hint for k in ("rust", "axum", "actix", "rocket")):
+            return "Rust"
+
+    if lang in ("typescript", "javascript", "vue", "svelte", "astro", "ejs", "pug", "handlebars", "mdx"):
         return "Node.js"
     if lang == "python":
         return "Python"
-    if lang == "php":
+    if lang in ("php", "blade", "twig"):
         return "PHP"
     if lang == "go":
         return "Go"
+    if lang == "rust":
+        return "Rust"
     if lang in ("c#", "csharp", "f#", "vb.net"):
         return "C# (.NET)"
     if lang == "ruby":
         return "Ruby"
-    if lang in ("java", "kotlin"):
+    if lang == "java":
         return "Java"
+    if lang == "kotlin":
+        return "Kotlin"
     if lang == "dart":
+        if any(k in hint for k in ("server", "api", "frog", "shelf", "serverpod", "conduit")):
+            return "Dart"
         return "Flutter Web"
+    if lang == "elixir":
+        return "Elixir"
+    if lang == "swift":
+        return "Swift"
+    if lang in ("c++", "cpp", "c", "cmake"):
+        return "C++"
     if lang == "dockerfile":
         return "Docker"
-    if lang in ("html", "css"):
+    if lang in ("html", "css", "scss"):
         return "Static site"
     return "Node.js"
+
+
+def _strip_git_suffix(slug: str) -> str:
+    clean = (slug or "").strip()
+    if clean.endswith(".git"):
+        clean = clean[:-4]
+    return clean.strip("/")
+
+
+_INSPECT_DOWNLOAD_FILES = {
+    "package.json",
+    "angular.json",
+    ".angular-cli.json",
+    "bower.json",
+    "next.config.js",
+    "next.config.mjs",
+    "next.config.ts",
+    "nuxt.config.ts",
+    "nuxt.config.js",
+    "svelte.config.js",
+    "astro.config.mjs",
+    "astro.config.ts",
+    "vite.config.ts",
+    "vite.config.js",
+    "pubspec.yaml",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "build.sbt",
+    "requirements.txt",
+    "pyproject.toml",
+    "composer.json",
+    "go.mod",
+    "cargo.toml",
+    "gemfile",
+    "mix.exs",
+    "package.swift",
+    "cmakelists.txt",
+}
+
+_INSPECT_MARKER_FILES = {
+    "manage.py",
+    "artisan",
+    "wp-config.php",
+    "wp-config-sample.php",
+    "trunk.toml",
+    "rxconfig.py",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "mvnw",
+    "mvnw.cmd",
+    "gradlew",
+    "gradlew.bat",
+    "spark",
+    "app.py",
+    "main.py",
+    "server.py",
+    "index.php",
+    "config.ru",
+    "dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "index.html",
+}
+
+
+def _suggested_port_for_runtime(runtime: str, fw_info: Dict[str, Any]) -> int:
+    rt = (runtime or "").lower()
+    sub = (fw_info.get("sub_framework") or "").lower()
+    if sub == "streamlit":
+        return 8501
+    if "c#" in rt or ".net" in rt or "dotnet" in rt:
+        return 5000
+    if "python" in rt:
+        return 8000
+    if "elixir" in rt:
+        return 4000
+    if any(k in rt for k in ("java", "kotlin", "go", "rust", "dart", "flutter", "swift", "c++", "cpp")):
+        return 8080
+    return 3000
+
+
+async def _fetch_github_entries(
+    client: httpx.AsyncClient,
+    api_url: str,
+    owner: str,
+    repo: str,
+    headers: Dict[str, str],
+    subpath: str = "",
+    branch: str = "",
+) -> List[Dict[str, Any]]:
+    path_part = f"/{quote(subpath.strip('/'), safe='/')}" if subpath.strip("/") else ""
+    url = f"{api_url}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/contents{path_part}"
+    if branch:
+        url += f"?ref={quote(branch, safe='')}"
+    resp = await client.get(url, headers=headers)
+    if resp.status_code >= 400:
+        return []
+    data = resp.json()
+    return data if isinstance(data, list) else []
+
+
+async def _fetch_github_file_text(
+    client: httpx.AsyncClient,
+    api_url: str,
+    owner: str,
+    repo: str,
+    headers: Dict[str, str],
+    file_path: str,
+    branch: str = "",
+) -> str:
+    url = f"{api_url}/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/contents/{quote(file_path.lstrip('/'), safe='/')}"
+    if branch:
+        url += f"?ref={quote(branch, safe='')}"
+    try:
+        resp = await client.get(url, headers=headers)
+        if resp.status_code >= 400:
+            return ""
+        data = resp.json()
+        if isinstance(data, dict) and data.get("content"):
+            raw = base64.b64decode(str(data["content"]))
+            return raw[:131072].decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    return ""
+
+
+async def _fetch_gitlab_entries(
+    client: httpx.AsyncClient,
+    api_url: str,
+    project_slug: str,
+    headers: Dict[str, str],
+    subpath: str = "",
+    branch: str = "",
+) -> List[Dict[str, Any]]:
+    url = f"{api_url}/projects/{quote(project_slug, safe='')}/repository/tree?per_page=100"
+    if subpath.strip("/"):
+        url += f"&path={quote(subpath.strip('/'), safe='')}"
+    if branch:
+        url += f"&ref={quote(branch, safe='')}"
+    resp = await client.get(url, headers=headers)
+    if resp.status_code >= 400:
+        return []
+    data = resp.json()
+    return data if isinstance(data, list) else []
+
+
+async def _fetch_gitlab_file_text(
+    client: httpx.AsyncClient,
+    api_url: str,
+    project_slug: str,
+    headers: Dict[str, str],
+    file_path: str,
+    branch: str = "",
+) -> str:
+    url = f"{api_url}/projects/{quote(project_slug, safe='')}/repository/files/{quote(file_path.lstrip('/'), safe='')}/raw"
+    if branch:
+        url += f"?ref={quote(branch, safe='')}"
+    try:
+        resp = await client.get(url, headers=headers)
+        if resp.status_code >= 400:
+            return ""
+        return resp.text[:131072]
+    except Exception:
+        return ""
+
+
+async def inspect_repo_stack(
+    conn: Optional[GitConnection],
+    repo_slug: str,
+    branch: str = "",
+) -> Dict[str, Any]:
+    """Inspect a GitHub or GitLab repository's root manifests to detect exact framework & runtime."""
+    raw_repo = (repo_slug or "").strip()
+    if not raw_repo:
+        raise HTTPException(status_code=400, detail="Repository URL or owner/repo is required.")
+
+    if conn is not None:
+        prov = normalize_provider(conn.provider)
+        _, api_url = normalize_provider_urls(prov, conn.base_url)
+        tok = normalize_token(conn.access_token)
+        headers = _provider_headers(prov, tok, conn.auth_method or "pat") if tok else {"Accept": "application/vnd.github+json", "User-Agent": "CrossPanel-DevOps/2.0"}
+    else:
+        parsed = urlparse(raw_repo) if "://" in raw_repo else None
+        host = (parsed.netloc if parsed else "").lower()
+        if "gitlab" in host:
+            prov = "gitlab"
+            api_url = f"{parsed.scheme or 'https'}://{parsed.netloc}/api/v4" if parsed and parsed.netloc else PROVIDER_SPECS["gitlab"]["default_api_url"]
+            headers = {"Accept": "application/json", "User-Agent": "CrossPanel-DevOps/2.0"}
+        else:
+            prov = "github"
+            api_url = PROVIDER_SPECS["github"]["default_api_url"]
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "CrossPanel-DevOps/2.0"}
+
+    clean_slug = raw_repo
+    if "://" in clean_slug:
+        clean_slug = urlparse(clean_slug).path
+    elif clean_slug.startswith("git@") and ":" in clean_slug:
+        clean_slug = clean_slug.split(":", 1)[1]
+    clean_slug = _strip_git_suffix(clean_slug)
+    parts = [p for p in clean_slug.split("/") if p]
+    if len(parts) < 2:
+        raise HTTPException(status_code=400, detail="Repository must be in owner/repo format.")
+
+    owner, repo_name = parts[0], parts[1]
+    clean_branch = (branch or "").strip()
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        if prov == "github":
+            entries = await _fetch_github_entries(client, api_url, owner, repo_name, headers, "", clean_branch)
+        else:
+            entries = await _fetch_gitlab_entries(client, api_url, clean_slug, headers, "", clean_branch)
+            if not entries and conn is not None and conn.access_token and "PRIVATE-TOKEN" in headers:
+                headers = _provider_headers(prov, normalize_token(conn.access_token), "oauth")
+                entries = await _fetch_gitlab_entries(client, api_url, clean_slug, headers, "", clean_branch)
+
+        if not entries:
+            fallback_rt = map_language_to_runtime(None, repo_name=repo_name)
+            return {
+                "detected": False,
+                "framework": "static" if fallback_rt == "Static site" else fallback_rt.lower(),
+                "framework_name": fallback_rt,
+                "framework_icon": "html" if fallback_rt == "Static site" else fallback_rt.lower(),
+                "runtime": fallback_rt,
+                "package_manager": "",
+                "output_directory": "./",
+                "is_static_spa": fallback_rt == "Static site",
+                "has_dockerfile": False,
+                "suggested_port": _suggested_port_for_runtime(fallback_rt, {}),
+                "root_directory": "./",
+                "root_files": [],
+            }
+
+        def _classify_entries(entry_list: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+            dl_list: List[Dict[str, Any]] = []
+            mk_list: List[Dict[str, Any]] = []
+            names: List[str] = []
+            for e in entry_list:
+                ename = str(e.get("name") or "")
+                etype = str(e.get("type") or "")
+                if not ename:
+                    continue
+                names.append(ename)
+                if etype in ("dir", "tree"):
+                    continue
+                low_name = ename.lower()
+                if low_name in _INSPECT_DOWNLOAD_FILES or low_name.endswith(".csproj"):
+                    dl_list.append(e)
+                elif low_name in _INSPECT_MARKER_FILES:
+                    mk_list.append(e)
+            return dl_list, mk_list, names
+
+        to_download, to_mark, root_names = _classify_entries(entries)
+        detected_subdir = "./"
+
+        # If no primary manifest is in root, download index.html (for AngularJS / PyScript detection)
+        # or inspect a single nested project folder (common in template repos).
+        if not to_download:
+            html_entry = next((e for e in entries if str(e.get("name") or "").lower() == "index.html"), None)
+            if html_entry:
+                to_download.append(html_entry)
+            else:
+                skip_dirs = {".github", ".vscode", ".idea", "docs", "doc", "scripts", "assets"}
+                sub_dirs = [
+                    str(e.get("name") or "")
+                    for e in entries
+                    if str(e.get("type") or "") in ("dir", "tree")
+                    and str(e.get("name") or "").lower() not in skip_dirs
+                    and not str(e.get("name") or "").startswith(".")
+                ]
+                if len(sub_dirs) == 1:
+                    sub_name = sub_dirs[0]
+                    sub_entries = (
+                        await _fetch_github_entries(client, api_url, owner, repo_name, headers, sub_name, clean_branch)
+                        if prov == "github"
+                        else await _fetch_gitlab_entries(client, api_url, clean_slug, headers, sub_name, clean_branch)
+                    )
+                    sub_dl, sub_mk, _ = _classify_entries(sub_entries)
+                    if sub_dl:
+                        to_download, to_mark = sub_dl, sub_mk
+                        detected_subdir = sub_name
+
+        # Cap parallel downloads to 8 small manifest files
+        to_download = to_download[:8]
+
+        async def _download_one(entry: Dict[str, Any]) -> Tuple[str, str]:
+            fpath = str(entry.get("path") or entry.get("name") or "")
+            ename = str(entry.get("name") or "")
+            if not fpath or not ename:
+                return ename, ""
+            if prov == "github":
+                txt = await _fetch_github_file_text(client, api_url, owner, repo_name, headers, fpath, clean_branch)
+            else:
+                txt = await _fetch_gitlab_file_text(client, api_url, clean_slug, headers, fpath, clean_branch)
+            return ename, txt
+
+        fetched_pairs = list(await asyncio.gather(*[_download_one(e) for e in to_download]))
+
+    tmp_dir = tempfile.mkdtemp(prefix="cp_repo_inspect_")
+    try:
+        for ename, txt in fetched_pairs:
+            if ename:
+                with open(os.path.join(tmp_dir, ename), "w", encoding="utf-8") as fp:
+                    fp.write(txt)
+        for mk in to_mark:
+            mname = str(mk.get("name") or "")
+            if mname and not os.path.exists(os.path.join(tmp_dir, mname)):
+                with open(os.path.join(tmp_dir, mname), "w", encoding="utf-8") as fp:
+                    fp.write("")
+
+        # Preserve directory hints like public/ or webroot/ when present
+        root_lower = {n.lower() for n in root_names}
+        fw_info = detect_project_framework(tmp_dir)
+        icon = resolve_framework_icon(fw_info, runtime=fw_info.get("runtime", ""))
+        rt = str(fw_info.get("runtime") or "Static site")
+        has_dockerfile = "dockerfile" in root_lower or "docker-compose.yml" in root_lower or "docker-compose.yaml" in root_lower
+
+        return {
+            "detected": True,
+            "framework": str(fw_info.get("framework") or "static"),
+            "framework_name": str(fw_info.get("display_name") or rt),
+            "framework_icon": icon,
+            "runtime": rt,
+            "package_manager": str(fw_info.get("package_manager") or ""),
+            "output_directory": str(fw_info.get("output_directory") or "./"),
+            "is_static_spa": bool(fw_info.get("is_static_spa")),
+            "has_dockerfile": has_dockerfile,
+            "suggested_port": _suggested_port_for_runtime(rt, fw_info),
+            "root_directory": detected_subdir,
+            "root_files": sorted(root_names)[:40],
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 async def list_provider_repos(conn: GitConnection, search: str = "") -> List[Dict[str, Any]]:
@@ -226,16 +605,17 @@ async def list_provider_repos(conn: GitConnection, search: str = "") -> List[Dic
         clone_url = str(item.get("clone_url") or item.get("http_url_to_repo") or "")
         html_url = str(item.get("html_url") or item.get("web_url") or "")
         lang = item.get("language") or None
+        repo_short = str(item.get("name") or full_name.split("/")[-1])
         repos.append({
             "id": str(item.get("id") or full_name),
             "full_name": full_name,
-            "name": str(item.get("name") or full_name.split("/")[-1]),
+            "name": repo_short,
             "clone_url": clone_url,
             "html_url": html_url,
             "default_branch": str(item.get("default_branch") or "main"),
             "private": is_private,
             "language": lang,
-            "suggested_runtime": map_language_to_runtime(lang),
+            "suggested_runtime": map_language_to_runtime(lang, repo_name=repo_short, description=desc),
             "description": desc,
             "updated_at": str(item.get("updated_at") or item.get("last_activity_at") or ""),
         })
@@ -244,7 +624,7 @@ async def list_provider_repos(conn: GitConnection, search: str = "") -> List[Dic
 
 async def list_repo_branches(conn: GitConnection, repo_slug: str) -> List[Dict[str, Any]]:
     prov = normalize_provider(conn.provider)
-    clean_slug = (repo_slug or "").strip().rstrip(".git")
+    clean_slug = _strip_git_suffix(repo_slug)
     if not clean_slug:
         raise HTTPException(status_code=400, detail="Repository slug or ID is required.")
 

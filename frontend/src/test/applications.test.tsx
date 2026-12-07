@@ -40,8 +40,20 @@ describe("Applications previews", () => {
   it("lists All-OS badge and expanded cross-platform applications", () => {
     render(<ApplicationsWorkspace />);
     expect(screen.getByText(/All OS: Linux · macOS · Windows/i)).toBeInTheDocument();
-    expect(screen.getByText("52 applications")).toBeInTheDocument();
-    for (const name of [".NET SDK (C#)", "Flutter SDK", "Caddy", "Grafana", "Portainer", "n8n"]) {
+    expect(screen.getByText("57 applications")).toBeInTheDocument();
+    for (const name of [
+      ".NET SDK (C#)",
+      "Flutter SDK",
+      "Kotlin",
+      "Dart SDK",
+      "Elixir",
+      "Swift",
+      "C++ (CMake)",
+      "Caddy",
+      "Grafana",
+      "Portainer",
+      "n8n",
+    ]) {
       expect(screen.getByText(name)).toBeInTheDocument();
     }
     fireEvent.change(screen.getByLabelText("Application category"), { target: { value: "Monitoring" } });

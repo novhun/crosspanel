@@ -63,6 +63,7 @@ import type {
   GitBranchItem,
   GitConnectionItem,
   GitProvidersResponse,
+  GitRepoInspectionResult,
   GitRepoItem,
   InstalledRuntimeItem,
   PortCheckResult,
@@ -74,7 +75,7 @@ export const Route = createFileRoute("/deployments")({
   head: () =>
     meta(
       "Deployments",
-      "Deploy projects from GitHub, GitLab, ZIP upload, or webhook with Node.js, Python, PHP, Go, C# .NET Core, Java, Ruby, Flutter Web, static sites, and Docker."
+      "Deploy projects from GitHub, GitLab, ZIP upload, or webhook with Node.js, Python, C# (.NET), Java, Kotlin, PHP, Go, Rust, Ruby, Dart, Flutter Web, Elixir, Swift, C++, static sites, and Docker."
     ),
   component: Page,
 });
@@ -123,24 +124,45 @@ function runtimeFrameworkLogos(runtimeName: string): { key: string; label: strin
       { key: "angular", label: "Angular / AngularJS" },
       { key: "react", label: "React" },
       { key: "vue", label: "Vue.js" },
-      { key: "vite", label: "Vite" },
       { key: "svelte", label: "SvelteKit" },
+      { key: "solidjs", label: "SolidJS" },
+      { key: "remix", label: "Remix / React Router" },
       { key: "astro", label: "Astro" },
       { key: "nestjs", label: "NestJS" },
+      { key: "fastify", label: "Fastify" },
+      { key: "hono", label: "Hono" },
+      { key: "adonisjs", label: "AdonisJS" },
       { key: "express", label: "Express" },
     ];
   }
   if (r.includes("python")) {
     return [
-      { key: "fastapi", label: "FastAPI" },
       { key: "django", label: "Django" },
+      { key: "fastapi", label: "FastAPI" },
       { key: "flask", label: "Flask" },
+      { key: "streamlit", label: "Streamlit" },
+      { key: "gradio", label: "Gradio" },
+      { key: "dash", label: "Dash" },
+      { key: "reflex", label: "Reflex" },
+      { key: "sanic", label: "Sanic" },
     ];
   }
   if (r.includes("php")) {
     return [
       { key: "laravel", label: "Laravel" },
+      { key: "symfony", label: "Symfony" },
       { key: "wordpress", label: "WordPress" },
+      { key: "codeigniter", label: "CodeIgniter" },
+      { key: "cakephp", label: "CakePHP" },
+      { key: "yii", label: "Yii" },
+    ];
+  }
+  if (r.includes("kotlin")) {
+    return [
+      { key: "ktor", label: "Ktor" },
+      { key: "spring", label: "Spring Boot" },
+      { key: "micronaut", label: "Micronaut" },
+      { key: "gradle", label: "Gradle" },
     ];
   }
   if (r.includes("java") || r.includes("spring")) {
@@ -148,7 +170,11 @@ function runtimeFrameworkLogos(runtimeName: string): { key: string; label: strin
       { key: "spring", label: "Spring Boot" },
       { key: "quarkus", label: "Quarkus" },
       { key: "micronaut", label: "Micronaut" },
-      { key: "ktor", label: "Ktor" },
+      { key: "vertx", label: "Vert.x" },
+      { key: "vaadin", label: "Vaadin" },
+      { key: "play", label: "Play Framework" },
+      { key: "grails", label: "Grails" },
+      { key: "jhipster", label: "JHipster" },
       { key: "maven", label: "Maven" },
       { key: "gradle", label: "Gradle" },
     ];
@@ -157,6 +183,23 @@ function runtimeFrameworkLogos(runtimeName: string): { key: string; label: strin
     return [
       { key: "dotnet", label: "ASP.NET Core" },
       { key: "blazor", label: "Blazor" },
+      { key: "cs", label: "C# Minimal APIs / MVC" },
+    ];
+  }
+  if (r === "go" || r.includes("golang")) {
+    return [
+      { key: "go", label: "Go (Fiber / Echo / Chi)" },
+      { key: "gin", label: "Gin" },
+      { key: "htmx", label: "HTMX + Templ" },
+    ];
+  }
+  if (r.includes("rust")) {
+    return [
+      { key: "rust", label: "Axum / Warp / Poem / Loco" },
+      { key: "actix", label: "Actix Web" },
+      { key: "rocket", label: "Rocket" },
+      { key: "leptos", label: "Leptos" },
+      { key: "yew", label: "Yew" },
     ];
   }
   if (r.includes("flutter")) {
@@ -165,8 +208,34 @@ function runtimeFrameworkLogos(runtimeName: string): { key: string; label: strin
       { key: "dart", label: "Dart" },
     ];
   }
+  if (r.includes("dart")) {
+    return [
+      { key: "dart", label: "Dart Frog / Shelf / Serverpod / Jaspr" },
+    ];
+  }
   if (r.includes("ruby")) {
-    return [{ key: "rails", label: "Ruby on Rails" }];
+    return [
+      { key: "rails", label: "Ruby on Rails" },
+      { key: "ruby", label: "Sinatra / Hanami / Grape / Roda" },
+    ];
+  }
+  if (r.includes("elixir") || r.includes("phoenix")) {
+    return [
+      { key: "phoenix", label: "Phoenix & LiveView" },
+      { key: "elixir", label: "Elixir / Plug / Absinthe" },
+    ];
+  }
+  if (r.includes("swift") || r.includes("vapor")) {
+    return [
+      { key: "swift", label: "Vapor / Hummingbird / Kitura / Ignite" },
+    ];
+  }
+  if (r.includes("c++") || r.includes("cpp")) {
+    return [
+      { key: "cpp", label: "Drogon / Crow / Oat++ / Wt" },
+      { key: "cmake", label: "CMake" },
+      { key: "qt", label: "Qt" },
+    ];
   }
   if (r.includes("static")) {
     return [
@@ -186,8 +255,13 @@ function runtimeSkillKey(runtime: string): string {
   if (r.includes("python")) return "python";
   if (r.includes("php")) return "php";
   if (r.includes("c#") || r.includes(".net") || r.includes("dotnet")) return "dotnet";
-  if (r.includes("flutter") || r.includes("dart")) return "flutter";
-  if (r.includes("go")) return "go";
+  if (r.includes("flutter")) return "flutter";
+  if (r.includes("dart")) return "dart";
+  if (r.includes("kotlin")) return "kotlin";
+  if (r.includes("elixir") || r.includes("phoenix")) return "elixir";
+  if (r.includes("swift") || r.includes("vapor")) return "swift";
+  if (r.includes("c++") || r.includes("cpp")) return "cpp";
+  if (r === "go" || r.includes("golang")) return "go";
   if (r.includes("docker")) return "docker";
   if (r.includes("static")) return "html";
   if (r.includes("ruby")) return "ruby";
@@ -205,10 +279,19 @@ function projectFrameworkSkillKey(project: DeployProject): string {
   if (hint.includes("micronaut")) return "micronaut";
   if (hint.includes("ktor")) return "ktor";
   if (hint.includes("vert.x") || hint.includes("vertx")) return "vertx";
+  if (hint.includes("vaadin")) return "vaadin";
+  if (hint.includes("grails")) return "grails";
+  if (hint.includes("jhipster")) return "jhipster";
+  if (hint.includes("play")) return "play";
   if (hint.includes("next")) return "nextjs";
   if (hint.includes("nuxt")) return "nuxtjs";
   if (hint.includes("astro")) return "astro";
   if (hint.includes("svelte")) return "svelte";
+  if (hint.includes("solid")) return "solidjs";
+  if (hint.includes("remix")) return "remix";
+  if (hint.includes("adonis")) return "adonisjs";
+  if (hint.includes("koa")) return "koa";
+  if (hint.includes("sails")) return "sails";
   if (hint.includes("vite")) return "vite";
   if (hint.includes("react")) return "react";
   if (hint.includes("vue")) return "vue";
@@ -218,13 +301,33 @@ function projectFrameworkSkillKey(project: DeployProject): string {
   if (hint.includes("hono")) return "hono";
   if (hint.includes("express")) return "express";
   if (hint.includes("laravel")) return "laravel";
+  if (hint.includes("symfony")) return "symfony";
+  if (hint.includes("codeigniter")) return "codeigniter";
+  if (hint.includes("cakephp")) return "cakephp";
+  if (hint.includes("yii")) return "yii";
   if (hint.includes("wordpress")) return "wordpress";
   if (hint.includes("fastapi")) return "fastapi";
   if (hint.includes("django")) return "django";
   if (hint.includes("flask")) return "flask";
+  if (hint.includes("streamlit")) return "streamlit";
+  if (hint.includes("gradio")) return "gradio";
+  if (hint.includes("dash")) return "dash";
+  if (hint.includes("reflex")) return "reflex";
+  if (hint.includes("sanic")) return "sanic";
   if (hint.includes("flutter")) return "flutter";
+  if (hint.includes("dart")) return "dart";
   if (hint.includes("blazor")) return "blazor";
   if (hint.includes("rails")) return "rails";
+  if (hint.includes("actix")) return "actix";
+  if (hint.includes("rocket")) return "rocket";
+  if (hint.includes("leptos")) return "leptos";
+  if (hint.includes("yew")) return "yew";
+  if (hint.includes("gin")) return "gin";
+  if (hint.includes("phoenix")) return "phoenix";
+  if (hint.includes("elixir")) return "elixir";
+  if (hint.includes("vapor") || hint.includes("swift") || hint.includes("hummingbird")) return "swift";
+  if (hint.includes("kotlin") || hint.includes("http4k") || hint.includes("kobweb")) return "kotlin";
+  if (hint.includes("c++") || hint.includes("cpp") || hint.includes("drogon") || hint.includes("crow")) return "cpp";
   if (explicit) return explicit;
   return runtimeSkillKey(project.runtime);
 }
@@ -998,10 +1101,13 @@ function NewDeploymentTab({
   const [buildCommand, setBuildCommand] = useState("");
   const [startCommand, setStartCommand] = useState("");
   const [outputDirectory, setOutputDirectory] = useState("./");
+  const [rootDirectory, setRootDirectory] = useState("./");
   const [envText, setEnvText] = useState("");
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [portCheck, setPortCheck] = useState<PortCheckResult | null>(null);
+  const [inspectingRepo, setInspectingRepo] = useState(false);
+  const [detectedRepo, setDetectedRepo] = useState<GitRepoInspectionResult | null>(null);
 
   useEffect(() => {
     if (isTestMode) return;
@@ -1088,12 +1194,52 @@ function NewDeploymentTab({
     (c) => c.id === selectedConnId
   );
 
+  async function inspectSelectedRepo(repoTarget: string, targetBranch: string, connId?: number | null) {
+    if (isTestMode || !repoTarget.trim()) return;
+    setInspectingRepo(true);
+    try {
+      const info = connId
+        ? await deployApi.inspectGitRepo(connId, repoTarget.trim(), targetBranch.trim())
+        : await deployApi.inspectRepoUrl(repoTarget.trim(), targetBranch.trim(), selectedConnId);
+      setDetectedRepo(info);
+      if (info.root_directory && info.root_directory !== "./") {
+        setRootDirectory(info.root_directory);
+      } else {
+        setRootDirectory("./");
+      }
+      if (info.output_directory) {
+        setOutputDirectory(info.output_directory);
+      }
+      if (engineMode === "native" && info.runtime) {
+        const matched = availableRuntimes.find((r) => r.name === info.runtime);
+        if (matched) {
+          setRuntime(matched.name);
+          setVersion(matched.versions[0] ?? "latest");
+          if (/c#|\.net|dotnet/i.test(matched.name) && (port === "3000" || port === "8080")) {
+            setPort("5001");
+          } else if (/elixir|phoenix/i.test(matched.name) && (port === "3000" || port === "8080")) {
+            setPort("4000");
+          } else if (/flutter|java|kotlin|rust|dart|swift|c\+\+|go/i.test(matched.name) && port === "3000") {
+            setPort("8080");
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: keep existing suggested runtime
+    } finally {
+      setInspectingRepo(false);
+    }
+  }
+
   async function pickRepository(item: GitRepoItem) {
     if (!activeConn) return;
     setSelectedRepoSlug(item.full_name);
     setProvider(activeConn.provider === "gitlab" ? "GitLab" : "GitHub");
     setRepo(item.clone_url || item.full_name);
-    setBranch(item.default_branch || "main");
+    const defaultBr = item.default_branch || "main";
+    setBranch(defaultBr);
+    setDetectedRepo(null);
+    setRootDirectory("./");
 
     const sanitizedName = item.name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-|-$/g, "");
     if (!nameDirty && sanitizedName) {
@@ -1110,23 +1256,24 @@ function NewDeploymentTab({
         if (matched.output_directory) setOutputDirectory(matched.output_directory);
         if (/flutter/i.test(matched.name) && port === "3000") setPort("8080");
         else if (/c#|\.net|dotnet/i.test(matched.name) && port === "3000") setPort("5000");
-      } else if (!isTestMode && hostRuntimes) {
-        toast.info(
-          `${item.suggested_runtime} is not installed on this host. Install it in Applications or deploy as Static site.`
-        );
       }
     }
 
     if (!isTestMode) {
       setBranchesLoading(true);
-      try {
-        const branchList = await deployApi.getGitBranches(activeConn.id, item.full_name);
-        setBranches(Array.isArray(branchList) ? branchList : []);
-      } catch {
-        setBranches([]);
-      } finally {
-        setBranchesLoading(false);
-      }
+      await Promise.all([
+        (async () => {
+          try {
+            const branchList = await deployApi.getGitBranches(activeConn.id, item.full_name);
+            setBranches(Array.isArray(branchList) ? branchList : []);
+          } catch {
+            setBranches([]);
+          } finally {
+            setBranchesLoading(false);
+          }
+        })(),
+        inspectSelectedRepo(item.full_name, defaultBr, activeConn.id),
+      ]);
     }
   }
 
@@ -1196,6 +1343,7 @@ function NewDeploymentTab({
         ...(buildCommand.trim() ? { build_command: buildCommand.trim() } : {}),
         ...(startCommand.trim() ? { start_command: startCommand.trim() } : {}),
         ...(outputDirectory.trim() ? { output_directory: outputDirectory.trim() } : {}),
+        ...(rootDirectory.trim() && rootDirectory.trim() !== "./" ? { root_directory: rootDirectory.trim() } : {}),
         ...(envText.trim() ? { env_text: envText.trim() } : {}),
       });
       if (res.building && res.task_id) {
@@ -1536,15 +1684,35 @@ function NewDeploymentTab({
                 </select>
               </label>
               <label className="block space-y-1.5 text-sm">
-                <span className="text-muted-foreground">
-                  Repository {method === "Webhook" ? "(optional for webhook-triggered push)" : ""}
+                <span className="flex items-center justify-between text-muted-foreground">
+                  <span>Repository {method === "Webhook" ? "(optional for webhook-triggered push)" : ""}</span>
+                  {!isTestMode && repo.trim() && (
+                    <button
+                      type="button"
+                      disabled={inspectingRepo}
+                      onClick={() => inspectSelectedRepo(repo.trim(), branch.trim(), selectedConnId)}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan hover:underline disabled:opacity-50"
+                    >
+                      {inspectingRepo ? <Loader2 className="h-3 w-3 animate-spin" /> : <Search className="h-3 w-3" />}
+                      Detect framework
+                    </button>
+                  )}
                 </span>
                 <input
                   required={method === "Git push"}
                   className={inputCls}
                   placeholder="owner/repository or https://..."
                   value={repo}
-                  onChange={(e) => setRepo(e.target.value)}
+                  onChange={(e) => {
+                    setRepo(e.target.value);
+                    setDetectedRepo(null);
+                  }}
+                  onBlur={() => {
+                    const val = repo.trim();
+                    if (!isTestMode && val && !detectedRepo && (val.includes("/") || val.includes("://"))) {
+                      inspectSelectedRepo(val, branch.trim(), selectedConnId);
+                    }
+                  }}
                 />
               </label>
               <label className="block space-y-1.5 text-sm">
@@ -1556,7 +1724,13 @@ function NewDeploymentTab({
                   <select
                     className={`${inputCls} font-mono`}
                     value={branch}
-                    onChange={(e) => setBranch(e.target.value)}
+                    onChange={(e) => {
+                      const nextBranch = e.target.value;
+                      setBranch(nextBranch);
+                      if (selectedRepoSlug || repo.trim()) {
+                        inspectSelectedRepo(selectedRepoSlug || repo.trim(), nextBranch, selectedConnId);
+                      }
+                    }}
                   >
                     {branches.map((b) => (
                       <option key={b.name} value={b.name}>
@@ -1576,6 +1750,49 @@ function NewDeploymentTab({
             </>
           )}
 
+          {(inspectingRepo || detectedRepo) && (
+            <div className="sm:col-span-2 rounded-xl border border-cyan/30 bg-cyan/5 px-3.5 py-2.5 text-xs">
+              {inspectingRepo ? (
+                <div className="flex items-center gap-2 text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin text-cyan" />
+                  Inspecting repository manifests to detect framework & runtime...
+                </div>
+              ) : detectedRepo ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <SkillIcon
+                      name={detectedRepo.framework_icon || runtimeSkillKey(detectedRepo.runtime)}
+                      size={26}
+                    />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                        <span>Detected: {detectedRepo.framework_name}</span>
+                        <Pill tone="primary">{detectedRepo.runtime}</Pill>
+                        {detectedRepo.package_manager && (
+                          <Pill tone="muted">{detectedRepo.package_manager}</Pill>
+                        )}
+                        {detectedRepo.has_dockerfile && <Pill tone="success">Dockerfile</Pill>}
+                        {detectedRepo.root_directory && detectedRepo.root_directory !== "./" && (
+                          <Pill tone="muted">root: {detectedRepo.root_directory}</Pill>
+                        )}
+                      </div>
+                      {engineMode === "native" &&
+                        !availableRuntimes.some((r) => r.name === detectedRepo.runtime) && (
+                          <p className="mt-0.5 text-[11px] text-warning">
+                            {detectedRepo.runtime} is not installed on this host yet — install it in{" "}
+                            <Link to="/applications" className="underline">
+                              Applications
+                            </Link>{" "}
+                            or switch to Docker Container.
+                          </p>
+                        )}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+
           <label className="block space-y-1.5 text-sm">
             <span className="text-muted-foreground">Runtime (installed on host)</span>
             <select
@@ -1592,7 +1809,9 @@ function NewDeploymentTab({
                 }
                 if (/c#|\.net|dotnet/i.test(nextRuntime) && (port === "3000" || port === "8080")) {
                   setPort("5001");
-                } else if (/flutter|static/i.test(nextRuntime) && port === "3000") {
+                } else if (/elixir|phoenix/i.test(nextRuntime) && (port === "3000" || port === "8080")) {
+                  setPort("4000");
+                } else if (/flutter|static|java|kotlin|rust|dart|swift|c\+\+|go/i.test(nextRuntime) && port === "3000") {
                   setPort("8080");
                 }
               }}
@@ -1626,14 +1845,22 @@ function NewDeploymentTab({
             <input
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
-                /flutter|dart/i.test(runtime)
+                /flutter/i.test(runtime)
                   ? "Auto: flutter pub get"
+                  : /^dart/i.test(runtime)
+                  ? "Auto: dart pub get"
                   : /python/i.test(runtime)
                   ? "Auto: .venv + pip install -r requirements.txt"
                   : /php/i.test(runtime)
-                  ? "Auto: composer install (Laravel / PHP)"
+                  ? "Auto: composer install (Laravel / Symfony / PHP)"
                   : /c#|\.net|dotnet/i.test(runtime)
                   ? "Auto: dotnet restore"
+                  : /ruby/i.test(runtime)
+                  ? "Auto: bundle install"
+                  : /elixir/i.test(runtime)
+                  ? "Auto: mix deps.get"
+                  : /go/i.test(runtime)
+                  ? "Auto: go mod download"
                   : "Auto: npm / pnpm / yarn / bun install"
               }
               value={installCommand}
@@ -1645,15 +1872,23 @@ function NewDeploymentTab({
             <input
               className={cn(inputCls, "font-mono text-xs")}
               placeholder={
-                /flutter|dart/i.test(runtime)
+                /flutter/i.test(runtime)
                   ? "Auto: flutter build web --release"
                   : /python/i.test(runtime)
                   ? "Auto: Django migrate & collectstatic (if manage.py)"
                   : /php/i.test(runtime)
-                  ? "Auto: Laravel key:generate, migrate & Vite build"
+                  ? "Auto: Laravel / Symfony build"
                   : /c#|\.net|dotnet/i.test(runtime)
                   ? "Auto: dotnet publish -c Release -o ./out"
-                  : "Auto: Next.js / Nuxt / React / Vite build"
+                  : /java|kotlin/i.test(runtime)
+                  ? "Auto: Maven / Gradle package"
+                  : /rust/i.test(runtime)
+                  ? "Auto: cargo build --release"
+                  : /swift/i.test(runtime)
+                  ? "Auto: swift build -c release"
+                  : /c\+\+|cpp/i.test(runtime)
+                  ? "Auto: cmake -S . -B build && cmake --build build"
+                  : "Auto: Angular / Next.js / Nuxt / React / Vite build"
               }
               value={buildCommand}
               onChange={(e) => setBuildCommand(e.target.value)}

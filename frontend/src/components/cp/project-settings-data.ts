@@ -12,17 +12,67 @@ export type ProjectSettings = {
 export function defaultProjectSettings(project: DeployProject): ProjectSettings {
   const node = project.runtime === "Node.js";
   const python = project.runtime === "Python";
+  const php = project.runtime === "PHP";
+  const go = project.runtime === "Go";
+  const rust = project.runtime === "Rust";
+  const ruby = project.runtime === "Ruby";
   const dotnet = /c#|\.net|dotnet/i.test(project.runtime);
-  const flutter = /flutter|dart/i.test(project.runtime);
-  const java = /java|spring/i.test(project.runtime);
+  const flutter = /flutter/i.test(project.runtime);
+  const dart = /^dart/i.test(project.runtime);
+  const java = /java|spring|kotlin/i.test(project.runtime);
+  const elixir = /elixir|phoenix/i.test(project.runtime);
+  const swift = /swift|vapor/i.test(project.runtime);
+  const cpp = /c\+\+|cpp|cmake/i.test(project.runtime);
   return {
     name: project.name, domain: project.domain, repo: project.repo, branch: project.branch,
     runtime: project.runtime, version: project.version, rootDirectory: "./",
-    installCommand: node ? "npm ci" : python ? "pip install -r requirements.txt" : project.runtime === "PHP" ? "composer install" : dotnet ? "dotnet restore" : flutter ? "flutter pub get" : "",
-    buildCommand: node ? "npm run build" : dotnet ? "dotnet publish -c Release -o ./out" : flutter ? "flutter build web --release" : project.runtime === "Docker" ? "docker build -t app ." : "",
+    installCommand: node
+      ? "npm ci"
+      : python
+      ? "pip install -r requirements.txt"
+      : php
+      ? "composer install"
+      : dotnet
+      ? "dotnet restore"
+      : flutter
+      ? "flutter pub get"
+      : dart
+      ? "dart pub get"
+      : ruby
+      ? "bundle install"
+      : elixir
+      ? "mix deps.get"
+      : go
+      ? "go mod download"
+      : "",
+    buildCommand: node
+      ? "npm run build"
+      : dotnet
+      ? "dotnet publish -c Release -o ./out"
+      : flutter
+      ? "flutter build web --release"
+      : rust
+      ? "cargo build --release"
+      : swift
+      ? "swift build -c release"
+      : cpp
+      ? "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build"
+      : project.runtime === "Docker"
+      ? "docker build -t app ."
+      : "",
     startCommand: node ? "npm start" : python ? "gunicorn app:app" : "",
     outputDirectory: node ? "dist" : dotnet ? "./out" : flutter ? "build/web" : "./", autoDeploy: project.method === "Git push",
-    https: true, redirectHttps: true, port: python ? "8000" : dotnet ? "5000" : flutter || java ? "8080" : "3000", cpu: "1", memory: "1024",
+    https: true, redirectHttps: true,
+    port: python
+      ? "8000"
+      : dotnet
+      ? "5000"
+      : elixir
+      ? "4000"
+      : flutter || java || go || rust || dart || swift || cpp
+      ? "8080"
+      : "3000",
+    cpu: "1", memory: "1024",
     instances: "1", healthPath: "/", restart: "On failure",
     variables: [{ id: "sample-mode", name: "APP_MODE", value: "demo", environment: "Production" }],
   };

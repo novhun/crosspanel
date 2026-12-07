@@ -41,6 +41,7 @@ from app.services.git_provider_service import (
     build_oauth_start_url,
     complete_oauth_callback,
     get_oauth_config,
+    inspect_repo_stack,
     list_provider_repos,
     list_repo_branches,
     render_oauth_callback_html,
@@ -62,12 +63,16 @@ from app.services.framework_detector import (
     detect_node_package_manager,
     detect_project_framework,
     find_angular_output_dir,
+    find_cpp_binary,
     find_django_wsgi_module,
     find_fastapi_target,
     find_flask_target,
+    find_go_entry_package,
     find_host_python,
     find_java_project,
     find_java_runnable_artifact,
+    find_rust_binary,
+    find_swift_binary,
     generate_framework_dockerfile,
     get_venv_bins,
     merge_laravel_env,
@@ -231,6 +236,11 @@ APP_CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
     "Flutter SDK": {"slug": "flutter", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "flutter", "docker_template": "flutter", "default_port": 8080},
     "Python": {"slug": "python", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "python", "docker_template": "python", "default_port": 8000},
     "Java (OpenJDK)": {"slug": "java", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "java", "docker_template": "java", "default_port": 8080},
+    "Kotlin": {"slug": "kotlin", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "kotlin", "docker_template": "java", "default_port": 8080},
+    "Dart SDK": {"slug": "dart", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "dart", "docker_template": None, "default_port": 8080},
+    "Elixir": {"slug": "elixir", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "elixir", "docker_template": None, "default_port": 4000},
+    "Swift": {"slug": "swift", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "swift", "docker_template": None, "default_port": 8080},
+    "C++ (CMake)": {"slug": "cpp", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "cpp", "docker_template": None, "default_port": 8080},
     "Ruby": {"slug": "ruby", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "ruby", "docker_template": "ruby", "default_port": 3000},
     "Bun": {"slug": "bun", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "bun", "docker_template": "bun", "default_port": 3000},
     "Deno": {"slug": "deno", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "deno", "docker_template": "deno", "default_port": 8000},
@@ -305,12 +315,42 @@ def _is_dotnet_runtime(runtime: Optional[str]) -> bool:
 
 def _is_flutter_runtime(runtime: Optional[str]) -> bool:
     rt = (runtime or "").lower()
-    return any(k in rt for k in ("flutter", "dart"))
+    return "flutter" in rt
 
 
 def _is_java_runtime(runtime: Optional[str]) -> bool:
     rt = (runtime or "").lower()
     return any(k in rt for k in ("java", "spring", "quarkus", "micronaut", "jvm", "kotlin"))
+
+
+def _is_kotlin_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("kotlin", "ktor", "kobweb", "http4k"))
+
+
+def _is_rust_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("rust", "cargo", "actix", "axum", "rocket", "leptos", "dioxus"))
+
+
+def _is_dart_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return "dart" in rt and "flutter" not in rt
+
+
+def _is_elixir_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("elixir", "phoenix", "liveview"))
+
+
+def _is_swift_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("swift", "vapor", "hummingbird"))
+
+
+def _is_cpp_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("c++", "cpp", "cmake", "drogon", "crow", "oatpp"))
 
 
 def _find_java_binary(preferred_version: Optional[str] = None) -> Optional[str]:
@@ -579,8 +619,17 @@ def _build_runtime_env(env_map: Dict[str, str], work_dir: Optional[str] = None) 
         ["go", "go.exe"],
         ["dotnet", "dotnet.exe"],
         ["flutter", "flutter.bat", "flutter.exe"],
+        ["dart", "dart.exe"],
         ["mvn", "mvn.cmd"],
         ["gradle", "gradle.bat"],
+        ["kotlinc", "kotlinc.bat"],
+        ["cargo", "cargo.exe"],
+        ["ruby", "ruby.exe"],
+        ["bundle", "bundle.bat"],
+        ["elixir", "elixir.bat"],
+        ["mix", "mix.bat"],
+        ["swift", "swift.exe"],
+        ["cmake", "cmake.exe"],
     ):
         hit = PackageManagerService.find_binary(bins)
         if hit:
@@ -660,12 +709,26 @@ def _infer_runtime(template_name: str, mode: str, explicit_runtime: Optional[str
         return "PHP"
     if low in ("golang", "go"):
         return "Go"
+    if low in ("rust", "cargo", "actix", "axum", "rocket"):
+        return "Rust"
     if low in ("dotnet", ".net", ".net core", "c#", "csharp", "c# (.net)", "aspnet", "asp.net"):
         return "C# (.NET)"
-    if low in ("flutter", "flutter web", "flutter-web", "dart"):
+    if low in ("flutter", "flutter web", "flutter-web"):
         return "Flutter Web"
-    if low in ("java", "spring", "spring-boot", "springboot", "quarkus", "micronaut", "jvm", "kotlin"):
+    if low in ("dart", "dart-sdk", "dart_frog", "serverpod"):
+        return "Dart"
+    if low in ("kotlin", "ktor", "http4k", "kobweb"):
+        return "Kotlin"
+    if low in ("java", "spring", "spring-boot", "springboot", "quarkus", "micronaut", "jvm"):
         return "Java"
+    if low in ("ruby", "rails", "sinatra", "hanami"):
+        return "Ruby"
+    if low in ("elixir", "phoenix", "liveview"):
+        return "Elixir"
+    if low in ("swift", "vapor", "hummingbird"):
+        return "Swift"
+    if low in ("cpp", "c++", "cmake", "drogon", "crow", "oatpp"):
+        return "C++"
     if low in ("nginx", "static", "static site"):
         return "Static site"
     return "Node.js"
@@ -681,14 +744,24 @@ def _default_commands_for_runtime(runtime: str, port: int, output_dir: str = "./
         return {"install": "composer install", "build": "", "start": f"php -S 0.0.0.0:{port}"}
     if rt == "go":
         return {"install": "go mod download", "build": "go build -o app .", "start": "./app"}
+    if rt == "rust":
+        return {"install": "", "build": "cargo build --release", "start": ""}
     if _is_dotnet_runtime(rt):
         return {"install": "dotnet restore", "build": "dotnet publish -c Release -o ./out", "start": ""}
     if _is_flutter_runtime(rt):
         return {"install": "flutter pub get", "build": "flutter build web --release", "start": ""}
+    if rt == "dart":
+        return {"install": "dart pub get", "build": "", "start": ""}
     if _is_java_runtime(rt):
         return {"install": "", "build": "", "start": ""}
     if rt == "ruby":
-        return {"install": "bundle install", "build": "", "start": f"bundle exec rackup -o 0.0.0.0 -p {port}"}
+        return {"install": "bundle install", "build": "", "start": ""}
+    if rt == "elixir":
+        return {"install": "mix deps.get", "build": "mix compile", "start": "mix phx.server"}
+    if rt == "swift":
+        return {"install": "", "build": "swift build -c release", "start": ""}
+    if rt in ("c++", "cpp"):
+        return {"install": "", "build": "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build", "start": ""}
     if rt == "static site":
         serve_dir = output_dir.strip() or "."
         return {"install": "", "build": "", "start": f"python3 -m http.server {port} --directory {serve_dir}"}
@@ -1001,13 +1074,20 @@ def _infer_start_command(
         if pm_bin and "start" in scripts:
             return node_run_command(pm_name, pm_bin, "start")
 
-    # 4. React (Vite / CRA), Vue, SvelteKit, Astro
+    # 4. React (Vite / CRA / Remix / SolidJS), Vue, SvelteKit, Astro
     if fw in ("react", "vue", "svelte", "astro"):
         node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
         if fw == "svelte" and os.path.isfile(os.path.join(work_dir, "build", "index.js")):
             return f'"{node_bin}" "{os.path.join(work_dir, "build", "index.js")}"'
         if fw == "astro" and os.path.isfile(os.path.join(work_dir, "dist", "server", "entry.mjs")):
             return f'"{node_bin}" "{os.path.join(work_dir, "dist", "server", "entry.mjs")}"'
+        if os.path.isfile(os.path.join(work_dir, ".output", "server", "index.mjs")):
+            return f'"{node_bin}" "{os.path.join(work_dir, ".output", "server", "index.mjs")}"'
+        if os.path.isfile(os.path.join(work_dir, "build", "server", "index.js")):
+            for srv_bin in ("react-router-serve", "remix-serve"):
+                local_srv = os.path.join(work_dir, "node_modules", ".bin", f"{srv_bin}.cmd" if os.name == "nt" else srv_bin)
+                if os.path.isfile(local_srv):
+                    return f'"{local_srv}" "{os.path.join(work_dir, "build", "server", "index.js")}"'
         if info.get("is_static_spa"):
             out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir not in ("./", ".") else ""
             for cand in (
@@ -1083,6 +1163,23 @@ def _infer_start_command(
         mod_only = target.split(":", 1)[0]
         return f'"{py_bin}" -m flask --app {mod_only} run --host 0.0.0.0 --port {port}'
 
+    # 8b. Python web frameworks (Streamlit, Gradio, Dash, Reflex, NiceGUI, Flet, Litestar, Sanic, Tornado, Pyramid, Bottle)
+    if fw == "python" and info.get("sub_framework"):
+        _, venv_py, _, _ = get_venv_bins(work_dir)
+        py_bin = venv_py if os.path.isfile(venv_py) else find_host_python()
+        sub = str(info.get("sub_framework") or "")
+        entry = str(info.get("entry_target") or "app.py")
+        if sub == "streamlit":
+            return f'"{py_bin}" -m streamlit run "{entry}" --server.port={port} --server.address=0.0.0.0 --server.headless=true'
+        if sub == "litestar":
+            return f'"{py_bin}" -m uvicorn {entry} --host 0.0.0.0 --port {port}'
+        if sub == "sanic":
+            return f'"{py_bin}" -m sanic {entry} --host=0.0.0.0 --port={port}'
+        if sub == "reflex":
+            return f'"{py_bin}" -m reflex run --env prod --frontend-port {port} --backend-host 0.0.0.0'
+        if os.path.isfile(os.path.join(work_dir, entry)):
+            return f'"{py_bin}" "{os.path.join(work_dir, entry)}"'
+
     # 9. Generic Node.js / Express / NestJS
     if os.path.isfile(os.path.join(work_dir, "package.json")):
         node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
@@ -1110,18 +1207,93 @@ def _infer_start_command(
     if os.path.isfile(os.path.join(work_dir, "app.py")):
         return f'"{py_bin}" app.py'
 
-    # 11. Generic PHP
-    if os.path.isfile(os.path.join(work_dir, "public", "index.php")):
-        php_bin = PackageManagerService.find_binary(["php", "php.exe"]) or "php"
-        return f'"{php_bin}" -S 0.0.0.0:{port} -t "{os.path.join(work_dir, "public")}"'
-    if os.path.isfile(os.path.join(work_dir, "index.php")):
-        php_bin = PackageManagerService.find_binary(["php", "php.exe"]) or "php"
-        return f'"{php_bin}" -S 0.0.0.0:{port} -t "{work_dir}"'
+    # 11. Generic PHP (Symfony, Slim, Lumen, CodeIgniter, CakePHP, Yii, WordPress, PHP)
+    for php_root_rel in (output_dir, "public", "webroot", "web", "."):
+        if not php_root_rel or php_root_rel == "./":
+            cand_dir = work_dir
+        else:
+            cand_dir = os.path.join(work_dir, php_root_rel)
+        if os.path.isfile(os.path.join(cand_dir, "index.php")):
+            php_bin = PackageManagerService.find_binary(["php", "php.exe"]) or "php"
+            return f'"{php_bin}" -S 0.0.0.0:{port} -t "{cand_dir}"'
 
     # 12. Go
     go_bin_out = os.path.join(work_dir, "app.exe" if os.name == "nt" else "app")
     if os.path.isfile(go_bin_out):
         return f'"{go_bin_out}"'
+
+    # 12b. Rust (Actix Web, Axum, Rocket, Warp, Poem, Leptos, Dioxus, Loco, Yew/Sycamore WASM)
+    if fw == "rust" or runtime.lower() == "rust":
+        if info.get("is_static_spa"):
+            dist_dir = os.path.join(work_dir, "dist")
+            if os.path.isfile(os.path.join(dist_dir, "index.html")):
+                spa_script = _ensure_spa_server_script(app_dir or work_dir)
+                return f'"{sys.executable}" "{spa_script}" --dir "{dist_dir}" --port {port}'
+        rust_bin = find_rust_binary(work_dir)
+        if rust_bin:
+            return f'"{rust_bin}"'
+
+    # 12c. Ruby (Rails, Hanami, Sinatra, Grape, Roda, Bridgetown)
+    if fw == "ruby" or runtime.lower() == "ruby":
+        sub = str(info.get("sub_framework") or "")
+        if sub == "bridgetown" and os.path.isfile(os.path.join(work_dir, "output", "index.html")):
+            spa_script = _ensure_spa_server_script(app_dir or work_dir)
+            return f'"{sys.executable}" "{spa_script}" --dir "{os.path.join(work_dir, "output")}" --port {port}'
+        bundle_bin = PackageManagerService.find_binary(["bundle", "bundle.bat"]) or "bundle"
+        ruby_bin = PackageManagerService.find_binary(["ruby", "ruby.exe"]) or "ruby"
+        if sub == "rails" or os.path.isfile(os.path.join(work_dir, "bin", "rails")):
+            return f'"{bundle_bin}" exec rails server -b 0.0.0.0 -p {port}'
+        if sub == "hanami":
+            return f'"{bundle_bin}" exec hanami server --host=0.0.0.0 --port={port}'
+        if os.path.isfile(os.path.join(work_dir, "config.ru")):
+            return f'"{bundle_bin}" exec rackup -o 0.0.0.0 -p {port}'
+        for rb_f in ("app.rb", "server.rb", "main.rb"):
+            if os.path.isfile(os.path.join(work_dir, rb_f)):
+                return f'"{ruby_bin}" "{os.path.join(work_dir, rb_f)}" -o 0.0.0.0 -p {port}'
+
+    # 12d. Dart (Dart Frog, Shelf, Serverpod, Conduit, Jaspr)
+    if fw == "dart" or runtime.lower() == "dart":
+        dart_bin = PackageManagerService.find_binary(["dart", "dart.exe"]) or "dart"
+        compiled = os.path.join(work_dir, "build", "server.exe" if os.name == "nt" else "server")
+        if os.path.isfile(compiled):
+            return f'"{compiled}"'
+        frog_entry = os.path.join(work_dir, "build", "bin", "server.dart")
+        if os.path.isfile(frog_entry):
+            return f'"{dart_bin}" "{frog_entry}"'
+        entry = str(info.get("entry_target") or "bin/server.dart")
+        if os.path.isfile(os.path.join(work_dir, entry)):
+            return f'"{dart_bin}" run "{os.path.join(work_dir, entry)}"'
+
+    # 12e. Elixir (Phoenix, LiveView, Surface, Absinthe, Plug)
+    if fw == "elixir" or runtime.lower() == "elixir":
+        mix_bin = PackageManagerService.find_binary(["mix", "mix.bat"]) or "mix"
+        sub = str(info.get("sub_framework") or "")
+        if sub == "phoenix":
+            return f'"{mix_bin}" phx.server'
+        return f'"{mix_bin}" run --no-halt'
+
+    # 12f. Swift (Vapor, Hummingbird, Kitura, Ignite)
+    if fw == "swift" or runtime.lower() == "swift":
+        sub = str(info.get("sub_framework") or "")
+        if sub == "ignite" and os.path.isfile(os.path.join(work_dir, "Build", "index.html")):
+            spa_script = _ensure_spa_server_script(app_dir or work_dir)
+            return f'"{sys.executable}" "{spa_script}" --dir "{os.path.join(work_dir, "Build")}" --port {port}'
+        sw_bin = find_swift_binary(work_dir)
+        if sw_bin:
+            if sub == "vapor":
+                return f'"{sw_bin}" serve --hostname 0.0.0.0 --port {port}'
+            if sub == "hummingbird":
+                return f'"{sw_bin}" --hostname 0.0.0.0 --port {port}'
+            return f'"{sw_bin}"'
+
+    # 12g. C++ (Drogon, Crow, Pistache, Oat++, Cpp-httplib, Wt)
+    if fw == "cpp" or runtime.lower() in ("c++", "cpp"):
+        sub = str(info.get("sub_framework") or "")
+        cpp_bin = find_cpp_binary(work_dir)
+        if cpp_bin:
+            if sub == "wt":
+                return f'"{cpp_bin}" --docroot . --http-address 0.0.0.0 --http-port {port}'
+            return f'"{cpp_bin}"'
 
     # 13. C# (.NET / ASP.NET Core / Blazor)
     if fw == "dotnet" and info.get("is_static_spa"):
@@ -2040,11 +2212,13 @@ async def _execute_deployment_build(
         app_row.runtime = "Flutter Web"
     elif (fw == "dotnet" or is_dotnet) and app_row.runtime != "Docker":
         app_row.runtime = "C# (.NET)"
-    elif fw in ("spring", "java", "quarkus", "micronaut") and app_row.runtime != "Docker":
-        app_row.runtime = "Java"
-    elif fw in ("laravel", "django", "fastapi", "flask", "nextjs", "nuxt", "react", "vue", "svelte", "astro", "angular", "angularjs") and app_row.runtime != "Docker":
-        detected_rt = fw_info.get("runtime")
-        if detected_rt and (not app_row.runtime or app_row.runtime in ("Static site", "Node.js", "Python", "PHP")):
+    elif app_row.runtime != "Docker" and fw_info.get("runtime") and fw_info.get("runtime") != "Static site":
+        detected_rt = fw_info["runtime"]
+        if (
+            detected_rt in ("Java", "Kotlin", "Rust", "Ruby", "Dart", "Elixir", "Swift", "C++", "Go")
+            or not app_row.runtime
+            or app_row.runtime in ("Static site", "Node.js", "Python", "PHP")
+        ):
             app_row.runtime = detected_rt
 
     if is_flutter and (not app_row.output_directory or app_row.output_directory in ("./", ".")) and has_pubspec:
@@ -2081,6 +2255,17 @@ async def _execute_deployment_build(
         env_map.setdefault("PYTHONUNBUFFERED", "1")
     elif fw in ("fastapi", "flask", "python"):
         env_map.setdefault("PYTHONUNBUFFERED", "1")
+        if fw_info.get("sub_framework") == "gradio":
+            env_map["GRADIO_SERVER_NAME"] = "0.0.0.0"
+            env_map["GRADIO_SERVER_PORT"] = str(port)
+    elif fw == "rust":
+        env_map["ROCKET_ADDRESS"] = "0.0.0.0"
+        env_map["ROCKET_PORT"] = str(port)
+    elif fw == "ruby":
+        env_map.setdefault("RAILS_ENV", "production")
+    elif fw == "elixir":
+        env_map.setdefault("MIX_ENV", "prod")
+        env_map["PHX_SERVER"] = "true"
     elif fw == "laravel":
         env_map.setdefault("COMPOSER_ALLOW_SUPERUSER", "1")
         env_map.setdefault("APP_URL", f"http://localhost:{port}")
@@ -2088,7 +2273,11 @@ async def _execute_deployment_build(
         env_map["ASPNETCORE_URLS"] = f"http://0.0.0.0:{port}"
         env_map["DOTNET_URLS"] = f"http://0.0.0.0:{port}"
         env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
-    if fw in ("spring", "java", "quarkus", "micronaut") or _is_java_runtime(app_row.runtime or ""):
+    if (
+        fw in ("spring", "java", "quarkus", "micronaut", "ktor", "http4k", "kobweb", "vaadin", "helidon", "javalin", "vertx", "dropwizard", "jakarta", "grails", "play", "jhipster", "kotlin")
+        or fw_info.get("runtime") in ("Java", "Kotlin")
+        or _is_java_runtime(app_row.runtime or "")
+    ):
         env_map["SERVER_PORT"] = str(port)
         env_map["SERVER_ADDRESS"] = "0.0.0.0"
         if app_row.runtime_version:
@@ -2471,7 +2660,7 @@ async def _execute_deployment_build(
                     ):
                         build_ok = False
 
-            # Auto-build for Go
+            # Auto-build for Go (supports root main.go and ./cmd/<app>/main.go)
             if build_ok and fw == "go" and not app_row.build_command and os.path.isfile(os.path.join(work_dir, "go.mod")):
                 go_bin = PackageManagerService.find_binary(["go", "go.exe"])
                 if not go_bin:
@@ -2479,7 +2668,106 @@ async def _execute_deployment_build(
                     build_ok = False
                 else:
                     out_bin = "app.exe" if os.name == "nt" else "app"
-                    if not await _run_shell_step(f'"{go_bin}" build -o {out_bin} .', work_dir, env_map, log_lines, "go build", timeout=240.0):
+                    go_pkg = str(fw_info.get("entry_target") or find_go_entry_package(work_dir))
+                    if not await _run_shell_step(f'"{go_bin}" build -o {out_bin} {go_pkg}', work_dir, env_map, log_lines, "go build", timeout=300.0):
+                        build_ok = False
+
+            # Auto-build for Rust (Cargo release binary or Trunk WASM SPA)
+            if build_ok and fw == "rust" and not app_row.build_command and os.path.isfile(os.path.join(work_dir, "Cargo.toml")):
+                cargo_bin = PackageManagerService.find_binary(["cargo", "cargo.exe"])
+                if not cargo_bin:
+                    log_lines.append("[rust] FAILED: Rust / Cargo is not installed on this host. Install Rust in Applications or use Docker mode.")
+                    build_ok = False
+                elif fw_info.get("is_static_spa"):
+                    trunk_bin = PackageManagerService.find_binary(["trunk", "trunk.exe"])
+                    if trunk_bin:
+                        if not await _run_shell_step(f'"{trunk_bin}" build --release', work_dir, env_map, log_lines, "trunk build", timeout=600.0):
+                            build_ok = False
+                    else:
+                        if not await _run_shell_step(f'"{cargo_bin}" build --release', work_dir, env_map, log_lines, "cargo build", timeout=600.0):
+                            build_ok = False
+                else:
+                    if not await _run_shell_step(f'"{cargo_bin}" build --release', work_dir, env_map, log_lines, "cargo build", timeout=600.0):
+                        build_ok = False
+
+            # Auto-install & Prep for Ruby (Rails, Sinatra, Hanami, Grape, Roda, Bridgetown)
+            if build_ok and fw == "ruby" and os.path.isfile(os.path.join(work_dir, "Gemfile")):
+                bundle_bin = PackageManagerService.find_binary(["bundle", "bundle.bat"])
+                if not bundle_bin:
+                    log_lines.append("[ruby] FAILED: Ruby Bundler (bundle) is not installed on this host. Install Ruby in Applications or use Docker mode.")
+                    build_ok = False
+                else:
+                    if not app_row.install_command:
+                        if not await _run_shell_step(f'"{bundle_bin}" install', work_dir, env_map, log_lines, "bundle install", timeout=360.0):
+                            build_ok = False
+                    if build_ok and not app_row.build_command:
+                        sub_rb = str(fw_info.get("sub_framework") or "")
+                        if sub_rb == "bridgetown":
+                            await _run_shell_step(f'"{bundle_bin}" exec bridgetown build', work_dir, env_map, log_lines, "bridgetown build", timeout=240.0)
+                        elif sub_rb == "rails" and os.path.isfile(os.path.join(work_dir, "bin", "rails")):
+                            await _run_shell_step(f'"{bundle_bin}" exec rails assets:precompile', work_dir, env_map, log_lines, "rails assets:precompile", timeout=240.0)
+
+            # Auto-build for Dart (Dart Frog, Shelf, Serverpod, Conduit, Jaspr)
+            if build_ok and fw == "dart" and os.path.isfile(os.path.join(work_dir, "pubspec.yaml")):
+                dart_bin = PackageManagerService.find_binary(["dart", "dart.exe"])
+                if not dart_bin:
+                    log_lines.append("[dart] FAILED: Dart SDK (dart) is not installed on this host. Install Dart SDK in Applications or use Docker mode.")
+                    build_ok = False
+                else:
+                    if not app_row.install_command:
+                        if not await _run_shell_step(f'"{dart_bin}" pub get', work_dir, env_map, log_lines, "dart pub get", timeout=240.0):
+                            build_ok = False
+                    if build_ok and not app_row.build_command:
+                        sub_d = str(fw_info.get("sub_framework") or "")
+                        entry_d = str(fw_info.get("entry_target") or "bin/server.dart")
+                        os.makedirs(os.path.join(work_dir, "build"), exist_ok=True)
+                        if sub_d == "dart_frog":
+                            df_bin = PackageManagerService.find_binary(["dart_frog", "dart_frog.bat"])
+                            if df_bin:
+                                await _run_shell_step(f'"{df_bin}" build', work_dir, env_map, log_lines, "dart_frog build", timeout=300.0)
+                        elif os.path.isfile(os.path.join(work_dir, entry_d)):
+                            out_srv = os.path.join("build", "server.exe" if os.name == "nt" else "server")
+                            await _run_shell_step(f'"{dart_bin}" compile exe "{entry_d}" -o "{out_srv}"', work_dir, env_map, log_lines, "dart compile", timeout=300.0)
+
+            # Auto-build for Elixir (Phoenix, LiveView, Surface, Absinthe, Plug)
+            if build_ok and fw == "elixir" and os.path.isfile(os.path.join(work_dir, "mix.exs")):
+                mix_bin = PackageManagerService.find_binary(["mix", "mix.bat"])
+                if not mix_bin:
+                    log_lines.append("[elixir] FAILED: Elixir / Mix is not installed on this host. Install Elixir in Applications or use Docker mode.")
+                    build_ok = False
+                else:
+                    if not app_row.install_command:
+                        if not await _run_shell_step(f'"{mix_bin}" deps.get --only prod', work_dir, env_map, log_lines, "mix deps.get", timeout=360.0):
+                            build_ok = False
+                    if build_ok and not app_row.build_command:
+                        if not await _run_shell_step(f'"{mix_bin}" compile', work_dir, env_map, log_lines, "mix compile", timeout=480.0):
+                            build_ok = False
+
+            # Auto-build for Swift (Vapor, Hummingbird, Kitura, Ignite)
+            if build_ok and fw == "swift" and not app_row.build_command and os.path.isfile(os.path.join(work_dir, "Package.swift")):
+                swift_bin = PackageManagerService.find_binary(["swift", "swift.exe"])
+                if not swift_bin:
+                    log_lines.append("[swift] FAILED: Swift toolchain is not installed on this host. Install Swift in Applications or use Docker mode.")
+                    build_ok = False
+                else:
+                    if not await _run_shell_step(f'"{swift_bin}" build -c release', work_dir, env_map, log_lines, "swift build", timeout=600.0):
+                        build_ok = False
+
+            # Auto-build for C++ (Drogon, Crow, Pistache, Oat++, Cpp-httplib, Wt)
+            if build_ok and fw == "cpp" and not app_row.build_command and os.path.isfile(os.path.join(work_dir, "CMakeLists.txt")):
+                cmake_bin = PackageManagerService.find_binary(["cmake", "cmake.exe"])
+                if not cmake_bin:
+                    log_lines.append("[cpp] FAILED: CMake is not installed on this host. Install C++ (CMake) in Applications or use Docker mode.")
+                    build_ok = False
+                else:
+                    if not await _run_shell_step(
+                        f'"{cmake_bin}" -S . -B build -DCMAKE_BUILD_TYPE=Release && "{cmake_bin}" --build build --parallel',
+                        work_dir,
+                        env_map,
+                        log_lines,
+                        "cmake build",
+                        timeout=600.0,
+                    ):
                         build_ok = False
 
             # Auto-build for Java / Spring Boot / Quarkus / Micronaut (Maven Wrapper, Maven, Gradle Wrapper, Gradle, or Pre-built JAR/WAR)
@@ -3221,12 +3509,12 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "binaries": ["python3", "python", "python.exe"],
         "win_globs": [r"C:\Program Files\Python*\python.exe", r"C:\Users\*\AppData\Local\Programs\Python\Python*\python.exe"],
         "version_args": ["--version"],
-        "versions": ["3.10", "3.11", "3.12"],
-        "note": "Auto-detects FastAPI, Django & Flask (isolated .venv)",
+        "versions": ["3.10", "3.11", "3.12", "3.13"],
+        "note": "Auto-detects Django, FastAPI, Flask, Litestar, Sanic, Tornado, Streamlit, Gradio, Dash & Reflex",
         "default_port": 8000,
         "install_command": "pip install -r requirements.txt",
         "build_command": "",
-        "start_command": "uvicorn main:app --host 0.0.0.0 --port 8000",
+        "start_command": "",
         "output_directory": "./",
     },
     {
@@ -3234,12 +3522,12 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "binaries": ["php", "php.exe"],
         "win_globs": [r"C:\laragon\bin\php\*\php.exe", r"C:\php\php.exe", r"C:\tools\php*\php.exe"],
         "version_args": ["-v"],
-        "versions": ["8.1", "8.2", "8.3"],
-        "note": "Auto-detects Laravel (Composer + artisan + Vite) & PHP",
+        "versions": ["8.1", "8.2", "8.3", "8.4"],
+        "note": "Auto-detects Laravel, Symfony, Slim, Lumen, CodeIgniter, CakePHP, Yii & WordPress",
         "default_port": 8000,
         "install_command": "composer install",
         "build_command": "",
-        "start_command": "php -S 0.0.0.0:8000",
+        "start_command": "",
         "output_directory": "./",
     },
     {
@@ -3248,12 +3536,25 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\Program Files\Go\bin\go.exe"],
         "version_args": ["version"],
         "versions": ["1.21", "1.22", "1.23"],
-        "note": "Compiled single binary",
+        "note": "Auto-detects Gin, Echo, Fiber, Chi, Gorilla Mux, Buffalo, Templ & cmd/* binaries",
         "default_port": 8080,
         "install_command": "go mod download",
-        "build_command": "go build -o app .",
-        "start_command": "./app",
+        "build_command": "",
+        "start_command": "",
         "output_directory": "./",
+    },
+    {
+        "name": "Rust",
+        "binaries": ["cargo", "rustc", "cargo.exe"],
+        "win_globs": [r"C:\Users\*\.cargo\bin\cargo.exe"],
+        "version_args": ["--version"],
+        "versions": ["1.80", "1.82", "1.84"],
+        "note": "Auto-detects Actix Web, Axum, Rocket, Warp, Poem, Leptos, Dioxus, Yew & Loco",
+        "default_port": 8080,
+        "install_command": "",
+        "build_command": "",
+        "start_command": "",
+        "output_directory": "target/release",
     },
     {
         "name": "C# (.NET)",
@@ -3261,7 +3562,7 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\Program Files\dotnet\dotnet.exe"],
         "version_args": ["--version"],
         "versions": ["8.0", "9.0", "10.0"],
-        "note": "Auto-detects ASP.NET Core, Minimal APIs, MVC, Razor Pages & Blazor",
+        "note": "Auto-detects ASP.NET Core, Minimal APIs, FastEndpoints, Carter, MVC, Razor & Blazor",
         "default_port": 5001,
         "install_command": "dotnet restore",
         "build_command": "dotnet publish -c Release -o ./out",
@@ -3273,8 +3574,21 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "binaries": ["java", "java.exe"],
         "win_globs": [r"C:\Program Files\Eclipse Adoptium\jdk-*\bin\java.exe", r"C:\Program Files\Java\jdk-*\bin\java.exe"],
         "version_args": ["-version"],
-        "versions": ["17", "21"],
-        "note": "Auto-detects Spring Boot, Quarkus, Micronaut, Maven/Gradle & JAR/WAR",
+        "versions": ["17", "21", "23"],
+        "note": "Auto-detects Spring Boot, Quarkus, Micronaut, Jakarta EE, Javalin, Vert.x, Helidon & Vaadin",
+        "default_port": 8080,
+        "install_command": "",
+        "build_command": "",
+        "start_command": "",
+        "output_directory": "./",
+    },
+    {
+        "name": "Kotlin",
+        "binaries": ["kotlinc", "kotlin", "kotlinc.bat"],
+        "win_globs": [r"C:\ProgramData\chocolatey\lib\kotlinc\tools\kotlinc\bin\kotlinc.bat"],
+        "version_args": ["-version"],
+        "versions": ["1.9", "2.0", "2.1"],
+        "note": "Auto-detects Ktor, Spring Boot (Kotlin), Micronaut, Http4k & Kobweb",
         "default_port": 8080,
         "install_command": "",
         "build_command": "",
@@ -3286,13 +3600,65 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "binaries": ["ruby", "ruby.exe"],
         "win_globs": [r"C:\Ruby*\bin\ruby.exe"],
         "version_args": ["-v"],
-        "versions": ["3.2", "3.3"],
-        "note": "Rails & Puma apps",
+        "versions": ["3.2", "3.3", "3.4"],
+        "note": "Auto-detects Ruby on Rails, Sinatra, Hanami, Grape, Roda & Bridgetown",
         "default_port": 3000,
         "install_command": "bundle install",
         "build_command": "",
-        "start_command": "bundle exec rackup -o 0.0.0.0 -p 3000",
+        "start_command": "",
         "output_directory": "./",
+    },
+    {
+        "name": "Dart",
+        "binaries": ["dart", "dart.exe"],
+        "win_globs": [r"C:\tools\dart-sdk\bin\dart.exe", r"C:\src\flutter\bin\dart.bat"],
+        "version_args": ["--version"],
+        "versions": ["3.5", "3.6", "3.7"],
+        "note": "Auto-detects Dart Frog, Shelf, Serverpod, Conduit & Jaspr",
+        "default_port": 8080,
+        "install_command": "dart pub get",
+        "build_command": "",
+        "start_command": "",
+        "output_directory": "build",
+    },
+    {
+        "name": "Elixir",
+        "binaries": ["elixir", "elixir.bat"],
+        "win_globs": [r"C:\Program Files (x86)\Elixir\bin\elixir.bat"],
+        "version_args": ["--version"],
+        "versions": ["1.16", "1.17", "1.18"],
+        "note": "Auto-detects Phoenix, LiveView, Surface, Absinthe & Plug",
+        "default_port": 4000,
+        "install_command": "mix deps.get",
+        "build_command": "mix compile",
+        "start_command": "mix phx.server",
+        "output_directory": "./",
+    },
+    {
+        "name": "Swift",
+        "binaries": ["swift", "swift.exe"],
+        "win_globs": [r"C:\Library\Developer\Toolchains\*\usr\bin\swift.exe"],
+        "version_args": ["--version"],
+        "versions": ["5.10", "6.0"],
+        "note": "Auto-detects Vapor, Hummingbird, Kitura & Ignite",
+        "default_port": 8080,
+        "install_command": "",
+        "build_command": "swift build -c release",
+        "start_command": "",
+        "output_directory": ".build/release",
+    },
+    {
+        "name": "C++",
+        "binaries": ["cmake", "g++", "clang++", "cmake.exe"],
+        "win_globs": [r"C:\Program Files\CMake\bin\cmake.exe"],
+        "version_args": ["--version"],
+        "versions": ["C++17", "C++20", "C++23"],
+        "note": "Auto-detects Drogon, Crow, Pistache, Oat++, Cpp-httplib & Wt (CMake)",
+        "default_port": 8080,
+        "install_command": "",
+        "build_command": "",
+        "start_command": "",
+        "output_directory": "build",
     },
     {
         "name": "Flutter Web",
@@ -3992,11 +4358,15 @@ def _spawn_background_build(
                         TaskQueueManager.append_log(task_id, "[git] ✓ Repository synced")
 
                     work_dir_check = _safe_work_dir(app_dir, app_row.root_directory or "./")
-                    if not explicit_runtime:
+                    if not explicit_runtime or explicit_runtime == "Static site":
+                        fw_pre = detect_project_framework(work_dir_check)
                         if _is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check):
                             app_row.runtime = "Flutter Web"
                             if not app_row.output_directory or app_row.output_directory in ("./", "."):
                                 app_row.output_directory = "build/web"
+                            await bg_db.commit()
+                        elif fw_pre.get("runtime") and fw_pre.get("runtime") != "Static site":
+                            app_row.runtime = fw_pre["runtime"]
                             await bg_db.commit()
                         elif find_java_project(work_dir_check):
                             app_row.runtime = "Java"
@@ -4067,9 +4437,12 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
 
     if not req.async_mode:
         work_dir_check = _safe_work_dir(app_dir, req.root_directory or "./")
-        if not req.runtime:
+        if not req.runtime or req.runtime == "Static site":
+            fw_sync = detect_project_framework(work_dir_check)
             if _is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check):
                 runtime = "Flutter Web"
+            elif fw_sync.get("runtime") and fw_sync.get("runtime") != "Static site":
+                runtime = fw_sync["runtime"]
             elif find_java_project(work_dir_check):
                 runtime = "Java"
     out_dir_resolved = (req.output_directory or "").strip()
@@ -4236,8 +4609,11 @@ async def deploy_from_zip(
     clean_mode = mode.lower() if mode else "native"
     resolved_runtime = runtime or "Static site"
     if resolved_runtime == "Static site":
+        fw_zip = detect_project_framework(app_dir)
         if _is_flutter_project(app_dir) or _is_prebuilt_flutter_web(app_dir):
             resolved_runtime = "Flutter Web"
+        elif fw_zip.get("runtime") and fw_zip.get("runtime") != "Static site":
+            resolved_runtime = fw_zip["runtime"]
         elif find_java_project(app_dir):
             resolved_runtime = "Java"
     resolved_output = (output_directory or "").strip()
@@ -4661,7 +5037,28 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                     env_map.setdefault("DOTNET_URLS", f"http://0.0.0.0:{p}")
                     env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
                 fw_ctrl_name = fw_info_ctrl.get("framework") or ""
-                if fw_ctrl_name in ("spring", "java", "quarkus", "micronaut") or _is_java_runtime(app_row.runtime or ""):
+                fw_ctrl_sub = fw_info_ctrl.get("sub_framework") or ""
+                if fw_ctrl_name == "gradio" or fw_ctrl_sub == "gradio":
+                    env_map.setdefault("GRADIO_SERVER_NAME", "0.0.0.0")
+                    env_map.setdefault("GRADIO_SERVER_PORT", str(p))
+                elif fw_ctrl_name == "rust" or _is_rust_runtime(app_row.runtime or ""):
+                    env_map.setdefault("ROCKET_ADDRESS", "0.0.0.0")
+                    env_map.setdefault("ROCKET_PORT", str(p))
+                elif fw_ctrl_name == "ruby" or (app_row.runtime or "").lower() == "ruby":
+                    env_map.setdefault("RAILS_ENV", "production")
+                    env_map.setdefault("RACK_ENV", "production")
+                    env_map.setdefault("RAILS_SERVE_STATIC_FILES", "true")
+                    env_map.setdefault("RAILS_LOG_TO_STDOUT", "true")
+                elif fw_ctrl_name == "elixir" or _is_elixir_runtime(app_row.runtime or ""):
+                    env_map.setdefault("MIX_ENV", "prod")
+                    env_map.setdefault("PHX_SERVER", "true")
+                    env_map.setdefault("PHX_HOST", app_row.domain or "localhost")
+                if (
+                    fw_ctrl_name in ("spring", "java", "quarkus", "micronaut", "ktor", "http4k", "kobweb", "vaadin", "helidon", "javalin", "vertx", "dropwizard", "jakarta", "grails", "play", "jhipster", "kotlin")
+                    or fw_info_ctrl.get("runtime") in ("Java", "Kotlin")
+                    or _is_java_runtime(app_row.runtime or "")
+                    or _is_kotlin_runtime(app_row.runtime or "")
+                ):
                     env_map["SERVER_PORT"] = str(p)
                     env_map["SERVER_ADDRESS"] = "0.0.0.0"
                     if fw_ctrl_name == "quarkus":
@@ -5001,6 +5398,30 @@ async def get_git_repo_branches(conn_id: int, repo: str, db: AsyncSession = Depe
     if not conn:
         raise HTTPException(status_code=404, detail="Git account connection not found")
     return await list_repo_branches(conn, repo)
+
+
+@router.get("/git-providers/{conn_id}/inspect")
+async def inspect_git_provider_repo(
+    conn_id: int,
+    repo: str,
+    branch: str = "",
+    db: AsyncSession = Depends(get_db),
+):
+    conn = await db.get(GitConnection, conn_id)
+    if not conn:
+        raise HTTPException(status_code=404, detail="Git account connection not found")
+    return await inspect_repo_stack(conn, repo, branch=branch)
+
+
+@router.get("/inspect-repo")
+async def inspect_any_repo(
+    repo: str,
+    branch: str = "",
+    git_connection_id: Optional[int] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    conn = await _resolve_git_connection(db, git_connection_id, repo)
+    return await inspect_repo_stack(conn, repo, branch=branch)
 
 
 @router.get("/tasks/{task_id}/logs")

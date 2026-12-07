@@ -14,6 +14,7 @@ import type {
   GitOAuthProviderConfig,
   GitProviderName,
   GitProvidersResponse,
+  GitRepoInspectionResult,
   GitRepoItem,
   InstalledProgramVersion,
   PortCheckResult,
@@ -255,6 +256,16 @@ export const deployApi = {
   getGitBranches: (connId: number, repo: string) =>
     apiClient.get<GitBranchItem[]>(
       `/deploy/git-providers/${connId}/branches?repo=${encodeURIComponent(repo)}`
+    ),
+
+  inspectGitRepo: (connId: number, repo: string, branch = "") =>
+    apiClient.get<GitRepoInspectionResult>(
+      `/deploy/git-providers/${connId}/inspect?repo=${encodeURIComponent(repo)}${branch ? `&branch=${encodeURIComponent(branch)}` : ""}`
+    ),
+
+  inspectRepoUrl: (repo: string, branch = "", gitConnectionId?: number | null) =>
+    apiClient.get<GitRepoInspectionResult>(
+      `/deploy/inspect-repo?repo=${encodeURIComponent(repo)}${branch ? `&branch=${encodeURIComponent(branch)}` : ""}${gitConnectionId ? `&git_connection_id=${gitConnectionId}` : ""}`
     ),
 
   updateGitOAuthConfig: (payload: {

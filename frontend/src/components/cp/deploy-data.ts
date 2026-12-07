@@ -36,15 +36,21 @@ export const demoProjects: DeployProject[] = [
 ];
 
 export const runtimes: { name: string; versions: string[]; note: string }[] = [
-  { name: "Node.js", versions: ["18", "20", "22"], note: "Next.js, Nuxt, Angular/AngularJS, React, Vue & Express" },
-  { name: "Python", versions: ["3.10", "3.11", "3.12"], note: "pip / requirements.txt, gunicorn, uvicorn" },
-  { name: "PHP", versions: ["8.1", "8.2", "8.3"], note: "Composer, PHP-FPM, Laravel & WordPress" },
-  { name: "Go", versions: ["1.21", "1.22", "1.23"], note: "go build, single binary output" },
-  { name: "C# (.NET)", versions: ["8.0", "9.0", "10.0"], note: "dotnet restore/publish, ASP.NET Core & Kestrel web apps" },
-  { name: "Java", versions: ["21", "17", "23"], note: "Spring Boot, Maven/Gradle, Quarkus, Micronaut & JAR/WAR" },
-  { name: "Ruby", versions: ["3.2", "3.3"], note: "Bundler, Rails & Sinatra" },
+  { name: "Node.js", versions: ["18", "20", "22"], note: "Next.js, Nuxt, Angular/AngularJS, React, Vue, SvelteKit, SolidJS, Remix, NestJS, Fastify, Hono, AdonisJS, Koa & Express" },
+  { name: "Python", versions: ["3.10", "3.11", "3.12", "3.13"], note: "Django, FastAPI, Flask, Streamlit, Gradio, Dash, Reflex, NiceGUI, Flet, Litestar, Sanic, Tornado, Pyramid & Bottle" },
+  { name: "C# (.NET)", versions: ["8.0", "9.0", "10.0"], note: "ASP.NET Core, Minimal APIs, FastEndpoints, Blazor (WASM/Server), MVC, Razor Pages, Carter, Nancy & ServiceStack" },
+  { name: "Java", versions: ["21", "17", "23"], note: "Spring Boot, Quarkus, Micronaut, Jakarta EE, Javalin, Vert.x, Dropwizard, Helidon, Vaadin, Play, Grails & JHipster" },
+  { name: "Kotlin", versions: ["2.1", "2.0", "1.9"], note: "Ktor, Spring Boot (Kotlin), Micronaut, Http4k, Kobweb & Compose/Gradle JVM servers" },
+  { name: "PHP", versions: ["8.1", "8.2", "8.3", "8.4"], note: "Laravel, Livewire, Filament, Symfony, Slim, Lumen, CodeIgniter, CakePHP, Yii, Phalcon, Laminas & WordPress" },
+  { name: "Go", versions: ["1.21", "1.22", "1.23"], note: "Gin, Echo, Fiber, Chi, Gorilla Mux, Beego, Revel, Go-Zero, Kratos, Templ, Buffalo & Bud" },
+  { name: "Rust", versions: ["1.82", "1.80", "1.78"], note: "Actix Web, Axum, Rocket, Warp, Poem, Loco, Leptos, Dioxus, Yew & Sycamore" },
+  { name: "Ruby", versions: ["3.2", "3.3"], note: "Ruby on Rails, Hotwire, Sinatra, Hanami, Grape, Roda & Bridgetown" },
+  { name: "Dart", versions: ["3.6", "3.5", "3.4"], note: "Dart Frog, Shelf, Serverpod, Conduit & Jaspr" },
   { name: "Flutter Web", versions: ["stable", "3.24", "3.27", "3.29"], note: "flutter pub get & flutter build web --release (SPA hosting)" },
-  { name: "Static site", versions: ["—"], note: "HTML/CSS/JS, Hugo, Astro, Vite, or pre-built Flutter Web output" },
+  { name: "Elixir", versions: ["1.18", "1.17", "1.16"], note: "Phoenix, Phoenix LiveView, Surface, Absinthe & Plug" },
+  { name: "Swift", versions: ["6.0", "5.10"], note: "Vapor, Hummingbird, Kitura, Leaf & Ignite" },
+  { name: "C++", versions: ["20", "17", "23"], note: "CMake, Drogon, Crow, Pistache, Oat++, Cpp-httplib & Wt" },
+  { name: "Static site", versions: ["—"], note: "HTML/CSS/JS, Hugo, Astro, Vite, PyScript, or pre-built SPA/WASM output" },
   { name: "Docker", versions: ["latest"], note: "Dockerfile or docker-compose.yml" },
 ];
 

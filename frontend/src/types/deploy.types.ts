@@ -194,6 +194,21 @@ export interface GitBranchItem {
   default: boolean;
 }
 
+export interface GitRepoInspectionResult {
+  detected: boolean;
+  framework: string;
+  framework_name: string;
+  framework_icon: string;
+  runtime: string;
+  package_manager: string;
+  output_directory: string;
+  is_static_spa: boolean;
+  has_dockerfile: boolean;
+  suggested_port: number;
+  root_directory: string;
+  root_files: string[];
+}
+
 export interface DeploymentHistoryRecord {
   id: number;
   app_id: number;

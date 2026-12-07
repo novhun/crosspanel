@@ -184,10 +184,39 @@ def find_dotnet_project(work_dir: str) -> Optional[Dict[str, Any]]:
 
     if web_hit:
         csproj_path, is_blazor_wasm = web_hit
+        txt_low = _read_text_safe(csproj_path, limit=16384).lower()
+        if is_blazor_wasm:
+            disp = "Blazor WebAssembly (C#)"
+            icon = "blazor"
+        elif "fastendpoints" in txt_low:
+            disp = "FastEndpoints (C#)"
+            icon = "dotnet"
+        elif "servicestack" in txt_low:
+            disp = "ServiceStack (C#)"
+            icon = "dotnet"
+        elif "carter" in txt_low:
+            disp = "Carter (C#)"
+            icon = "dotnet"
+        elif "nancy" in txt_low:
+            disp = "Nancy (C#)"
+            icon = "dotnet"
+        elif "blazor" in txt_low or os.path.isdir(os.path.join(os.path.dirname(csproj_path), "Components")):
+            disp = "Blazor Server (C#)"
+            icon = "blazor"
+        elif os.path.isdir(os.path.join(os.path.dirname(csproj_path), "Pages")):
+            disp = "ASP.NET Core Razor Pages"
+            icon = "dotnet"
+        elif os.path.isdir(os.path.join(os.path.dirname(csproj_path), "Views")):
+            disp = "ASP.NET Core MVC"
+            icon = "dotnet"
+        else:
+            disp = "ASP.NET Core (C#)"
+            icon = "dotnet"
         return {
             "csproj": csproj_path,
             "is_blazor_wasm": is_blazor_wasm,
-            "display_name": "Blazor WebAssembly (C#)" if is_blazor_wasm else "ASP.NET Core (C#)",
+            "display_name": disp,
+            "icon": icon,
         }
     chosen = exe_hit or any_hit
     if chosen:
@@ -195,6 +224,7 @@ def find_dotnet_project(work_dir: str) -> Optional[Dict[str, Any]]:
             "csproj": chosen,
             "is_blazor_wasm": False,
             "display_name": "C# (.NET)",
+            "icon": "dotnet",
         }
 
     # Check pre-published .NET bundle (ZIP containing *.runtimeconfig.json + *.dll)
@@ -378,6 +408,8 @@ def find_java_project(work_dir: str) -> Optional[Dict[str, Any]]:
     gradle_kts_path = os.path.join(work_dir, "build.gradle.kts")
     has_pom = os.path.isfile(pom_path)
     has_gradle = os.path.isfile(gradle_path) or os.path.isfile(gradle_kts_path)
+    sbt_path = os.path.join(work_dir, "build.sbt")
+    has_sbt = os.path.isfile(sbt_path)
 
     build_texts: List[str] = []
     if has_pom:
@@ -386,6 +418,8 @@ def find_java_project(work_dir: str) -> Optional[Dict[str, Any]]:
         build_texts.append(_read_text_safe(gradle_path, limit=131072))
     if os.path.isfile(gradle_kts_path):
         build_texts.append(_read_text_safe(gradle_kts_path, limit=131072))
+    if has_sbt:
+        build_texts.append(_read_text_safe(sbt_path, limit=131072))
 
     # For multi-module Maven/Gradle repos, also inspect 1-level child build files
     if has_pom or has_gradle:
@@ -414,6 +448,8 @@ def find_java_project(work_dir: str) -> Optional[Dict[str, Any]]:
     elif has_gradle:
         has_gradlew = os.path.isfile(os.path.join(work_dir, "gradlew")) or os.path.isfile(os.path.join(work_dir, "gradlew.bat"))
         build_tool = "gradlew" if has_gradlew else "gradle"
+    elif has_sbt:
+        build_tool = "sbt"
 
     if build_tool:
         java_ver = _extract_java_version(combined)
@@ -421,36 +457,95 @@ def find_java_project(work_dir: str) -> Optional[Dict[str, Any]]:
             re.search(r"<packaging>\s*war\s*</packaging>", low)
             or re.search(r"\b(?:bootwar|id\s*\(?\s*['\"]war['\"]|apply\s+plugin\s*:\s*['\"]war['\"])", low)
         )
+        is_kotlin = bool(
+            "org.jetbrains.kotlin" in low
+            or 'kotlin("jvm")' in low
+            or "kotlin('jvm')" in low
+            or "kotlin-stdlib" in low
+            or "io.ktor" in low
+            or "org.http4k" in low
+            or "com.varabyte.kobweb" in low
+            or os.path.isdir(os.path.join(work_dir, "src", "main", "kotlin"))
+        )
         if "org.springframework.boot" in low or "spring-boot-starter" in low or "spring-boot-maven-plugin" in low:
             jfw = "spring"
-            base_label = "Spring Boot"
+            if "com.vaadin" in low:
+                base_label = "Spring Boot + Vaadin"
+                jicon = "spring"
+            elif "jhipster" in low:
+                base_label = "JHipster"
+                jicon = "spring"
+            else:
+                base_label = "Spring Boot (Kotlin)" if is_kotlin else "Spring Boot"
+                jicon = "spring"
         elif "io.quarkus" in low or "quarkus-maven-plugin" in low:
             jfw = "quarkus"
             base_label = "Quarkus"
+            jicon = "quarkus"
         elif "io.micronaut" in low or "micronaut-maven-plugin" in low:
             jfw = "micronaut"
-            base_label = "Micronaut"
+            base_label = "Micronaut (Kotlin)" if is_kotlin else "Micronaut"
+            jicon = "micronaut"
         elif "io.ktor" in low:
             jfw = "java"
             base_label = "Ktor"
+            jicon = "ktor"
+        elif "org.http4k" in low:
+            jfw = "java"
+            base_label = "Http4k"
+            jicon = "kotlin"
+        elif "com.varabyte.kobweb" in low:
+            jfw = "java"
+            base_label = "Kobweb"
+            jicon = "kotlin"
+        elif "io.helidon" in low:
+            jfw = "java"
+            base_label = "Helidon"
+            jicon = "java"
+        elif "com.vaadin" in low:
+            jfw = "java"
+            base_label = "Vaadin"
+            jicon = "vaadin"
+        elif "org.primefaces" in low:
+            jfw = "java"
+            base_label = "PrimeFaces"
+            jicon = "java"
+        elif "org.grails" in low:
+            jfw = "java"
+            base_label = "Grails"
+            jicon = "grails"
+        elif "org.playframework" in low or "com.typesafe.play" in low or "playjava" in low or "playscala" in low:
+            jfw = "java"
+            base_label = "Play Framework"
+            jicon = "play"
+        elif "jakarta.platform" in low or "jakarta.enterprise" in low or "jakarta.ws.rs" in low:
+            jfw = "java"
+            base_label = "Jakarta EE"
+            jicon = "java"
         elif "io.vertx" in low:
             jfw = "java"
             base_label = "Vert.x"
+            jicon = "vertx"
         elif "io.javalin" in low:
             jfw = "java"
             base_label = "Javalin"
+            jicon = "java"
         elif "io.dropwizard" in low:
             jfw = "java"
             base_label = "Dropwizard"
+            jicon = "java"
         else:
             jfw = "java"
-            base_label = "Java"
+            base_label = "Kotlin" if is_kotlin else "Java"
+            jicon = "kotlin" if is_kotlin else "java"
 
-        tool_label = "Maven" if build_tool in ("mvnw", "mvn") else "Gradle"
-        out_dir = "target" if tool_label == "Maven" else "build/libs"
+        tool_label = "Maven" if build_tool in ("mvnw", "mvn") else ("sbt" if build_tool == "sbt" else "Gradle")
+        out_dir = "target" if tool_label in ("Maven", "sbt") else "build/libs"
         return {
             "framework": jfw,
             "display_name": f"{base_label} ({tool_label})",
+            "icon": jicon,
+            "runtime": "Kotlin" if is_kotlin else "Java",
             "build_tool": build_tool,
             "package_manager": tool_label.lower(),
             "packaging": "war" if is_war else "jar",
@@ -476,6 +571,111 @@ def find_java_project(work_dir: str) -> Optional[Dict[str, Any]]:
         }
 
     return None
+
+
+def find_rust_binary(work_dir: str) -> Optional[str]:
+    """Locate the compiled Rust executable inside target/release."""
+    rel_dir = os.path.join(work_dir, "target", "release")
+    if not os.path.isdir(rel_dir):
+        return None
+    cargo_txt = _read_text_safe(os.path.join(work_dir, "Cargo.toml"), limit=65536)
+    pkg_names: List[str] = []
+    for m in re.finditer(r'^\s*name\s*=\s*"([^"]+)"', cargo_txt, re.MULTILINE):
+        pkg_names.append(m.group(1).strip())
+    ext = ".exe" if os.name == "nt" else ""
+    for pname in pkg_names:
+        cand = os.path.join(rel_dir, f"{pname}{ext}")
+        if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+            return cand
+    skip_ext = (".d", ".rlib", ".rmeta", ".so", ".dylib", ".dll", ".a", ".lib", ".pdb", ".wasm")
+    for entry in sorted(os.listdir(rel_dir)):
+        if entry.startswith(".") or entry.endswith(skip_ext):
+            continue
+        cand = os.path.join(rel_dir, entry)
+        if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+            return cand
+    return None
+
+
+def find_swift_binary(work_dir: str) -> Optional[str]:
+    """Locate compiled Swift executable inside .build/release."""
+    rel_dir = os.path.join(work_dir, ".build", "release")
+    if not os.path.isdir(rel_dir):
+        return None
+    pkg_txt = _read_text_safe(os.path.join(work_dir, "Package.swift"), limit=65536)
+    names = re.findall(r'\.executableTarget\(\s*name\s*:\s*"([^"]+)"', pkg_txt)
+    ext = ".exe" if os.name == "nt" else ""
+    for nm in names + ["App", "Run", "Server"]:
+        cand = os.path.join(rel_dir, f"{nm}{ext}")
+        if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+            return cand
+    skip_ext = (".d", ".swiftmodule", ".swiftdoc", ".swiftsourceinfo", ".o", ".a", ".dylib", ".so", ".product")
+    for entry in sorted(os.listdir(rel_dir)):
+        if entry.startswith(".") or entry.endswith(skip_ext) or "Tests" in entry:
+            continue
+        cand = os.path.join(rel_dir, entry)
+        if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+            return cand
+    return None
+
+
+def find_cpp_binary(work_dir: str) -> Optional[str]:
+    """Locate compiled C++ executable inside build/ (CMake/Make)."""
+    cmake_txt = _read_text_safe(os.path.join(work_dir, "CMakeLists.txt"), limit=65536)
+    targets = re.findall(r"add_executable\(\s*([A-Za-z0-9_.-]+)", cmake_txt)
+    ext = ".exe" if os.name == "nt" else ""
+    cand_dirs = [
+        os.path.join(work_dir, "build"),
+        os.path.join(work_dir, "build", "Release"),
+        os.path.join(work_dir, "build", "bin"),
+        work_dir,
+    ]
+    for d in cand_dirs:
+        if not os.path.isdir(d):
+            continue
+        for t in targets:
+            if "test" in t.lower():
+                continue
+            cand = os.path.join(d, f"{t}{ext}")
+            if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return cand
+    skip_ext = (".cmake", ".txt", ".make", ".ninja", ".json", ".o", ".a", ".so", ".dylib", ".h", ".hpp", ".cpp", ".c", ".md", ".sh", ".log")
+    for d in cand_dirs[:3]:
+        if not os.path.isdir(d):
+            continue
+        for entry in sorted(os.listdir(d)):
+            low = entry.lower()
+            if entry.startswith(".") or "test" in low or any(low.endswith(s) for s in skip_ext):
+                continue
+            cand = os.path.join(d, entry)
+            if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return cand
+    return None
+
+
+def find_go_entry_package(work_dir: str) -> str:
+    """Return Go build target package path ('.' if root has main.go, else './cmd/<app>')."""
+    if os.path.isfile(os.path.join(work_dir, "main.go")):
+        return "."
+    cmd_dir = os.path.join(work_dir, "cmd")
+    if os.path.isdir(cmd_dir):
+        for entry in sorted(os.listdir(cmd_dir)):
+            sub = os.path.join(cmd_dir, entry)
+            if os.path.isdir(sub) and os.path.isfile(os.path.join(sub, "main.go")):
+                return f"./cmd/{entry}"
+    return "."
+
+
+def _find_python_entry_file(work_dir: str, preferred: Tuple[str, ...] = ("app.py", "main.py", "server.py", "run.py", "streamlit_app.py")) -> str:
+    for fname in preferred:
+        if os.path.isfile(os.path.join(work_dir, fname)):
+            return fname
+    for sub in ("app", "src"):
+        for fname in preferred:
+            rel = os.path.join(sub, fname)
+            if os.path.isfile(os.path.join(work_dir, rel)):
+                return rel.replace("\\", "/")
+    return "app.py"
 
 
 def _has_python_dep(work_dir: str, dep_name: str) -> bool:
@@ -683,6 +883,7 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
         return {
             "framework": "dotnet",
             "display_name": str(dotnet_info.get("display_name") or "ASP.NET Core (C#)"),
+            "icon": str(dotnet_info.get("icon") or ("blazor" if is_blazor_wasm else "dotnet")),
             "runtime": "C# (.NET)",
             "package_manager": "dotnet",
             "output_directory": ".crosspanel_dotnet_out/wwwroot" if is_blazor_wasm else ".crosspanel_dotnet_out",
@@ -691,13 +892,14 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "scripts": {},
         }
 
-    # 3c. Java / Spring Boot / Quarkus / Micronaut / Ktor (Maven, Gradle, or pre-built JAR/WAR)
+    # 3c. Java / Kotlin / Spring Boot / Quarkus / Micronaut / Ktor / Helidon / Vaadin
     java_info = find_java_project(work_dir)
     if java_info:
         return {
             "framework": str(java_info.get("framework") or "java"),
             "display_name": str(java_info.get("display_name") or "Java"),
-            "runtime": "Java",
+            "icon": str(java_info.get("icon") or "java"),
+            "runtime": str(java_info.get("runtime") or "Java"),
             "package_manager": str(java_info.get("package_manager") or "maven"),
             "build_tool": str(java_info.get("build_tool") or ""),
             "packaging": str(java_info.get("packaging") or "jar"),
@@ -705,6 +907,35 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "output_directory": str(java_info.get("output_directory") or "target"),
             "is_static_spa": False,
             "entry_target": str(java_info.get("entry_target") or ""),
+            "scripts": {},
+        }
+
+    # 3d. Dart server/web (non-Flutter pubspec.yaml: Dart Frog, Shelf, Serverpod, Conduit, Jaspr)
+    if pubspec:
+        pub_low = pubspec.lower()
+        if "dart_frog" in pub_low:
+            d_disp, d_sub = "Dart Frog", "dart_frog"
+        elif "serverpod" in pub_low:
+            d_disp, d_sub = "Serverpod", "serverpod"
+        elif "jaspr" in pub_low:
+            d_disp, d_sub = "Jaspr", "jaspr"
+        elif "conduit" in pub_low:
+            d_disp, d_sub = "Conduit", "conduit"
+        elif "shelf" in pub_low:
+            d_disp, d_sub = "Dart Shelf", "shelf"
+        else:
+            d_disp, d_sub = "Dart", "dart"
+        entry_dart = "bin/server.dart" if os.path.isfile(os.path.join(work_dir, "bin", "server.dart")) else "bin/main.dart"
+        return {
+            "framework": "dart",
+            "sub_framework": d_sub,
+            "display_name": d_disp,
+            "icon": "dart",
+            "runtime": "Dart",
+            "package_manager": "dart",
+            "output_directory": "build",
+            "is_static_spa": False,
+            "entry_target": entry_dart,
             "scripts": {},
         }
 
@@ -774,7 +1005,37 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
                 "scripts": scripts,
             }
 
-        # React (Vite / CRA / Remix / TanStack)
+        # Remix / React Router v7 Full-Stack
+        if "@remix-run/node" in deps or "@remix-run/serve" in deps or "@react-router/serve" in deps or "@react-router/node" in deps:
+            is_rr = "@react-router/serve" in deps or "@react-router/node" in deps
+            return {
+                "framework": "react",
+                "display_name": "React Router" if is_rr else "Remix",
+                "icon": "remix",
+                "runtime": "Node.js",
+                "package_manager": pm_name,
+                "output_directory": "build/client",
+                "is_static_spa": False,
+                "entry_target": "build/server/index.js",
+                "scripts": scripts,
+            }
+
+        # SolidJS / SolidStart
+        if "solid-js" in deps or "@solidjs/start" in deps:
+            is_start = "@solidjs/start" in deps
+            return {
+                "framework": "react",
+                "display_name": "SolidStart" if is_start else "SolidJS",
+                "icon": "solidjs",
+                "runtime": "Node.js",
+                "package_manager": pm_name,
+                "output_directory": ".output/public" if is_start else "dist",
+                "is_static_spa": not is_start,
+                "entry_target": ".output/server/index.mjs" if is_start else "",
+                "scripts": scripts,
+            }
+
+        # React (Vite / CRA / TanStack)
         if "react" in deps or "react-dom" in deps or "react-scripts" in deps:
             is_cra = "react-scripts" in deps
             has_ssr_server = (
@@ -864,22 +1125,25 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
                 "scripts": scripts,
             }
 
-        # Generic Node.js / Express / NestJS / Fastify / Hono
+        # Generic Node.js / Express / NestJS / Fastify / Hono / AdonisJS / Koa / Hapi / Sails
         if "@nestjs/core" in deps:
-            display = "NestJS"
-            icon = "nestjs"
+            display, icon = "NestJS", "nestjs"
+        elif "@adonisjs/core" in deps:
+            display, icon = "AdonisJS", "adonisjs"
         elif "fastify" in deps:
-            display = "Fastify"
-            icon = "fastify"
+            display, icon = "Fastify", "fastify"
         elif "hono" in deps:
-            display = "Hono"
-            icon = "hono"
+            display, icon = "Hono", "hono"
+        elif "koa" in deps:
+            display, icon = "Koa.js", "koa"
+        elif "@hapi/hapi" in deps or "hapi" in deps:
+            display, icon = "Hapi.js", "nodejs"
+        elif "sails" in deps:
+            display, icon = "Sails.js", "sails"
         elif "express" in deps:
-            display = "Express"
-            icon = "express"
+            display, icon = "Express", "express"
         else:
-            display = "Node.js"
-            icon = "nodejs"
+            display, icon = "Node.js", "nodejs"
         return {
             "framework": "node",
             "display_name": display,
@@ -892,17 +1156,172 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "scripts": scripts,
         }
 
-    # 5. FastAPI
+    # 5. FastAPI / Litestar / Sanic / Tornado / Pyramid / Bottle / Streamlit / Gradio / Dash / Reflex / NiceGUI / Flet
     fastapi_target = find_fastapi_target(work_dir)
     if fastapi_target or _has_python_dep(work_dir, "fastapi"):
         return {
             "framework": "fastapi",
             "display_name": "FastAPI",
+            "icon": "fastapi",
             "runtime": "Python",
             "package_manager": "pip",
             "output_directory": "./",
             "is_static_spa": False,
             "entry_target": fastapi_target or "main:app",
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "streamlit"):
+        return {
+            "framework": "python",
+            "sub_framework": "streamlit",
+            "display_name": "Streamlit",
+            "icon": "streamlit",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("streamlit_app.py", "app.py", "main.py", "Home.py")),
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "gradio"):
+        return {
+            "framework": "python",
+            "sub_framework": "gradio",
+            "display_name": "Gradio",
+            "icon": "gradio",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("app.py", "main.py")),
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "reflex") or os.path.isfile(os.path.join(work_dir, "rxconfig.py")):
+        return {
+            "framework": "python",
+            "sub_framework": "reflex",
+            "display_name": "Reflex",
+            "icon": "reflex",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": "rxconfig.py",
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "dash"):
+        return {
+            "framework": "python",
+            "sub_framework": "dash",
+            "display_name": "Dash",
+            "icon": "dash",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("app.py", "main.py")),
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "nicegui"):
+        return {
+            "framework": "python",
+            "sub_framework": "nicegui",
+            "display_name": "NiceGUI",
+            "icon": "python",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("main.py", "app.py")),
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "flet"):
+        return {
+            "framework": "python",
+            "sub_framework": "flet",
+            "display_name": "Flet",
+            "icon": "python",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("main.py", "app.py")),
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "litestar"):
+        return {
+            "framework": "python",
+            "sub_framework": "litestar",
+            "display_name": "Litestar",
+            "icon": "python",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": "app:app" if os.path.isfile(os.path.join(work_dir, "app.py")) else "main:app",
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "sanic"):
+        return {
+            "framework": "python",
+            "sub_framework": "sanic",
+            "display_name": "Sanic",
+            "icon": "sanic",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": "server:app" if os.path.isfile(os.path.join(work_dir, "server.py")) else "main:app",
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "tornado"):
+        return {
+            "framework": "python",
+            "sub_framework": "tornado",
+            "display_name": "Tornado",
+            "icon": "python",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("main.py", "app.py", "server.py")),
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "pyramid"):
+        return {
+            "framework": "python",
+            "sub_framework": "pyramid",
+            "display_name": "Pyramid",
+            "icon": "python",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("app.py", "main.py")),
+            "scripts": {},
+        }
+
+    if _has_python_dep(work_dir, "bottle"):
+        return {
+            "framework": "python",
+            "sub_framework": "bottle",
+            "display_name": "Bottle",
+            "icon": "python",
+            "runtime": "Python",
+            "package_manager": "pip",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": _find_python_entry_file(work_dir, ("app.py", "main.py")),
             "scripts": {},
         }
 
@@ -912,6 +1331,7 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
         return {
             "framework": "flask",
             "display_name": "Flask",
+            "icon": "flask",
             "runtime": "Python",
             "package_manager": "pip",
             "output_directory": "./",
@@ -925,6 +1345,7 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
         return {
             "framework": "python",
             "display_name": "Python",
+            "icon": "python",
             "runtime": "Python",
             "package_manager": "pip",
             "output_directory": "./",
@@ -933,75 +1354,259 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "scripts": {},
         }
 
-    # 8. WordPress & Generic PHP
+    # 8. PHP ecosystem (Symfony, Slim, Lumen, CodeIgniter, CakePHP, Yii, Phalcon, Laminas, WordPress, Generic PHP)
     is_wordpress = (
         os.path.isfile(os.path.join(work_dir, "wp-config.php"))
         or os.path.isfile(os.path.join(work_dir, "wp-config-sample.php"))
         or os.path.isdir(os.path.join(work_dir, "wp-includes"))
     )
     if is_wordpress or composer_txt or os.path.isfile(os.path.join(work_dir, "index.php")) or os.path.isfile(os.path.join(work_dir, "public", "index.php")):
+        comp_low = composer_txt.lower()
+        php_out = "public" if os.path.isfile(os.path.join(work_dir, "public", "index.php")) else "./"
+        if is_wordpress:
+            p_disp, p_icon = "WordPress", "wordpress"
+        elif "symfony/framework-bundle" in comp_low or os.path.isfile(os.path.join(work_dir, "bin", "console")):
+            p_disp, p_icon = "Symfony", "symfony"
+        elif "laravel/lumen-framework" in comp_low:
+            p_disp, p_icon = "Lumen", "laravel"
+        elif "slim/slim" in comp_low:
+            p_disp, p_icon = "Slim", "php"
+        elif "codeigniter4/framework" in comp_low or os.path.isfile(os.path.join(work_dir, "spark")):
+            p_disp, p_icon = "CodeIgniter", "codeigniter"
+        elif "cakephp/cakephp" in comp_low:
+            p_disp, p_icon = "CakePHP", "cakephp"
+            if os.path.isfile(os.path.join(work_dir, "webroot", "index.php")):
+                php_out = "webroot"
+        elif "yiisoft/yii" in comp_low:
+            p_disp, p_icon = "Yii", "yii"
+            if os.path.isfile(os.path.join(work_dir, "web", "index.php")):
+                php_out = "web"
+        elif "laminas/" in comp_low:
+            p_disp, p_icon = "Laminas", "php"
+        elif "phalcon" in comp_low:
+            p_disp, p_icon = "Phalcon", "php"
+        else:
+            p_disp, p_icon = "PHP", "php"
         return {
             "framework": "php",
-            "display_name": "WordPress" if is_wordpress else "PHP",
-            "icon": "wordpress" if is_wordpress else "php",
+            "display_name": p_disp,
+            "icon": p_icon,
             "runtime": "PHP",
             "package_manager": "composer" if composer_txt else "",
-            "output_directory": "public" if os.path.isfile(os.path.join(work_dir, "public", "index.php")) else "./",
+            "output_directory": php_out,
             "is_static_spa": False,
             "entry_target": "",
             "scripts": {},
         }
 
-    # 9. Go
-    if os.path.isfile(os.path.join(work_dir, "go.mod")):
+    # 9. Go (Gin, Echo, Fiber, Chi, Gorilla Mux, Beego, Revel, Go-Zero, Kratos, Buffalo, Bud, Templ)
+    gomod_txt = _read_text_safe(os.path.join(work_dir, "go.mod"))
+    if gomod_txt or os.path.isfile(os.path.join(work_dir, "go.mod")):
+        gl = gomod_txt.lower()
+        go_label = "Go"
+        for needle, lbl in (
+            ("github.com/gin-gonic/gin", "Go (Gin)"),
+            ("github.com/gofiber/fiber", "Go (Fiber)"),
+            ("github.com/labstack/echo", "Go (Echo)"),
+            ("github.com/go-chi/chi", "Go (Chi)"),
+            ("github.com/gorilla/mux", "Go (Gorilla Mux)"),
+            ("github.com/beego/beego", "Go (Beego)"),
+            ("github.com/revel/revel", "Go (Revel)"),
+            ("github.com/zeromicro/go-zero", "Go (Go-Zero)"),
+            ("github.com/go-kratos/kratos", "Go (Kratos)"),
+            ("github.com/gobuffalo/buffalo", "Go (Buffalo)"),
+            ("github.com/livebud/bud", "Go (Bud)"),
+            ("github.com/a-h/templ", "Go (Templ)"),
+        ):
+            if needle in gl:
+                go_label = lbl
+                break
         return {
             "framework": "go",
-            "display_name": "Go",
-            "icon": "go",
+            "display_name": go_label,
+            "icon": "gin" if "gin" in go_label.lower() else "go",
             "runtime": "Go",
             "package_manager": "go",
             "output_directory": "./",
             "is_static_spa": False,
-            "entry_target": "./app",
+            "entry_target": find_go_entry_package(work_dir),
             "scripts": {},
         }
 
-    # 9b. Ruby / Rails
+    # 9b. Ruby (Rails, Sinatra, Hanami, Grape, Roda, Bridgetown)
     gemfile_txt = _read_text_safe(os.path.join(work_dir, "Gemfile"))
     if gemfile_txt:
-        is_rails = "rails" in gemfile_txt.lower()
+        gem_low = gemfile_txt.lower()
+        if "rails" in gem_low or os.path.isfile(os.path.join(work_dir, "bin", "rails")):
+            rb_sub, rb_disp, rb_icon = "rails", "Ruby on Rails", "rails"
+        elif "hanami" in gem_low:
+            rb_sub, rb_disp, rb_icon = "hanami", "Hanami", "ruby"
+        elif "sinatra" in gem_low:
+            rb_sub, rb_disp, rb_icon = "sinatra", "Sinatra", "ruby"
+        elif "grape" in gem_low:
+            rb_sub, rb_disp, rb_icon = "grape", "Grape", "ruby"
+        elif "roda" in gem_low:
+            rb_sub, rb_disp, rb_icon = "roda", "Roda", "ruby"
+        elif "bridgetown" in gem_low:
+            rb_sub, rb_disp, rb_icon = "bridgetown", "Bridgetown", "ruby"
+        else:
+            rb_sub, rb_disp, rb_icon = "ruby", "Ruby", "ruby"
         return {
             "framework": "ruby",
-            "display_name": "Ruby on Rails" if is_rails else "Ruby",
-            "icon": "rails" if is_rails else "ruby",
+            "sub_framework": rb_sub,
+            "display_name": rb_disp,
+            "icon": rb_icon,
             "runtime": "Ruby",
             "package_manager": "bundler",
-            "output_directory": "./",
-            "is_static_spa": False,
+            "output_directory": "output" if rb_sub == "bridgetown" else "./",
+            "is_static_spa": rb_sub == "bridgetown",
             "entry_target": "",
             "scripts": {},
         }
 
-    # 9c. Rust
-    if os.path.isfile(os.path.join(work_dir, "Cargo.toml")):
+    # 9c. Rust (Actix Web, Axum, Rocket, Warp, Poem, Leptos, Yew, Dioxus, Sycamore, Loco)
+    cargo_txt = _read_text_safe(os.path.join(work_dir, "Cargo.toml"))
+    if cargo_txt or os.path.isfile(os.path.join(work_dir, "Cargo.toml")):
+        cl = cargo_txt.lower()
+        rust_sub = "rust"
+        rust_disp = "Rust"
+        is_wasm_spa = False
+        for needle, sub, lbl, spa in (
+            ("actix-web", "actix", "Actix Web", False),
+            ("axum", "axum", "Axum", False),
+            ("rocket", "rocket", "Rocket", False),
+            ("warp", "warp", "Warp", False),
+            ("poem", "poem", "Poem", False),
+            ("loco-rs", "loco", "Loco (Rust)", False),
+            ("leptos", "leptos", "Leptos", False),
+            ("dioxus", "dioxus", "Dioxus", False),
+            ("yew", "yew", "Yew (WASM)", True),
+            ("sycamore", "sycamore", "Sycamore (WASM)", True),
+        ):
+            if needle in cl:
+                rust_sub, rust_disp, is_wasm_spa = sub, lbl, spa
+                break
+        rust_icon = rust_sub if rust_sub in ("actix", "rocket", "leptos", "yew") else "rust"
         return {
             "framework": "rust",
-            "display_name": "Rust",
-            "icon": "rust",
+            "sub_framework": rust_sub,
+            "display_name": rust_disp,
+            "icon": rust_icon,
             "runtime": "Rust",
             "package_manager": "cargo",
+            "output_directory": "dist" if is_wasm_spa else "target/release",
+            "is_static_spa": is_wasm_spa,
+            "entry_target": "",
+            "scripts": {},
+        }
+
+    # 9d. Elixir (Phoenix, LiveView, Surface, Absinthe, Plug)
+    mix_txt = _read_text_safe(os.path.join(work_dir, "mix.exs"))
+    if mix_txt or os.path.isfile(os.path.join(work_dir, "mix.exs")):
+        ml = mix_txt.lower()
+        if "phoenix_live_view" in ml:
+            ex_sub, ex_disp, ex_icon = "phoenix", "Phoenix LiveView", "phoenix"
+        elif ":phoenix" in ml or "phoenix" in ml:
+            ex_sub, ex_disp, ex_icon = "phoenix", "Phoenix", "phoenix"
+        elif ":surface" in ml:
+            ex_sub, ex_disp, ex_icon = "phoenix", "Surface (Elixir)", "elixir"
+        elif ":absinthe" in ml:
+            ex_sub, ex_disp, ex_icon = "phoenix", "Absinthe (Elixir)", "elixir"
+        elif ":plug" in ml:
+            ex_sub, ex_disp, ex_icon = "plug", "Plug (Elixir)", "elixir"
+        else:
+            ex_sub, ex_disp, ex_icon = "elixir", "Elixir", "elixir"
+        return {
+            "framework": "elixir",
+            "sub_framework": ex_sub,
+            "display_name": ex_disp,
+            "icon": ex_icon,
+            "runtime": "Elixir",
+            "package_manager": "mix",
             "output_directory": "./",
             "is_static_spa": False,
             "entry_target": "",
             "scripts": {},
         }
 
-    # 9d. Static / Bower AngularJS 1.x (no package.json)
+    # 9e. Swift (Vapor, Hummingbird, Kitura, Ignite)
+    pkg_swift = _read_text_safe(os.path.join(work_dir, "Package.swift"))
+    if pkg_swift or os.path.isfile(os.path.join(work_dir, "Package.swift")):
+        sl = pkg_swift.lower()
+        if "vapor" in sl:
+            sw_sub, sw_disp, sw_spa = "vapor", "Vapor (Swift)", False
+        elif "hummingbird" in sl:
+            sw_sub, sw_disp, sw_spa = "hummingbird", "Hummingbird (Swift)", False
+        elif "kitura" in sl:
+            sw_sub, sw_disp, sw_spa = "kitura", "Kitura (Swift)", False
+        elif "ignite" in sl:
+            sw_sub, sw_disp, sw_spa = "ignite", "Ignite (Swift)", True
+        else:
+            sw_sub, sw_disp, sw_spa = "swift", "Swift", False
+        return {
+            "framework": "swift",
+            "sub_framework": sw_sub,
+            "display_name": sw_disp,
+            "icon": "swift",
+            "runtime": "Swift",
+            "package_manager": "swift",
+            "output_directory": "Build" if sw_spa else ".build/release",
+            "is_static_spa": sw_spa,
+            "entry_target": "",
+            "scripts": {},
+        }
+
+    # 9f. C++ (Drogon, Crow, Pistache, Oat++, Cpp-httplib, Wt)
+    cmake_txt = _read_text_safe(os.path.join(work_dir, "CMakeLists.txt"))
+    if cmake_txt or os.path.isfile(os.path.join(work_dir, "CMakeLists.txt")):
+        cppl = cmake_txt.lower()
+        cpp_sub, cpp_disp = "cpp", "C++ (CMake)"
+        for needle, sub, lbl in (
+            ("drogon", "drogon", "Drogon (C++)"),
+            ("crow", "crow", "Crow (C++)"),
+            ("pistache", "pistache", "Pistache (C++)"),
+            ("oatpp", "oatpp", "Oat++ (C++)"),
+            ("httplib", "httplib", "Cpp-httplib (C++)"),
+            ("wthttp", "wt", "Wt (C++)"),
+            ("wt::http", "wt", "Wt (C++)"),
+            ("wt::wt", "wt", "Wt (C++)"),
+            ("find_package(wt", "wt", "Wt (C++)"),
+        ):
+            if needle in cppl:
+                cpp_sub, cpp_disp = sub, lbl
+                break
+        return {
+            "framework": "cpp",
+            "sub_framework": cpp_sub,
+            "display_name": cpp_disp,
+            "icon": "cpp",
+            "runtime": "C++",
+            "package_manager": "cmake",
+            "output_directory": "build",
+            "is_static_spa": False,
+            "entry_target": "",
+            "scripts": {},
+        }
+
+    # 9g. Static / Bower AngularJS 1.x or PyScript (no package.json)
     if _is_static_angularjs_project(work_dir):
         return {
             "framework": "angularjs",
             "display_name": "AngularJS",
             "icon": "angular",
+            "runtime": "Static site",
+            "package_manager": "",
+            "output_directory": "./",
+            "is_static_spa": True,
+            "entry_target": "",
+            "scripts": {},
+        }
+    idx_html = _read_text_safe(os.path.join(work_dir, "index.html"), limit=16384).lower()
+    if idx_html and ("pyscript" in idx_html or "<py-script" in idx_html or 'type="py"' in idx_html):
+        return {
+            "framework": "static",
+            "display_name": "PyScript",
+            "icon": "python",
             "runtime": "Static site",
             "package_manager": "",
             "output_directory": "./",
@@ -1045,6 +1650,10 @@ def resolve_framework_icon(
         ("micronaut", "micronaut"),
         ("ktor", "ktor"),
         ("vert.x", "vertx"),
+        ("vaadin", "vaadin"),
+        ("grails", "grails"),
+        ("jhipster", "jhipster"),
+        ("play framework", "play"),
         ("next", "nextjs"),
         ("nuxt", "nuxtjs"),
         ("astro", "astro"),
@@ -1057,24 +1666,51 @@ def resolve_framework_icon(
         ("angular", "angular"),
         ("fastify", "fastify"),
         ("hono", "hono"),
+        ("adonis", "adonisjs"),
+        ("koa", "koa"),
+        ("sails", "sails"),
         ("express", "express"),
         ("laravel", "laravel"),
+        ("symfony", "symfony"),
+        ("codeigniter", "codeigniter"),
+        ("cakephp", "cakephp"),
+        ("yii", "yii"),
         ("wordpress", "wordpress"),
         ("fastapi", "fastapi"),
         ("django", "django"),
         ("flask", "flask"),
+        ("streamlit", "streamlit"),
+        ("gradio", "gradio"),
+        ("dash", "dash"),
+        ("reflex", "reflex"),
+        ("sanic", "sanic"),
+        ("solid", "solidjs"),
+        ("remix", "remix"),
         ("flutter", "flutter"),
+        ("dart", "dart"),
+        ("kotlin", "kotlin"),
+        ("phoenix", "phoenix"),
+        ("elixir", "elixir"),
+        ("swift", "swift"),
+        ("vapor", "swift"),
+        ("c++", "cpp"),
+        ("drogon", "cpp"),
         ("blazor", "blazor"),
         ("asp.net", "dotnet"),
         (".net", "dotnet"),
         ("dotnet", "dotnet"),
         ("rails", "rails"),
+        ("gin", "gin"),
+        ("actix", "actix"),
+        ("rocket", "rocket"),
+        ("leptos", "leptos"),
+        ("yew", "yew"),
         ("rust", "rust"),
     ):
         if needle in disp or needle == fw:
             return icon
 
-    if fw in ("go", "ruby", "java", "python", "php"):
+    if fw in ("go", "ruby", "java", "kotlin", "python", "php", "rust", "dart", "elixir", "swift", "cpp"):
         return fw
     if fw == "node":
         return "nodejs"
@@ -1128,6 +1764,16 @@ def resolve_framework_icon(
         return "flutter"
     if "java" in rt or "spring" in rt:
         return "java"
+    if "kotlin" in rt:
+        return "kotlin"
+    if "dart" in rt:
+        return "dart"
+    if "elixir" in rt or "phoenix" in rt:
+        return "elixir"
+    if "swift" in rt or "vapor" in rt:
+        return "swift"
+    if "c++" in rt or "cpp" in rt:
+        return "cpp"
     if "go" in rt:
         return "go"
     if "ruby" in rt:
@@ -1539,5 +2185,154 @@ def generate_framework_dockerfile(
             f"EXPOSE {port}\n"
             f'CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port={port}"]\n',
             "Generated Laravel Dockerfile",
+        )
+    if fw == "go":
+        pkg_target = fw_info.get("entry_target") or "."
+        return (
+            "FROM golang:1.23-alpine AS build\n"
+            "WORKDIR /src\n"
+            "COPY go.mod go.sum* ./\n"
+            "RUN go mod download\n"
+            "COPY . .\n"
+            f"RUN CGO_ENABLED=0 go build -o /app/server {pkg_target}\n"
+            "FROM alpine:3.20\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /app/server /app/server\n"
+            f"ENV PORT={port} HOST=0.0.0.0\n"
+            f"EXPOSE {port}\n"
+            'ENTRYPOINT ["/app/server"]\n',
+            f"Generated {fw_info.get('display_name', 'Go')} multi-stage Dockerfile",
+        )
+    if fw == "rust":
+        return (
+            "FROM rust:1.82-slim AS build\n"
+            "WORKDIR /src\n"
+            "COPY . .\n"
+            "RUN cargo build --release && "
+            "BIN=$(find target/release -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.d' | head -n 1) && "
+            'cp "$BIN" /app-server\n'
+            "FROM debian:bookworm-slim\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /app-server /app/server\n"
+            f"ENV PORT={port} HOST=0.0.0.0 ROCKET_ADDRESS=0.0.0.0 ROCKET_PORT={port}\n"
+            f"EXPOSE {port}\n"
+            'ENTRYPOINT ["/app/server"]\n',
+            f"Generated {fw_info.get('display_name', 'Rust')} multi-stage Dockerfile",
+        )
+    if fw == "ruby":
+        sub = fw_info.get("sub_framework") or "ruby"
+        if sub == "rails":
+            cmd_line = f'CMD ["bundle", "exec", "rails", "server", "-b", "0.0.0.0", "-p", "{port}"]\n'
+        elif sub == "hanami":
+            cmd_line = f'CMD ["bundle", "exec", "hanami", "server", "--host=0.0.0.0", "--port={port}"]\n'
+        else:
+            cmd_line = f'CMD ["bundle", "exec", "rackup", "-o", "0.0.0.0", "-p", "{port}"]\n'
+        return (
+            "FROM ruby:3.3-slim\n"
+            "WORKDIR /app\n"
+            "RUN apt-get update -qq && apt-get install -y --no-install-recommends build-essential libpq-dev libsqlite3-dev && rm -rf /var/lib/apt/lists/*\n"
+            "COPY Gemfile* ./\n"
+            "RUN bundle install\n"
+            "COPY . .\n"
+            f"ENV PORT={port} RAILS_ENV=production\n"
+            f"EXPOSE {port}\n"
+            f"{cmd_line}",
+            f"Generated {fw_info.get('display_name', 'Ruby')} Dockerfile",
+        )
+    if fw == "dart":
+        entry = fw_info.get("entry_target") or "bin/server.dart"
+        return (
+            "FROM dart:stable AS build\n"
+            "WORKDIR /app\n"
+            "COPY pubspec.* ./\n"
+            "RUN dart pub get\n"
+            "COPY . .\n"
+            f"RUN dart compile exe {entry} -o /app/server\n"
+            "FROM scratch\n"
+            "COPY --from=build /runtime/ /\n"
+            "COPY --from=build /app/server /app/server\n"
+            f"ENV PORT={port} HOST=0.0.0.0\n"
+            f"EXPOSE {port}\n"
+            'ENTRYPOINT ["/app/server"]\n',
+            f"Generated {fw_info.get('display_name', 'Dart')} multi-stage Dockerfile",
+        )
+    if fw == "elixir":
+        sub = fw_info.get("sub_framework") or "phoenix"
+        cmd_line = 'CMD ["mix", "phx.server"]\n' if sub == "phoenix" else 'CMD ["mix", "run", "--no-halt"]\n'
+        return (
+            "FROM elixir:1.17-alpine\n"
+            "WORKDIR /app\n"
+            "RUN mix local.hex --force && mix local.rebar --force\n"
+            "COPY mix.exs mix.lock* ./\n"
+            "ENV MIX_ENV=prod\n"
+            "RUN mix deps.get --only prod && mix deps.compile\n"
+            "COPY . .\n"
+            "RUN mix compile\n"
+            f"ENV PORT={port} PHX_SERVER=true\n"
+            f"EXPOSE {port}\n"
+            f"{cmd_line}",
+            f"Generated {fw_info.get('display_name', 'Elixir')} Dockerfile",
+        )
+    if fw == "swift":
+        sub = fw_info.get("sub_framework") or "vapor"
+        cmd_line = (
+            f'ENTRYPOINT ["/app/server", "serve", "--hostname", "0.0.0.0", "--port", "{port}"]\n'
+            if sub == "vapor"
+            else f'ENTRYPOINT ["/app/server", "--hostname", "0.0.0.0", "--port", "{port}"]\n'
+        )
+        return (
+            "FROM swift:6.0-jammy AS build\n"
+            "WORKDIR /src\n"
+            "COPY . .\n"
+            "RUN swift build -c release && "
+            "BIN=$(find .build/release -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*Tests*' | head -n 1) && "
+            'cp "$BIN" /app-server\n'
+            "FROM swift:6.0-jammy-slim\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /app-server /app/server\n"
+            f"ENV PORT={port}\n"
+            f"EXPOSE {port}\n"
+            f"{cmd_line}",
+            f"Generated {fw_info.get('display_name', 'Swift')} multi-stage Dockerfile",
+        )
+    if fw == "cpp":
+        return (
+            "FROM gcc:14 AS build\n"
+            "WORKDIR /src\n"
+            "RUN apt-get update -qq && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*\n"
+            "COPY . .\n"
+            "RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && "
+            "BIN=$(find build -maxdepth 2 -type f -executable ! -path '*/CMakeFiles/*' | head -n 1) && "
+            'cp "$BIN" /app-server\n'
+            "FROM debian:bookworm-slim\n"
+            "WORKDIR /app\n"
+            "COPY --from=build /app-server /app/server\n"
+            f"ENV PORT={port} HOST=0.0.0.0\n"
+            f"EXPOSE {port}\n"
+            'ENTRYPOINT ["/app/server"]\n',
+            f"Generated {fw_info.get('display_name', 'C++')} multi-stage Dockerfile",
+        )
+    if fw == "python":
+        sub = fw_info.get("sub_framework") or ""
+        entry = fw_info.get("entry_target") or "app.py"
+        if sub == "streamlit":
+            cmd_line = f'CMD ["streamlit", "run", "{entry}", "--server.port={port}", "--server.address=0.0.0.0", "--server.headless=true"]\n'
+        elif sub == "litestar":
+            cmd_line = f'CMD ["uvicorn", "{entry}", "--host", "0.0.0.0", "--port", "{port}"]\n'
+        elif sub == "sanic":
+            cmd_line = f'CMD ["sanic", "{entry}", "--host=0.0.0.0", "--port={port}"]\n'
+        elif sub == "reflex":
+            cmd_line = f'CMD ["reflex", "run", "--env", "prod", "--frontend-port", "{port}", "--backend-host", "0.0.0.0"]\n'
+        else:
+            cmd_line = f'CMD ["python", "{entry}"]\n'
+        return (
+            "FROM python:3.12-slim\n"
+            "WORKDIR /app\n"
+            "COPY . .\n"
+            "RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi\n"
+            f"ENV PORT={port} GRADIO_SERVER_NAME=0.0.0.0 GRADIO_SERVER_PORT={port} HOST=0.0.0.0\n"
+            f"EXPOSE {port}\n"
+            f"{cmd_line}",
+            f"Generated {fw_info.get('display_name', 'Python')} Dockerfile",
         )
     return None
