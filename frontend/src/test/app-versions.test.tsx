@@ -27,4 +27,34 @@ describe("App version selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expect(toast).toHaveBeenCalledWith("Demo install: Node.js 24.1.0", expect.any(Object));
   });
+  it("shows exact installed version count and Add action for uninstalled version slots", () => {
+    render(
+      <AppVersionActions
+        name="Node.js"
+        versions={["22 LTS", "20 LTS"]}
+        appType="program"
+        multiVersion
+        nativeInstalled
+        installedVersions={[{ version: "24.18.0", slot: "24", mode: "native", active: true }]}
+        onManageVersions={() => {}}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Versions (1)" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add 22" })).toBeInTheDocument();
+  });
+  it("does not fabricate Versions (1) when installedVersions is empty", () => {
+    render(
+      <AppVersionActions
+        name="Java (OpenJDK)"
+        versions={["21 LTS", "17 LTS"]}
+        appType="program"
+        multiVersion
+        nativeInstalled
+        installedVersions={[]}
+        onManageVersions={() => {}}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Versions" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Versions (1)" })).not.toBeInTheDocument();
+  });
 });

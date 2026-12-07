@@ -777,7 +777,12 @@ async def upgrade_docker_engine():
         else:
             display_cmd = "brew upgrade --cask docker"
             inner_cmd = f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" upgrade --cask docker'
-        res = await PackageManagerService.run_privileged(inner_cmd, display_cmd=display_cmd, task_id=task_id)
+        res = await PackageManagerService.run_privileged(
+            inner_cmd,
+            display_cmd=display_cmd,
+            timeout=PackageManagerService.DEFAULT_INSTALL_TIMEOUT,
+            task_id=task_id,
+        )
     elif os_name == "windows":
         if PackageManagerService._find_winget():
             cmd = "winget upgrade --id Docker.DockerDesktop -e --accept-package-agreements --accept-source-agreements --silent"
@@ -785,7 +790,12 @@ async def upgrade_docker_engine():
             cmd = "choco upgrade docker-desktop -y --no-progress"
         else:
             cmd = "winget upgrade --id Docker.DockerDesktop -e --accept-package-agreements --accept-source-agreements"
-        res = await PackageManagerService.run_privileged(cmd, display_cmd=cmd, timeout=360.0, task_id=task_id)
+        res = await PackageManagerService.run_privileged(
+            cmd,
+            display_cmd=cmd,
+            timeout=PackageManagerService.DEFAULT_INSTALL_TIMEOUT,
+            task_id=task_id,
+        )
     else:
         if shutil.which("apt-get"):
             display_cmd = "sudo apt-get update && sudo apt-get install --only-upgrade -y docker.io docker-ce 2>/dev/null || sudo apt-get install -y docker.io"
@@ -799,7 +809,12 @@ async def upgrade_docker_engine():
         else:
             display_cmd = "curl -fsSL https://get.docker.com | sh"
             inner_cmd = "curl -fsSL https://get.docker.com | sh"
-        res = await PackageManagerService.run_privileged(inner_cmd, display_cmd=display_cmd, task_id=task_id)
+        res = await PackageManagerService.run_privileged(
+            inner_cmd,
+            display_cmd=display_cmd,
+            timeout=PackageManagerService.DEFAULT_INSTALL_TIMEOUT,
+            task_id=task_id,
+        )
 
     after = await PackageManagerService.detect_package("docker")
     TaskQueueManager.complete_task(task_id, success=bool(res.get("success")), message=res.get("message") or "")

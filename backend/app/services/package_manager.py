@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import tempfile
@@ -112,8 +113,8 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "winget_id": "Oracle.MySQL",
         "choco_pkg": "mysql",
         "portable_win": True,
-        "service_names": ["mysql", "mysqld", "MySQL80", "mariadb"],
-        "binaries": ["mysqld", "mariadbd", "mysql", "mysqld.exe"],
+        "service_names": ["mysql", "mysqld", "MySQL80"],
+        "binaries": ["mysqld", "mysql", "mysqld.exe"],
         "binary_globs_win": [r"C:\Program Files\MySQL\MySQL Server *\bin\mysqld.exe", r"C:\laragon\bin\mysql\*\bin\mysqld.exe"],
         "default_port": 3306,
     },
@@ -323,6 +324,9 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
             r"C:\src\flutter\bin\flutter.bat",
             r"C:\flutter\bin\flutter.bat",
             r"C:\tools\flutter\bin\flutter.bat",
+            r"C:\Users\*\development\flutter\bin\flutter.bat",
+            r"C:\Users\*\flutter\bin\flutter.bat",
+            r"C:\Users\*\fvm\default\bin\flutter.bat",
         ],
         "default_port": 8080,
         "serverless": True,
@@ -405,28 +409,6 @@ PACKAGE_CATALOG: Dict[str, Dict[str, Any]] = {
         "binaries": ["deno", "deno.exe"],
         "binary_globs_win": [r"C:\Users\*\.deno\bin\deno.exe"],
         "default_port": 8000,
-        "serverless": True,
-    },
-    "flutter": {
-        "display_name": "Flutter SDK",
-        "kind": "runtime",
-        "linux_install_cmd": "git clone https://github.com/flutter/flutter.git -b stable --depth 1 ~/development/flutter && mkdir -p ~/.local/bin && ln -sf ~/development/flutter/bin/flutter ~/.local/bin/flutter && ln -sf ~/development/flutter/bin/dart ~/.local/bin/dart",
-        "linux_uninstall_cmd": "rm -rf ~/development/flutter ~/.local/bin/flutter ~/.local/bin/dart",
-        "brew_pkg": "flutter",
-        "brew_cask": True,
-        "winget_id": "Google.Flutter",
-        "choco_pkg": "flutter",
-        "service_names": [],
-        "binaries": ["flutter", "flutter.bat", "flutter.exe"],
-        "binary_globs_win": [
-            r"C:\src\flutter\bin\flutter.bat",
-            r"C:\flutter\bin\flutter.bat",
-            r"C:\tools\flutter\bin\flutter.bat",
-            r"C:\Users\*\development\flutter\bin\flutter.bat",
-            r"C:\Users\*\flutter\bin\flutter.bat",
-            r"C:\Users\*\fvm\default\bin\flutter.bat",
-        ],
-        "default_port": 8080,
         "serverless": True,
     },
     "caddy": {
@@ -751,6 +733,8 @@ def normalize_version_slot(version: Optional[str]) -> str:
 
 class PackageManagerService:
     _brew_list_cache: Tuple[float, Dict[str, str]] = (0.0, {})
+    DEFAULT_INSTALL_TIMEOUT: float = 1200.0
+    HEARTBEAT_INTERVAL: float = 30.0
 
     @classmethod
     def managed_services_dir(cls) -> str:
@@ -906,12 +890,35 @@ class PackageManagerService:
             if not clean_v:
                 return
             norm_slot = slot or normalize_version_slot(clean_v)
-            dedup_id = f"{norm_slot or clean_v.lower()}|{formula or source}"
-            # Merge if same exact version already recorded
+            base_v = re.sub(r"_\d+$", "", clean_v).lower()
+            real_p = os.path.realpath(path) if path and os.path.exists(path) else ""
+            dedup_id = f"{norm_slot or base_v}|{formula or source}"
+            # Merge if same version (ignoring Homebrew _N revision), same real binary, or generic system slot duplicate
             for item in found:
-                if item["version"].lower() == clean_v.lower() or (
-                    norm_slot and item.get("slot") == norm_slot and item.get("source") == source
-                ):
+                item_base = re.sub(r"_\d+$", "", item["version"]).lower()
+                item_real = os.path.realpath(item["path"]) if item.get("path") and os.path.exists(item["path"]) else ""
+                same_binary = bool(real_p and item_real and real_p == item_real)
+                same_ver = item["version"].lower() == clean_v.lower() or item_base == base_v
+                same_slot_merge = (
+                    bool(norm_slot)
+                    and item.get("slot") == norm_slot
+                    and (
+                        item.get("source") == source
+                        or source == "system"
+                        or item.get("source") == "system"
+                    )
+                    and (
+                        same_binary
+                        or item_base == base_v
+                        or item_base.startswith(f"{base_v}.")
+                        or base_v.startswith(f"{item_base}.")
+                    )
+                )
+                if same_ver or same_binary or same_slot_merge:
+                    if len(base_v) > len(item_base) and base_v.startswith(f"{item_base}."):
+                        item["version"] = clean_v
+                    if source != "system" and item.get("source") == "system":
+                        item["source"] = source
                     if path and not item.get("path"):
                         item["path"] = path
                     if formula and not item.get("formula"):
@@ -1050,13 +1057,30 @@ class PackageManagerService:
                                 _add(m.group(1), path=exe if os.path.isfile(exe) else pdir, source="system", slot=".".join(m.group(1).split(".")[:2]))
 
         elif key == "java":
-            for jvm_root in ("/Library/Java/JavaVirtualMachines", "/usr/lib/jvm", r"C:\Program Files\Eclipse Adoptium", r"C:\Program Files\Java"):
+            for jvm_root in (
+                "/Library/Java/JavaVirtualMachines",
+                os.path.expanduser("~/Library/Java/JavaVirtualMachines"),
+                "/usr/lib/jvm",
+                r"C:\Program Files\Eclipse Adoptium",
+                r"C:\Program Files\Java",
+            ):
                 if os.path.isdir(jvm_root):
                     try:
                         for d in sorted(os.listdir(jvm_root), reverse=True):
                             m = re.search(r"(\d+(?:\.\d+)*)", d)
-                            if m and os.path.isdir(os.path.join(jvm_root, d)):
-                                _add(m.group(1), path=os.path.join(jvm_root, d), source="jvm", slot=m.group(1).split(".")[0])
+                            full_d = os.path.join(jvm_root, d)
+                            if m and os.path.isdir(full_d):
+                                java_bin_cand = ""
+                                for sub in (
+                                    os.path.join("Contents", "Home", "bin", "java"),
+                                    os.path.join("bin", "java"),
+                                    os.path.join("bin", "java.exe"),
+                                ):
+                                    cand = os.path.join(full_d, sub)
+                                    if os.path.isfile(cand):
+                                        java_bin_cand = cand
+                                        break
+                                _add(m.group(1), path=java_bin_cand or full_d, source="jvm", slot=m.group(1).split(".")[0])
                     except OSError:
                         pass
 
@@ -1225,13 +1249,63 @@ class PackageManagerService:
         return None
 
     @staticmethod
+    def _is_macos_java_stub(binary_path: str) -> bool:
+        """Return True if binary_path is the macOS /usr/bin/java(c) stub without a working Java Runtime."""
+        if os.name == "nt" or not binary_path:
+            return False
+        norm = os.path.normpath(binary_path)
+        if norm not in ("/usr/bin/java", "/usr/bin/javac"):
+            return False
+        if platform.system().lower() != "darwin" and not os.path.isfile("/usr/libexec/java_home"):
+            return False
+        try:
+            res = subprocess.run(
+                [norm, "-version"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            combined = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
+            if res.returncode != 0 or "unable to locate a java runtime" in combined:
+                return True
+        except Exception:
+            return True
+        return False
+
+    @staticmethod
+    def _binary_path_matches_service(service_key: Optional[str], binary_path: str) -> bool:
+        """Disambiguate shared binary names (e.g. mysqld/mysql symlinks provided by MariaDB)."""
+        if not service_key or not binary_path:
+            return True
+        key = service_key.lower()
+        if key not in ("mysql", "mariadb"):
+            return True
+        try:
+            real_low = os.path.realpath(binary_path).lower()
+        except OSError:
+            real_low = binary_path.lower()
+        base_low = os.path.basename(real_low)
+        if key == "mysql":
+            if "mariadb" in real_low or base_low.startswith("mariadb"):
+                return False
+        elif key == "mariadb":
+            if "mariadb" not in real_low and (
+                "mysql server" in real_low
+                or "/cellar/mysql" in real_low
+                or "/opt/mysql" in real_low
+            ):
+                return False
+        return True
+
+    @staticmethod
     def find_binary(names: List[str], win_globs: Optional[List[str]] = None, service_key: Optional[str] = None) -> Optional[str]:
         if service_key:
             managed_hit = PackageManagerService._find_managed_binary(service_key, names)
-            if managed_hit:
+            if managed_hit and PackageManagerService._binary_path_matches_service(service_key, managed_hit):
                 return managed_hit
 
         extra_dirs: List[str] = []
+        priority_dirs: List[str] = []
         services_root = os.path.join(settings.DATA_DIR, "services")
         if os.path.isdir(services_root):
             try:
@@ -1242,14 +1316,33 @@ class PackageManagerService:
             except OSError:
                 pass
 
+        wants_java = (service_key or "").lower() == "java" or any(
+            n.lower() in ("java", "javac", "java.exe") for n in names
+        )
         if os.name != "nt":
+            if wants_java:
+                java_home = (os.environ.get("JAVA_HOME") or "").strip()
+                if java_home:
+                    priority_dirs.append(os.path.join(java_home, "bin"))
+                for opt_base in ("/opt/homebrew/opt", "/usr/local/opt"):
+                    priority_dirs.extend(sorted(glob.glob(os.path.join(opt_base, "openjdk@*", "bin")), reverse=True))
+                    priority_dirs.append(os.path.join(opt_base, "openjdk", "bin"))
+                for jvm_glob in (
+                    "/Library/Java/JavaVirtualMachines/*/Contents/Home/bin",
+                    os.path.expanduser("~/Library/Java/JavaVirtualMachines/*/Contents/Home/bin"),
+                ):
+                    priority_dirs.extend(sorted(glob.glob(jvm_glob), reverse=True))
+
             extra_dirs.extend([
                 "/usr/sbin",
                 "/sbin",
                 "/usr/local/sbin",
                 "/opt/homebrew/bin",
                 "/opt/homebrew/sbin",
-                "/opt/homebrew/opt/openjdk@21/bin",
+                "/opt/homebrew/opt/openjdk/bin",
+                *sorted(glob.glob("/opt/homebrew/opt/openjdk@*/bin"), reverse=True),
+                "/usr/local/opt/openjdk/bin",
+                *sorted(glob.glob("/usr/local/opt/openjdk@*/bin"), reverse=True),
                 "/opt/homebrew/opt/ruby/bin",
                 "/opt/homebrew/share/flutter/bin",
                 "/usr/local/share/dotnet",
@@ -1282,11 +1375,29 @@ class PackageManagerService:
 
         managed_bin = os.path.join(settings.DATA_DIR, "bin")
         local_bin = os.path.expanduser("~/.local/bin")
-        parts = [managed_bin, local_bin, os.environ.get("PATH", ""), *extra_dirs]
-        search_path = os.pathsep.join(p for p in parts if p)
+        raw_parts = [managed_bin, local_bin, *priority_dirs, os.environ.get("PATH", ""), *extra_dirs]
+        search_dirs: List[str] = []
+        seen_dirs: set = set()
+        for part in raw_parts:
+            if not part:
+                continue
+            for seg in part.split(os.pathsep):
+                seg_clean = seg.strip()
+                if seg_clean and seg_clean not in seen_dirs:
+                    seen_dirs.add(seg_clean)
+                    search_dirs.append(seg_clean)
+
         for name in names:
-            hit = shutil.which(name, path=search_path)
-            if hit:
+            for folder in search_dirs:
+                if not os.path.isdir(folder):
+                    continue
+                hit = shutil.which(name, path=folder)
+                if not hit:
+                    continue
+                if PackageManagerService._is_macos_java_stub(hit):
+                    continue
+                if not PackageManagerService._binary_path_matches_service(service_key, hit):
+                    continue
                 return hit
         if os.name == "nt":
             wg_root = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet\Packages")
@@ -1298,13 +1409,15 @@ class PackageManagerService:
                         os.path.join(wg_root, "*", "*", "bin", name),
                     ):
                         matches = glob.glob(pattern)
-                        if matches:
-                            return matches[0]
+                        for cand in matches:
+                            if PackageManagerService._binary_path_matches_service(service_key, cand):
+                                return cand
         if win_globs:
             for pattern in win_globs:
                 matches = glob.glob(pattern)
-                if matches:
-                    return matches[0]
+                for cand in matches:
+                    if PackageManagerService._binary_path_matches_service(service_key, cand):
+                        return cand
         return None
 
     @staticmethod
@@ -1329,10 +1442,44 @@ class PackageManagerService:
             pass
 
     @staticmethod
+    def _kill_process_tree(proc: Any) -> None:
+        """Terminate the subprocess and any child processes (e.g. brew/curl/apt) to avoid orphan locks."""
+        pid = getattr(proc, "pid", None)
+        if not pid:
+            return
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    @staticmethod
     async def _read_stream_lines(
         stream: Optional[asyncio.StreamReader],
         collector: List[str],
         task_id: Optional[str] = None,
+        activity: Optional[List[float]] = None,
     ) -> None:
         if stream is None:
             return
@@ -1341,6 +1488,8 @@ class PackageManagerService:
             chunk = await stream.read(4096)
             if not chunk:
                 break
+            if activity is not None:
+                activity[0] = time.monotonic()
             buf += chunk
             # Handle both \n and \r progress updates (e.g., winget/curl/docker)
             parts = re.split(rb"[\r\n]+", buf)
@@ -1357,6 +1506,27 @@ class PackageManagerService:
                 PackageManagerService._emit_log(task_id, text)
 
     @staticmethod
+    async def _stream_heartbeat(
+        task_id: Optional[str],
+        start_ts: float,
+        activity: List[float],
+        timeout: float,
+    ) -> None:
+        """Emit periodic liveness updates in task logs during silent downloads (e.g. large Homebrew bottles)."""
+        interval = PackageManagerService.HEARTBEAT_INTERVAL
+        if not task_id or timeout < 60.0 or interval <= 0:
+            return
+        while True:
+            await asyncio.sleep(interval)
+            now = time.monotonic()
+            if (now - activity[0]) >= (interval * 0.8):
+                elapsed = int(now - start_ts)
+                PackageManagerService._emit_log(
+                    task_id,
+                    f"[INFO] Still downloading / installing... ({elapsed}s elapsed)",
+                )
+
+    @staticmethod
     def _run_subprocess_sync_stream(
         cmd: Any,
         *,
@@ -1370,18 +1540,23 @@ class PackageManagerService:
         import threading
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-        proc = subprocess.Popen(
-            cmd,
-            shell=shell,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=creationflags,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "shell": shell,
+            "cwd": cwd,
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "creationflags": creationflags,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         out_lines: List[str] = []
         err_lines: List[str] = []
+        start_ts = time.monotonic()
+        activity = [start_ts]
+        stop_heartbeat = threading.Event()
 
         def _pump(pipe, collector: List[str]) -> None:
             if pipe is None:
@@ -1392,6 +1567,7 @@ class PackageManagerService:
                     chunk = pipe.read(4096)
                     if not chunk:
                         break
+                    activity[0] = time.monotonic()
                     buf += chunk
                     parts = re.split(rb"[\r\n]+", buf)
                     buf = parts.pop()
@@ -1411,21 +1587,39 @@ class PackageManagerService:
                 except Exception:
                     pass
 
+        def _hb() -> None:
+            interval = PackageManagerService.HEARTBEAT_INTERVAL
+            if not task_id or timeout < 60.0 or interval <= 0:
+                return
+            while not stop_heartbeat.wait(interval):
+                now = time.monotonic()
+                if (now - activity[0]) >= (interval * 0.8):
+                    PackageManagerService._emit_log(
+                        task_id,
+                        f"[INFO] Still downloading / installing... ({int(now - start_ts)}s elapsed)",
+                    )
+
         t_out = threading.Thread(target=_pump, args=(proc.stdout, out_lines), daemon=True)
         t_err = threading.Thread(target=_pump, args=(proc.stderr, err_lines), daemon=True)
+        t_hb = threading.Thread(target=_hb, daemon=True)
         t_out.start()
         t_err.start()
+        t_hb.start()
         try:
             rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            stop_heartbeat.set()
+            PackageManagerService._kill_process_tree(proc)
             try:
-                proc.kill()
+                proc.wait(timeout=3.0)
             except Exception:
                 pass
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
             PackageManagerService._emit_log(task_id, f"[ERROR] Command timed out after {int(timeout)}s")
             return -1, "\n".join(out_lines).strip(), f"Command timed out after {int(timeout)}s"
+        finally:
+            stop_heartbeat.set()
 
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
@@ -1438,20 +1632,29 @@ class PackageManagerService:
         cwd: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> Tuple[int, str, str]:
+        proc = None
+        hb_task: Optional[asyncio.Task[None]] = None
+        out_lines: List[str] = []
+        err_lines: List[str] = []
         try:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                cwd=cwd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            shell_kwargs: Dict[str, Any] = {
+                "cwd": cwd,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if os.name != "nt":
+                shell_kwargs["start_new_session"] = True
+            proc = await asyncio.create_subprocess_shell(cmd, **shell_kwargs)
             if task_id:
-                out_lines: List[str] = []
-                err_lines: List[str] = []
+                start_ts = time.monotonic()
+                activity = [start_ts]
+                hb_task = asyncio.create_task(
+                    PackageManagerService._stream_heartbeat(task_id, start_ts, activity, timeout)
+                )
                 await asyncio.wait_for(
                     asyncio.gather(
-                        PackageManagerService._read_stream_lines(proc.stdout, out_lines, task_id),
-                        PackageManagerService._read_stream_lines(proc.stderr, err_lines, task_id),
+                        PackageManagerService._read_stream_lines(proc.stdout, out_lines, task_id, activity),
+                        PackageManagerService._read_stream_lines(proc.stderr, err_lines, task_id, activity),
                         proc.wait(),
                     ),
                     timeout=timeout,
@@ -1473,15 +1676,24 @@ class PackageManagerService:
                 task_id=task_id,
             )
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            if proc is not None:
+                PackageManagerService._kill_process_tree(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except Exception:
+                    pass
             PackageManagerService._emit_log(task_id, f"[ERROR] Command timed out after {int(timeout)}s")
-            return -1, "", f"Command timed out after {int(timeout)}s"
+            return -1, "\n".join(out_lines).strip(), f"Command timed out after {int(timeout)}s"
         except Exception as e:
             PackageManagerService._emit_log(task_id, f"[ERROR] {e}")
             return -1, "", str(e)
+        finally:
+            if hb_task is not None:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except BaseException:
+                    pass
 
     @staticmethod
     async def run_exec(
@@ -1491,21 +1703,30 @@ class PackageManagerService:
         env: Optional[Dict[str, str]] = None,
         task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        proc = None
+        hb_task: Optional[asyncio.Task[None]] = None
+        out_lines: List[str] = []
+        err_lines: List[str] = []
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd_list,
-                cwd=cwd,
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            exec_kwargs: Dict[str, Any] = {
+                "cwd": cwd,
+                "env": env,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            if os.name != "nt":
+                exec_kwargs["start_new_session"] = True
+            proc = await asyncio.create_subprocess_exec(*cmd_list, **exec_kwargs)
             if task_id:
-                out_lines: List[str] = []
-                err_lines: List[str] = []
+                start_ts = time.monotonic()
+                activity = [start_ts]
+                hb_task = asyncio.create_task(
+                    PackageManagerService._stream_heartbeat(task_id, start_ts, activity, timeout)
+                )
                 await asyncio.wait_for(
                     asyncio.gather(
-                        PackageManagerService._read_stream_lines(proc.stdout, out_lines, task_id),
-                        PackageManagerService._read_stream_lines(proc.stderr, err_lines, task_id),
+                        PackageManagerService._read_stream_lines(proc.stdout, out_lines, task_id, activity),
+                        PackageManagerService._read_stream_lines(proc.stderr, err_lines, task_id, activity),
                         proc.wait(),
                     ),
                     timeout=timeout,
@@ -1541,17 +1762,31 @@ class PackageManagerService:
                 PackageManagerService._emit_log(task_id, f"[ERROR] {e}")
                 return {"success": False, "stdout": "", "stderr": str(e), "exit_code": -1}
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            if proc is not None:
+                PackageManagerService._kill_process_tree(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except Exception:
+                    pass
             PackageManagerService._emit_log(task_id, f"[ERROR] Command timed out after {int(timeout)}s")
-            return {"success": False, "stdout": "", "stderr": "Command timed out", "exit_code": -1}
+            return {
+                "success": False,
+                "stdout": "\n".join(out_lines).strip(),
+                "stderr": f"Command timed out after {int(timeout)}s",
+                "exit_code": -1,
+            }
         except FileNotFoundError:
             return {"success": False, "stdout": "", "stderr": f"Command not found: {cmd_list[0]}", "exit_code": -1}
         except Exception as e:
             PackageManagerService._emit_log(task_id, f"[ERROR] {e}")
             return {"success": False, "stdout": "", "stderr": str(e), "exit_code": -1}
+        finally:
+            if hb_task is not None:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except BaseException:
+                    pass
 
     @classmethod
     def _windows_ps_env(cls) -> Dict[str, str]:
@@ -1578,7 +1813,7 @@ class PackageManagerService:
         return text
 
     @classmethod
-    async def _run_windows_elevated(cls, ps_cmd: str, timeout: float = 240.0) -> Dict[str, Any]:
+    async def _run_windows_elevated(cls, ps_cmd: str, timeout: float = 600.0) -> Dict[str, Any]:
         """Run a PowerShell command via UAC RunAs elevation and capture its log & exit code."""
         tmp_dir = tempfile.mkdtemp(prefix="cp_uac_")
         try:
@@ -1642,7 +1877,7 @@ class PackageManagerService:
         cls,
         inner_cmd: str,
         display_cmd: Optional[str] = None,
-        timeout: float = 240.0,
+        timeout: float = 600.0,
         task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         os_name = get_os_type()
@@ -1801,18 +2036,20 @@ class PackageManagerService:
 
         if os_name == "darwin":
             brew_pkg = spec.get("brew_pkg", "")
-            is_cask = spec.get("brew_cask", False)
+            uninstall_pkg = pkg_override or brew_pkg
+            is_cask = spec.get("brew_cask", False) and not pkg_override
             tap = f"brew tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
             if is_cask:
                 install_cmd = f"{tap}brew install --cask {brew_pkg}" if brew_pkg else ""
-                uninstall_cmd = f"brew uninstall --cask {brew_pkg}" if brew_pkg else ""
+                uninstall_cmd = f"brew uninstall --cask {uninstall_pkg}" if uninstall_pkg else ""
             else:
                 install_cmd = f"{tap}brew install {brew_pkg}" if brew_pkg else ""
-                uninstall_cmd = (
-                    f"brew services stop {brew_pkg} 2>/dev/null || true; brew uninstall {brew_pkg}"
-                    if brew_pkg
-                    else ""
-                )
+                if not uninstall_pkg:
+                    uninstall_cmd = ""
+                elif spec.get("serverless") and not spec.get("service_names"):
+                    uninstall_cmd = f"brew uninstall {uninstall_pkg}"
+                else:
+                    uninstall_cmd = f"brew services stop {uninstall_pkg} 2>/dev/null || true; brew uninstall {uninstall_pkg}"
             return install_cmd, uninstall_cmd, "homebrew"
 
         if os_name == "windows":
@@ -2888,6 +3125,42 @@ class PackageManagerService:
         return None
 
     @classmethod
+    async def _detect_binary_version(cls, key: str, binary_path: Optional[str]) -> str:
+        """Probe a native binary for its semantic version string across macOS/Linux."""
+        if not binary_path or not os.path.isfile(binary_path):
+            return ""
+        flag_map = {
+            "nginx": ["-v"],
+            "apache": ["-v"],
+            "php-fpm": ["-v"],
+            "java": ["-version"],
+            "golang": ["version"],
+            "caddy": ["version"],
+            "traefik": ["version"],
+            "memcached": ["-h"],
+            "supervisor": ["--version"],
+            "docker": ["--version"],
+        }
+        args = flag_map.get(key, ["--version"])
+        res = await cls.run_exec([binary_path, *args], timeout=4.0)
+        text = "\n".join(p for p in (res.get("stdout"), res.get("stderr")) if p).strip()
+        low = text.lower()
+        if key == "java" and (not res.get("success") or "unable to locate a java runtime" in low):
+            return ""
+        if key == "mysql" and "mariadb" in low:
+            return ""
+        if key == "mariadb" and "mysql" in low and "mariadb" not in low:
+            return ""
+        if not text and args != ["-v"]:
+            res2 = await cls.run_exec([binary_path, "-v"], timeout=4.0)
+            text = "\n".join(p for p in (res2.get("stdout"), res2.get("stderr")) if p).strip()
+        if not text:
+            return ""
+        first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        m = re.search(r"(\d+\.\d+(?:\.\d+)*)", first_line)
+        return m.group(1) if m else first_line[:32]
+
+    @classmethod
     async def detect_package(cls, name: str) -> Dict[str, Any]:
         key = name.lower()
         spec = PACKAGE_CATALOG.get(key)
@@ -2953,13 +3226,18 @@ class PackageManagerService:
 
             # Fallback to binary lookup (e.g., nvm node, rustup, manual tarballs, official php8.x-fpm)
             if not installed and binary_path:
-                installed = True
+                if key in ("mysql", "mariadb"):
+                    probe = await cls.run_exec([binary_path, "--version"], timeout=4.0)
+                    probe_txt = f"{probe.get('stdout', '')}\n{probe.get('stderr', '')}".lower()
+                    if key == "mysql" and "mariadb" in probe_txt:
+                        binary_path = None
+                    elif key == "mariadb" and "mysql" in probe_txt and "mariadb" not in probe_txt:
+                        binary_path = None
+                if binary_path:
+                    installed = True
 
             if installed and not version and binary_path:
-                _, vout, verr = await cls.run_shell(f'"{binary_path}" --version 2>&1 || "{binary_path}" -v 2>&1', timeout=4.0)
-                first_line = (vout or verr).splitlines()[0] if (vout or verr) else ""
-                if first_line:
-                    version = first_line[:48]
+                version = await cls._detect_binary_version(key, binary_path)
 
             # Check systemd service active state across candidates
             for cand in service_names:
@@ -2993,6 +3271,7 @@ class PackageManagerService:
                     if brew_pkg in brew_map:
                         installed = True
                         version = brew_map[brew_pkg]
+                        matched_pkg = brew_pkg
                     else:
                         prefixes = _BREW_FORMULA_PREFIXES.get(key) or (brew_pkg.split("@")[0],)
                         for f_name, f_ver in brew_map.items():
@@ -3000,13 +3279,29 @@ class PackageManagerService:
                                 installed = True
                                 version = f_ver
                                 brew_pkg = f_name
+                                matched_pkg = f_name
                                 break
                 if installed and not spec.get("serverless") and not spec.get("brew_cask"):
                     _, sout, _ = await cls.run_shell(f'"{brew_bin}" services info {brew_pkg} --json 2>/dev/null', timeout=6.0)
                     if '"running": true' in sout or '"status": "started"' in sout:
                         running = True
             if not installed and binary_path:
-                installed = True
+                if key == "java" and cls._is_macos_java_stub(binary_path):
+                    binary_path = None
+                elif key in ("mysql", "mariadb") and not cls._binary_path_matches_service(key, binary_path):
+                    binary_path = None
+                else:
+                    if key in ("mysql", "mariadb"):
+                        probe = await cls.run_exec([binary_path, "--version"], timeout=4.0)
+                        probe_txt = f"{probe.get('stdout', '')}\n{probe.get('stderr', '')}".lower()
+                        if key == "mysql" and "mariadb" in probe_txt:
+                            binary_path = None
+                        elif key == "mariadb" and "mysql" in probe_txt and "mariadb" not in probe_txt:
+                            binary_path = None
+                    if binary_path:
+                        installed = True
+            if installed and not version and binary_path:
+                version = await cls._detect_binary_version(key, binary_path)
 
         elif os_name == "windows":
             import psutil
@@ -3121,7 +3416,7 @@ class PackageManagerService:
                 if npm_dir and npm_dir not in npm_env.get("PATH", ""):
                     npm_env["PATH"] = f"{npm_dir}{os.pathsep}{npm_env.get('PATH', '')}"
                 cls._emit_log(task_id, f"$ {npm_bin} install -g {npm_pkg}")
-                exec_res = await cls.run_exec([npm_bin, "install", "-g", npm_pkg], timeout=300.0, env=npm_env, task_id=task_id)
+                exec_res = await cls.run_exec([npm_bin, "install", "-g", npm_pkg], timeout=cls.DEFAULT_INSTALL_TIMEOUT, env=npm_env, task_id=task_id)
                 res = {
                     "success": exec_res["success"],
                     "requires_terminal": False,
@@ -3130,7 +3425,7 @@ class PackageManagerService:
                     "message": f"{spec['display_name']} installed globally via npm." if exec_res["success"] else (exec_res["stderr"] or exec_res["stdout"] or "npm global install failed."),
                 }
             else:
-                res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, task_id=task_id)
+                res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, timeout=cls.DEFAULT_INSTALL_TIMEOUT, task_id=task_id)
             after = await cls.detect_package(key)
             res["installed"] = after["installed"] or res.get("success", False)
             res["version"] = after["version"]
@@ -3180,7 +3475,7 @@ class PackageManagerService:
                 if target_wid != wid:
                     win_cmd = win_cmd.replace(wid, target_wid)
 
-            res = await cls.run_privileged(win_cmd, display_cmd=win_cmd, timeout=360.0, task_id=task_id)
+            res = await cls.run_privileged(win_cmd, display_cmd=win_cmd, timeout=cls.DEFAULT_INSTALL_TIMEOUT, task_id=task_id)
             after = await cls.detect_package(key)
             res["installed"] = after["installed"] or bool(res.get("success"))
             res["version"] = after["version"]
@@ -3237,7 +3532,7 @@ class PackageManagerService:
                 svc = spec["service_names"][0]
                 inner_cmd += f" && (systemctl enable --now {svc} 2>/dev/null || true)"
 
-            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd, task_id=task_id)
+            res = await cls.run_privileged(inner_cmd, display_cmd=install_cmd, timeout=cls.DEFAULT_INSTALL_TIMEOUT, task_id=task_id)
         elif os_name == "darwin":
             brew_bin = cls._find_brew_bin()
             if not brew_bin:
@@ -3253,18 +3548,33 @@ class PackageManagerService:
                 if not spec.get("brew_cask")
                 else brew_pkg
             )
-            tap = f"brew tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
+            brew_env_prefix = (
+                "HOMEBREW_NO_AUTO_UPDATE=1 "
+                "HOMEBREW_NO_ENV_HINTS=1 "
+                "HOMEBREW_NO_INSTALL_CLEANUP=1 "
+                "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 "
+                "HOMEBREW_CURL_RETRIES=3"
+            )
+            brew_exec = f'{brew_env_prefix} "{brew_bin}"'
+            tap_display = f"brew tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
+            tap_inner = f"{brew_exec} tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
             if spec.get("brew_cask"):
-                versioned_display = f"{tap}brew install --cask {target_formula}"
+                versioned_display = f"{tap_display}brew install --cask {target_formula}"
+                inner_cmd = f"{tap_inner}{brew_exec} install --cask {target_formula}"
             else:
-                versioned_display = f"{tap}brew install {target_formula}"
-            inner_cmd = versioned_display.replace("brew ", f'HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ENV_HINTS=1 "{brew_bin}" ')
+                versioned_display = f"{tap_display}brew install {target_formula}"
+                inner_cmd = f"{tap_inner}{brew_exec} install {target_formula}"
             if not spec.get("serverless") and not spec.get("brew_cask") and target_formula:
                 inner_cmd += f' && ("{brew_bin}" services start {target_formula} 2>/dev/null || true)'
-            res = await cls.run_privileged(inner_cmd, display_cmd=versioned_display, task_id=task_id)
+            res = await cls.run_privileged(
+                inner_cmd,
+                display_cmd=versioned_display,
+                timeout=cls.DEFAULT_INSTALL_TIMEOUT,
+                task_id=task_id,
+            )
             await cls._get_brew_installed_map(force=True)
         else:
-            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, task_id=task_id)
+            res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, timeout=cls.DEFAULT_INSTALL_TIMEOUT, task_id=task_id)
 
         after = await cls.detect_package(key)
         res["installed"] = after["installed"]
@@ -3365,8 +3675,11 @@ class PackageManagerService:
                         target_formula = cand
                 if brew_bin and target_formula:
                     disp = f"brew uninstall {target_formula}"
-                    inner = f'"{brew_bin}" services stop {target_formula} 2>/dev/null || true; "{brew_bin}" uninstall {target_formula}'
-                    res = await cls.run_privileged(inner, display_cmd=disp)
+                    if spec.get("serverless") and not spec.get("service_names"):
+                        inner = f'"{brew_bin}" uninstall {target_formula}'
+                    else:
+                        inner = f'"{brew_bin}" services stop {target_formula} 2>/dev/null || true; "{brew_bin}" uninstall {target_formula}'
+                    res = await cls.run_privileged(inner, display_cmd=disp, timeout=300.0)
                     await cls._get_brew_installed_map(force=True)
                     after = await cls.detect_package(key)
                     res["installed"] = after["installed"]
@@ -3420,7 +3733,7 @@ class PackageManagerService:
                         "message": f"{spec['display_name']} portable native installation removed cleanly.",
                     }
 
-        # Find which apt/dnf package is actually installed if alternatives exist
+        # Find which apt/dnf/brew package is actually installed if alternatives/versioned formulas exist
         pkg_override = None
         if os_name == "linux" and shutil.which("dpkg-query"):
             candidates = []
@@ -3434,6 +3747,17 @@ class PackageManagerService:
                     installed_pkgs.append(cp)
             if installed_pkgs:
                 pkg_override = " ".join(installed_pkgs)
+        elif os_name == "darwin" and spec.get("brew_pkg") and not spec.get("brew_cask"):
+            brew_map = await cls._get_brew_installed_map()
+            default_brew = str(spec["brew_pkg"])
+            if default_brew in brew_map:
+                pkg_override = default_brew
+            else:
+                prefixes = _BREW_FORMULA_PREFIXES.get(key) or (default_brew.split("@")[0],)
+                for f_name in brew_map:
+                    if any(f_name == p or f_name.startswith(f"{p}@") for p in prefixes):
+                        pkg_override = f_name
+                        break
 
         _, uninstall_cmd, manager = cls._build_commands(spec, os_name, active_service, pkg_override, pkg_key=key)
         if not uninstall_cmd:
@@ -3499,6 +3823,14 @@ class PackageManagerService:
                 else uninstall_cmd
             )
             res = await cls.run_privileged(inner_cmd, display_cmd=uninstall_cmd)
+        elif os_name == "darwin":
+            brew_bin = cls._find_brew_bin()
+            if brew_bin:
+                inner_cmd = re.sub(r"(?<![/\w-])brew ", f'"{brew_bin}" ', uninstall_cmd)
+            else:
+                inner_cmd = uninstall_cmd
+            res = await cls.run_privileged(inner_cmd, display_cmd=uninstall_cmd, timeout=300.0)
+            await cls._get_brew_installed_map(force=True)
         else:
             res = await cls.run_privileged(uninstall_cmd, display_cmd=uninstall_cmd)
 

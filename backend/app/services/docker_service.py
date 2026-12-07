@@ -1460,9 +1460,9 @@ services:
         PackageManagerService._emit_log(task_id, f"$ docker pull {image}")
         PackageManagerService._emit_progress(task_id, 10)
         if task_id:
-            pull_res = await PackageManagerService.run_exec(["docker", "pull", image], timeout=240.0, task_id=task_id)
+            pull_res = await PackageManagerService.run_exec(["docker", "pull", image], timeout=900.0, task_id=task_id)
         else:
-            pull_res = await cls.run_cmd(["docker", "pull", image], timeout=240.0)
+            pull_res = await cls.run_cmd(["docker", "pull", image], timeout=900.0)
         if not pull_res["success"]:
             return {
                 "success": False,

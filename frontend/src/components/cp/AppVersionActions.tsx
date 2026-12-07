@@ -174,7 +174,12 @@ export function AppVersionActions({
     }
   };
 
-  const activeCmdHint = isModeInstalled ? uninstallCommand : installCommand;
+  const activeCmdHint =
+    multiVersion && isModeInstalled && !selectedVersionInstalled
+      ? installCommand
+      : isModeInstalled
+      ? uninstallCommand
+      : installCommand;
   const totalInstalledVersions = (installedVersions || []).length;
 
   return (
@@ -345,7 +350,7 @@ export function AppVersionActions({
               onClick={onManageVersions}
             >
               <Layers className="h-3.5 w-3.5" />
-              Versions ({Math.max(totalInstalledVersions, 1)})
+              {totalInstalledVersions > 0 ? `Versions (${totalInstalledVersions})` : "Versions"}
             </Button>
           ) : isModeInstalled && onUninstall ? (
             <Button

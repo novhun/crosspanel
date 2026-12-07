@@ -172,10 +172,10 @@ export const dockerApi = {
     apiClient.post<{ success: boolean; message: string }>(`/docker/daemon/${action}`),
 
   installDocker: () =>
-    apiClient.post<DockerLifecycleResponse>("/docker/install", undefined, { timeoutMs: 600000 }),
+    apiClient.post<DockerLifecycleResponse>("/docker/install", undefined, { timeoutMs: 1800000 }),
 
   upgradeDocker: () =>
-    apiClient.post<DockerLifecycleResponse>("/docker/upgrade", undefined, { timeoutMs: 600000 }),
+    apiClient.post<DockerLifecycleResponse>("/docker/upgrade", undefined, { timeoutMs: 1800000 }),
 
   uninstallDocker: () =>
     apiClient.post<DockerLifecycleResponse>("/docker/uninstall", undefined, { timeoutMs: 300000 }),

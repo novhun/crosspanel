@@ -18,6 +18,8 @@ export default defineConfig({
           target: "http://127.0.0.1:8000",
           changeOrigin: true,
           ws: true,
+          timeout: 1800000,
+          proxyTimeout: 1800000,
         },
       },
     },
