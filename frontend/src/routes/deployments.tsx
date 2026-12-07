@@ -120,6 +120,7 @@ function runtimeFrameworkLogos(runtimeName: string): { key: string; label: strin
     return [
       { key: "nextjs", label: "Next.js" },
       { key: "nuxtjs", label: "Nuxt" },
+      { key: "angular", label: "Angular / AngularJS" },
       { key: "react", label: "React" },
       { key: "vue", label: "Vue.js" },
       { key: "vite", label: "Vite" },

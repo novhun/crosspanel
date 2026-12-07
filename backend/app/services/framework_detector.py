@@ -495,6 +495,115 @@ def _is_next_static_export(work_dir: str) -> bool:
     return False
 
 
+def _read_angular_json_output_base(work_dir: str) -> Tuple[str, str]:
+    """Return (base_output_rel, browser_sub_rel) from angular.json if present."""
+    ang_path = os.path.join(work_dir, "angular.json")
+    raw = _read_text_safe(ang_path, limit=131072)
+    if not raw:
+        return "", ""
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return "", ""
+        projects = data.get("projects")
+        if not isinstance(projects, dict) or not projects:
+            return "", ""
+        default_proj = str(data.get("defaultProject") or "").strip()
+        proj_cfg = projects.get(default_proj) if default_proj in projects else next(iter(projects.values()))
+        if not isinstance(proj_cfg, dict):
+            return "", ""
+        architect = proj_cfg.get("architect") or proj_cfg.get("targets") or {}
+        build_cfg = architect.get("build") if isinstance(architect, dict) else {}
+        opts = build_cfg.get("options") if isinstance(build_cfg, dict) else {}
+        out_path = opts.get("outputPath") if isinstance(opts, dict) else None
+        if isinstance(out_path, str) and out_path.strip():
+            return out_path.strip().replace("\\", "/").strip("/"), "browser"
+        if isinstance(out_path, dict):
+            base = str(out_path.get("base") or "").strip().replace("\\", "/").strip("/")
+            browser = str(out_path.get("browser") or "browser").strip().replace("\\", "/").strip("/")
+            return base, browser
+    except Exception:
+        pass
+    return "", ""
+
+
+def find_angular_output_dir(work_dir: str, output_dir: str = "./") -> Tuple[str, str]:
+    """Return (browser_dir, ssr_entry_file) for Angular 12-19+ (CSR/SSR) and AngularJS 1.x apps."""
+    if not os.path.isdir(work_dir):
+        return "", ""
+
+    base_rel, browser_sub = _read_angular_json_output_base(work_dir)
+    ssr_candidates: List[str] = []
+    browser_candidates: List[str] = []
+
+    if base_rel:
+        base_abs = os.path.join(work_dir, *base_rel.split("/"))
+        ssr_candidates.extend([
+            os.path.join(base_abs, "server", "server.mjs"),
+            os.path.join(base_abs, "server", "main.js"),
+        ])
+        if browser_sub:
+            browser_candidates.append(os.path.join(base_abs, *browser_sub.split("/")))
+        browser_candidates.extend([
+            os.path.join(base_abs, "browser"),
+            base_abs,
+        ])
+
+    out_clean = (output_dir or "").strip()
+    if out_clean and out_clean not in ("./", "."):
+        out_abs = os.path.join(work_dir, out_clean)
+        ssr_candidates.extend([
+            os.path.join(out_abs, "server", "server.mjs"),
+            os.path.join(out_abs, "server", "main.js"),
+        ])
+        browser_candidates.extend([
+            os.path.join(out_abs, "browser"),
+            out_abs,
+        ])
+
+    dist_root = os.path.join(work_dir, "dist")
+    if os.path.isdir(dist_root):
+        try:
+            for entry in sorted(os.listdir(dist_root)):
+                sub = os.path.join(dist_root, entry)
+                if os.path.isdir(sub):
+                    ssr_candidates.append(os.path.join(sub, "server", "server.mjs"))
+                    ssr_candidates.append(os.path.join(sub, "server", "main.js"))
+                    browser_candidates.append(os.path.join(sub, "browser"))
+                    browser_candidates.append(sub)
+        except OSError:
+            pass
+        browser_candidates.append(os.path.join(dist_root, "browser"))
+        browser_candidates.append(dist_root)
+
+    browser_candidates.extend([
+        os.path.join(work_dir, "build"),
+        os.path.join(work_dir, "www"),
+        os.path.join(work_dir, "public"),
+        os.path.join(work_dir, "app"),
+        work_dir,
+    ])
+
+    ssr_entry = next((p for p in ssr_candidates if os.path.isfile(p)), "")
+    browser_dir = next((d for d in browser_candidates if os.path.isfile(os.path.join(d, "index.html"))), "")
+    return browser_dir, ssr_entry
+
+
+def _is_static_angularjs_project(work_dir: str) -> bool:
+    """Detect AngularJS 1.x projects using bower.json or ng-app/angular.js in index.html."""
+    bower_txt = _read_text_safe(os.path.join(work_dir, "bower.json"), limit=32768).lower()
+    if bower_txt and '"angular"' in bower_txt:
+        return True
+    for rel in ("index.html", os.path.join("app", "index.html"), os.path.join("public", "index.html"), os.path.join("www", "index.html")):
+        html = _read_text_safe(os.path.join(work_dir, rel), limit=32768)
+        if not html:
+            continue
+        low = html.lower()
+        if re.search(r"\bng-app\b|\bdata-ng-app\b", low) or re.search(r"angular(?:\.min)?\.js\b", low):
+            return True
+    return False
+
+
 def detect_project_framework(work_dir: str) -> Dict[str, Any]:
     """Inspect a project directory and auto-detect framework, runtime, package manager, and defaults."""
     if not os.path.isdir(work_dir):
@@ -690,11 +799,54 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             return {
                 "framework": "vue",
                 "display_name": "Vue.js",
+                "icon": "vue",
                 "runtime": "Node.js",
                 "package_manager": pm_name,
                 "output_directory": "dist",
                 "is_static_spa": True,
                 "entry_target": "",
+                "scripts": scripts,
+            }
+
+        # Modern Angular (Angular 12-19+ CLI, CSR SPA or SSR)
+        if "@angular/core" in deps or "@angular/cli" in deps or os.path.isfile(os.path.join(work_dir, "angular.json")):
+            has_ssr = (
+                "@angular/ssr" in deps
+                or "@nguniversal/express-engine" in deps
+                or os.path.isfile(os.path.join(work_dir, "server.ts"))
+                or os.path.isfile(os.path.join(work_dir, "src", "server.ts"))
+            )
+            base_rel, browser_sub = _read_angular_json_output_base(work_dir)
+            default_out = f"{base_rel}/{browser_sub}".strip("/") if base_rel else "dist"
+            return {
+                "framework": "angular",
+                "display_name": "Angular SSR" if has_ssr else "Angular",
+                "icon": "angular",
+                "runtime": "Node.js",
+                "package_manager": pm_name,
+                "output_directory": default_out,
+                "is_static_spa": not has_ssr,
+                "entry_target": f"{base_rel}/server/server.mjs" if (has_ssr and base_rel) else "",
+                "scripts": scripts,
+            }
+
+        # Legacy AngularJS 1.x (package.json with 'angular')
+        if "angular" in deps or _is_static_angularjs_project(work_dir):
+            has_node_srv = (
+                "express" in deps
+                or "fastify" in deps
+                or "koa" in deps
+                or "@hapi/hapi" in deps
+            )
+            return {
+                "framework": "angularjs",
+                "display_name": "AngularJS",
+                "icon": "angular",
+                "runtime": "Node.js",
+                "package_manager": pm_name,
+                "output_directory": "dist",
+                "is_static_spa": not has_node_srv,
+                "entry_target": str(pkg.get("main") or ""),
                 "scripts": scripts,
             }
 
@@ -703,6 +855,7 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             return {
                 "framework": "react",
                 "display_name": "Vite SPA",
+                "icon": "vite",
                 "runtime": "Node.js",
                 "package_manager": pm_name,
                 "output_directory": "dist",
@@ -711,13 +864,10 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
                 "scripts": scripts,
             }
 
-        # Generic Node.js / Express / NestJS / Fastify / Hono / Angular
+        # Generic Node.js / Express / NestJS / Fastify / Hono
         if "@nestjs/core" in deps:
             display = "NestJS"
             icon = "nestjs"
-        elif "@angular/core" in deps:
-            display = "Angular"
-            icon = "angular"
         elif "fastify" in deps:
             display = "Fastify"
             icon = "fastify"
@@ -846,6 +996,20 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "scripts": {},
         }
 
+    # 9d. Static / Bower AngularJS 1.x (no package.json)
+    if _is_static_angularjs_project(work_dir):
+        return {
+            "framework": "angularjs",
+            "display_name": "AngularJS",
+            "icon": "angular",
+            "runtime": "Static site",
+            "package_manager": "",
+            "output_directory": "./",
+            "is_static_spa": True,
+            "entry_target": "",
+            "scripts": {},
+        }
+
     # 10. Static site
     return {
         "framework": "static",
@@ -889,6 +1053,7 @@ def resolve_framework_icon(
         ("react", "react"),
         ("vue", "vue"),
         ("nestjs", "nestjs"),
+        ("angularjs", "angular"),
         ("angular", "angular"),
         ("fastify", "fastify"),
         ("hono", "hono"),
@@ -1165,6 +1330,72 @@ def generate_framework_dockerfile(
             f"EXPOSE {port}\n"
             'CMD ["node", ".output/server/index.mjs"]\n',
             "Generated Nuxt Nitro multi-stage Dockerfile",
+        )
+    if fw in ("angular", "angularjs"):
+        has_pkg_json = os.path.isfile(os.path.join(work_dir, "package.json"))
+        nginx_spa_conf = (
+            f"server {{\n"
+            f"    listen {port};\n"
+            f"    server_name _;\n"
+            f"    root /usr/share/nginx/html;\n"
+            f"    index index.html;\n"
+            f"    location / {{\n"
+            f"        try_files $uri $uri/ /index.html;\n"
+            f"    }}\n"
+            f"}}\n"
+        )
+        if fw == "angular" and not fw_info.get("is_static_spa"):
+            return (
+                "FROM node:20-alpine AS build\n"
+                "WORKDIR /app\n"
+                "COPY package*.json ./\n"
+                "RUN npm install --legacy-peer-deps || npm install\n"
+                "COPY . .\n"
+                "ENV NG_CLI_ANALYTICS=false\n"
+                "RUN npm run build || npx ng build --configuration production\n"
+                "FROM node:20-alpine\n"
+                "WORKDIR /app\n"
+                "COPY --from=build /app/dist ./dist\n"
+                "COPY --from=build /app/node_modules ./node_modules\n"
+                f"ENV PORT={port} HOST=0.0.0.0 NODE_ENV=production\n"
+                f"EXPOSE {port}\n"
+                'CMD ["sh", "-c", "SRV=$(find dist -maxdepth 3 \\( -name server.mjs -o -name main.js \\) -path \'*/server/*\' | head -n 1); exec node \\"$SRV\\""]\n',
+                "Generated Angular SSR multi-stage Dockerfile",
+            )
+        with open(os.path.join(work_dir, ".crosspanel_nginx.conf"), "w", encoding="utf-8") as nf:
+            nf.write(nginx_spa_conf)
+        if not has_pkg_json:
+            return (
+                "FROM nginx:alpine\n"
+                "COPY .crosspanel_nginx.conf /etc/nginx/conf.d/default.conf\n"
+                "COPY . /usr/share/nginx/html\n"
+                f"EXPOSE {port}\n",
+                "Generated AngularJS static SPA Dockerfile with Nginx fallback",
+            )
+        build_step = (
+            "RUN npm run build || npx ng build --configuration production"
+            if fw == "angular"
+            else "RUN (npm run build 2>/dev/null || true)"
+        )
+        collect_cmd = (
+            "mkdir -p /out && "
+            "IDX=$(find dist build www public . -maxdepth 4 -name index.html ! -path './node_modules/*' | head -n 1) && "
+            "SRC_DIR=$(dirname \"$IDX\") && cp -r \"$SRC_DIR\"/. /out/"
+        )
+        return (
+            "FROM node:20-alpine AS build\n"
+            "WORKDIR /app\n"
+            "COPY package*.json ./\n"
+            "RUN npm install --legacy-peer-deps || npm install\n"
+            "COPY . .\n"
+            "ENV NG_CLI_ANALYTICS=false\n"
+            f"{build_step}\n"
+            f"RUN {collect_cmd}\n"
+            "FROM nginx:alpine\n"
+            "COPY .crosspanel_nginx.conf /etc/nginx/conf.d/default.conf\n"
+            "COPY --from=build /out /usr/share/nginx/html\n"
+            f"EXPOSE {port}\n",
+            f"Generated {fw_info.get('display_name', 'Angular')} multi-stage Dockerfile with Nginx SPA fallback",
         )
     if fw in ("react", "vue", "svelte", "astro") and fw_info.get("is_static_spa"):
         out_dir = fw_info.get("output_directory") or "dist"

@@ -36,7 +36,7 @@ export const demoProjects: DeployProject[] = [
 ];
 
 export const runtimes: { name: string; versions: string[]; note: string }[] = [
-  { name: "Node.js", versions: ["18", "20", "22"], note: "npm, pnpm, bun build & start scripts" },
+  { name: "Node.js", versions: ["18", "20", "22"], note: "Next.js, Nuxt, Angular/AngularJS, React, Vue & Express" },
   { name: "Python", versions: ["3.10", "3.11", "3.12"], note: "pip / requirements.txt, gunicorn, uvicorn" },
   { name: "PHP", versions: ["8.1", "8.2", "8.3"], note: "Composer, PHP-FPM, Laravel & WordPress" },
   { name: "Go", versions: ["1.21", "1.22", "1.23"], note: "go build, single binary output" },

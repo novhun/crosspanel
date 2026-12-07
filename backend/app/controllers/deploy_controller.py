@@ -61,6 +61,7 @@ from app.services.framework_detector import (
     detect_launch_path,
     detect_node_package_manager,
     detect_project_framework,
+    find_angular_output_dir,
     find_django_wsgi_module,
     find_fastapi_target,
     find_flask_target,
@@ -977,6 +978,29 @@ def _infer_start_command(
         if pm_bin and "start" in scripts:
             return node_run_command(pm_name, pm_bin, "start")
 
+    # 4b. Angular (12-19+ CSR SPA or SSR) & AngularJS 1.x
+    if fw in ("angular", "angularjs"):
+        node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        browser_dir, ssr_entry = find_angular_output_dir(work_dir, output_dir)
+        if ssr_entry and os.path.isfile(ssr_entry):
+            return f'"{node_bin}" "{ssr_entry}"'
+        if fw == "angularjs" and not info.get("is_static_spa"):
+            pm_name, pm_bin = detect_node_package_manager(work_dir)
+            scripts = info.get("scripts") or {}
+            if pm_bin and "start" in scripts:
+                return node_run_command(pm_name, pm_bin, "start")
+            for rel in ("server.js", "app.js", "index.js", "dist/server.js"):
+                cand = os.path.join(work_dir, rel)
+                if os.path.isfile(cand):
+                    return f'"{node_bin}" "{cand}"'
+        if browser_dir and os.path.isfile(os.path.join(browser_dir, "index.html")):
+            spa_script = _ensure_spa_server_script(app_dir or work_dir)
+            return f'"{sys.executable}" "{spa_script}" --dir "{browser_dir}" --port {port}'
+        pm_name, pm_bin = detect_node_package_manager(work_dir)
+        scripts = info.get("scripts") or {}
+        if pm_bin and "start" in scripts:
+            return node_run_command(pm_name, pm_bin, "start")
+
     # 4. React (Vite / CRA), Vue, SvelteKit, Astro
     if fw in ("react", "vue", "svelte", "astro"):
         node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
@@ -996,6 +1020,29 @@ def _infer_start_command(
                 if cand and os.path.isfile(os.path.join(cand, "index.html")):
                     spa_script = _ensure_spa_server_script(app_dir or work_dir)
                     return f'"{sys.executable}" "{spa_script}" --dir "{cand}" --port {port}'
+        pm_name, pm_bin = detect_node_package_manager(work_dir)
+        scripts = info.get("scripts") or {}
+        if pm_bin and "start" in scripts:
+            return node_run_command(pm_name, pm_bin, "start")
+
+    # 4b. Angular (12-19+ CSR SPA or SSR) & AngularJS 1.x
+    if fw in ("angular", "angularjs"):
+        node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        browser_dir, ssr_entry = find_angular_output_dir(work_dir, output_dir)
+        if ssr_entry and os.path.isfile(ssr_entry):
+            return f'"{node_bin}" "{ssr_entry}"'
+        if fw == "angularjs" and not info.get("is_static_spa"):
+            pm_name, pm_bin = detect_node_package_manager(work_dir)
+            scripts = info.get("scripts") or {}
+            if pm_bin and "start" in scripts:
+                return node_run_command(pm_name, pm_bin, "start")
+            for rel in ("server.js", "app.js", "index.js", "dist/server.js"):
+                cand = os.path.join(work_dir, rel)
+                if os.path.isfile(cand):
+                    return f'"{node_bin}" "{cand}"'
+        if browser_dir and os.path.isfile(os.path.join(browser_dir, "index.html")):
+            spa_script = _ensure_spa_server_script(app_dir or work_dir)
+            return f'"{sys.executable}" "{spa_script}" --dir "{browser_dir}" --port {port}'
         pm_name, pm_bin = detect_node_package_manager(work_dir)
         scripts = info.get("scripts") or {}
         if pm_bin and "start" in scripts:
@@ -1995,7 +2042,7 @@ async def _execute_deployment_build(
         app_row.runtime = "C# (.NET)"
     elif fw in ("spring", "java", "quarkus", "micronaut") and app_row.runtime != "Docker":
         app_row.runtime = "Java"
-    elif fw in ("laravel", "django", "fastapi", "flask", "nextjs", "nuxt", "react", "vue", "svelte", "astro") and app_row.runtime != "Docker":
+    elif fw in ("laravel", "django", "fastapi", "flask", "nextjs", "nuxt", "react", "vue", "svelte", "astro", "angular", "angularjs") and app_row.runtime != "Docker":
         detected_rt = fw_info.get("runtime")
         if detected_rt and (not app_row.runtime or app_row.runtime in ("Static site", "Node.js", "Python", "PHP")):
             app_row.runtime = detected_rt
@@ -2003,7 +2050,7 @@ async def _execute_deployment_build(
     if is_flutter and (not app_row.output_directory or app_row.output_directory in ("./", ".")) and has_pubspec:
         app_row.output_directory = "build/web"
     elif fw_info.get("output_directory") and (not app_row.output_directory or app_row.output_directory in ("./", ".")):
-        if fw in ("react", "vue", "svelte", "astro", "laravel"):
+        if fw in ("react", "vue", "svelte", "astro", "angular", "laravel"):
             app_row.output_directory = fw_info["output_directory"]
 
     # Load .env.example defaults first (user-configured CrossPanel env vars always take priority)
@@ -2027,6 +2074,8 @@ async def _execute_deployment_build(
         env_map.setdefault("NUXT_TELEMETRY_DISABLED", "1")
     elif fw == "nextjs":
         env_map.setdefault("NEXT_TELEMETRY_DISABLED", "1")
+    elif fw == "angular":
+        env_map.setdefault("NG_CLI_ANALYTICS", "false")
     elif fw == "django":
         env_map.setdefault("DJANGO_ALLOWED_HOSTS", "*")
         env_map.setdefault("PYTHONUNBUFFERED", "1")
@@ -2230,8 +2279,8 @@ async def _execute_deployment_build(
                             if not await _run_shell_step(f'"{flutter_bin}" build web --release', work_dir, env_map, log_lines, "flutter build web", timeout=420.0):
                                 build_ok = False
 
-            # Auto-install & Auto-build for Next.js, Nuxt, React/Vite/Vue/Svelte/Astro, Node.js
-            if build_ok and fw in ("nextjs", "nuxt", "react", "vue", "svelte", "astro", "node"):
+            # Auto-install & Auto-build for Next.js, Nuxt, Angular, AngularJS, React/Vite/Vue/Svelte/Astro, Node.js
+            if build_ok and fw in ("nextjs", "nuxt", "angular", "angularjs", "react", "vue", "svelte", "astro", "node") and os.path.isfile(os.path.join(work_dir, "package.json")):
                 pm_name, pm_bin = detect_node_package_manager(work_dir)
                 scripts = fw_info.get("scripts") or {}
                 if not pm_bin:
@@ -2270,6 +2319,17 @@ async def _execute_deployment_build(
                         elif fw == "nuxt":
                             npx_bin = PackageManagerService.find_binary(["npx", "npx.cmd"]) or "npx"
                             if not await _run_shell_step(f'"{npx_bin}" nuxi build', work_dir, build_env, log_lines, "nuxt build", timeout=420.0):
+                                build_ok = False
+                        elif fw == "angular":
+                            npx_bin = PackageManagerService.find_binary(["npx", "npx.cmd"]) or "npx"
+                            if not await _run_shell_step(
+                                f'"{npx_bin}" ng build --configuration production',
+                                work_dir,
+                                build_env,
+                                log_lines,
+                                "Angular build",
+                                timeout=480.0,
+                            ):
                                 build_ok = False
 
             # Auto-install & Prep for FastAPI, Django, Flask, Python (isolated .venv)
@@ -2568,7 +2628,7 @@ async def _execute_deployment_build(
                             await asyncio.sleep(
                                 1.25
                                 if fw in ("spring", "java", "quarkus", "micronaut")
-                                else (0.85 if fw in ("nextjs", "nuxt", "django", "fastapi", "laravel", "dotnet") else 0.45)
+                                else (0.85 if fw in ("nextjs", "nuxt", "angular", "django", "fastapi", "laravel", "dotnet") else 0.45)
                             )
                             exit_code = proc.poll()
                             if exit_code is None:
@@ -3149,7 +3209,7 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\Program Files\nodejs\node.exe"],
         "version_args": ["-v"],
         "versions": ["18", "20", "22"],
-        "note": "Auto-detects Next.js, Nuxt, React/Vite, Vue, Astro, Express & NestJS",
+        "note": "Auto-detects Next.js, Nuxt, Angular/AngularJS, React/Vite, Vue, Astro, Express & NestJS",
         "default_port": 3000,
         "install_command": "npm install",
         "build_command": "npm run build",
