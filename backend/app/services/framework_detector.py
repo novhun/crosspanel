@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sys
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.package_manager import PackageManagerService
@@ -211,6 +212,272 @@ def find_dotnet_project(work_dir: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _inspect_jar_manifest(jar_path: str) -> Dict[str, str]:
+    """Read key headers from META-INF/MANIFEST.MF inside a .jar/.war archive."""
+    headers: Dict[str, str] = {}
+    try:
+        with zipfile.ZipFile(jar_path, "r") as zf:
+            if "META-INF/MANIFEST.MF" not in zf.namelist():
+                return headers
+            raw = zf.read("META-INF/MANIFEST.MF").decode("utf-8", errors="ignore")
+        # Unfold RFC-style continuation lines (leading space)
+        unfolded: List[str] = []
+        for ln in raw.splitlines():
+            if ln.startswith(" ") and unfolded:
+                unfolded[-1] += ln[1:]
+            else:
+                unfolded.append(ln)
+        for ln in unfolded:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return headers
+
+
+def find_java_runnable_artifact(
+    work_dir: str,
+    output_dir: str = "./",
+    java_framework: str = "",
+) -> Optional[str]:
+    """Locate the best runnable JAR or executable WAR for Spring Boot, Quarkus, Micronaut, or generic Java/Kotlin apps."""
+    if not os.path.isdir(work_dir):
+        return None
+
+    # 1. Quarkus fast-jar layout (`target/quarkus-app/quarkus-run.jar` or `build/quarkus-app/quarkus-run.jar`)
+    quarkus_cands = [
+        os.path.join(work_dir, "target", "quarkus-app", "quarkus-run.jar"),
+        os.path.join(work_dir, "build", "quarkus-app", "quarkus-run.jar"),
+    ]
+    try:
+        for entry in sorted(os.listdir(work_dir)):
+            sub = os.path.join(work_dir, entry)
+            if os.path.isdir(sub) and not entry.startswith("."):
+                quarkus_cands.append(os.path.join(sub, "target", "quarkus-app", "quarkus-run.jar"))
+                quarkus_cands.append(os.path.join(sub, "build", "quarkus-app", "quarkus-run.jar"))
+    except OSError:
+        pass
+    for qc in quarkus_cands:
+        if os.path.isfile(qc):
+            return qc
+
+    # 2. Collect candidate directories (root, output_dir, target, build/libs, plus 1-level multi-module submodules)
+    cand_dirs: List[str] = []
+    out_clean = (output_dir or "").strip()
+    if out_clean and out_clean not in ("./", "."):
+        cand_dirs.append(os.path.join(work_dir, out_clean))
+    cand_dirs.extend([
+        os.path.join(work_dir, "target"),
+        os.path.join(work_dir, "build", "libs"),
+        os.path.join(work_dir, "dist"),
+        os.path.join(work_dir, "out"),
+        work_dir,
+    ])
+    skip_dirs = {".git", ".mvn", ".gradle", "node_modules", ".venv", "venv", "src", "classes", "test-classes"}
+    try:
+        for entry in sorted(os.listdir(work_dir)):
+            if entry in skip_dirs or entry.startswith("."):
+                continue
+            sub = os.path.join(work_dir, entry)
+            if os.path.isdir(sub):
+                cand_dirs.append(os.path.join(sub, "target"))
+                cand_dirs.append(os.path.join(sub, "build", "libs"))
+    except OSError:
+        pass
+
+    ignored_suffixes = (
+        "-plain.jar",
+        "-plain.war",
+        "-sources.jar",
+        "-javadoc.jar",
+        "-tests.jar",
+        "-test.jar",
+        ".jar.original",
+        ".war.original",
+    )
+    ignored_names = {"maven-wrapper.jar", "gradle-wrapper.jar"}
+
+    scored: List[Tuple[int, int, float, str]] = []
+    seen_paths: set = set()
+    for folder in cand_dirs:
+        if not os.path.isdir(folder):
+            continue
+        try:
+            entries = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for fname in entries:
+            low = fname.lower()
+            if not (low.endswith(".jar") or low.endswith(".war")):
+                continue
+            if low in ignored_names or low.startswith("original-") or any(low.endswith(sfx) for sfx in ignored_suffixes):
+                continue
+            full = os.path.join(folder, fname)
+            if not os.path.isfile(full):
+                continue
+            real_p = os.path.realpath(full)
+            if real_p in seen_paths:
+                continue
+            seen_paths.add(real_p)
+            manifest = _inspect_jar_manifest(full)
+            has_spring_boot = bool(manifest.get("Spring-Boot-Version") or manifest.get("Start-Class"))
+            has_main_class = bool(manifest.get("Main-Class"))
+            is_fat_name = any(tag in low for tag in ("-runner.", "-all.", "-fat.", "-shaded.", "-uber.", "-boot."))
+            # Skip non-executable plain library JARs if we have manifest info without Main-Class/Start-Class
+            if has_spring_boot:
+                priority = 400
+            elif has_main_class and is_fat_name:
+                priority = 300
+            elif has_main_class:
+                priority = 200
+            elif low.endswith(".war"):
+                # Non-boot standard WAR can't run via java -jar unless it has Main-Class
+                continue
+            else:
+                priority = 50
+            if java_framework == "spring" and has_spring_boot:
+                priority += 50
+            try:
+                st = os.stat(full)
+                size_b = int(st.st_size)
+                mtime = float(st.st_mtime)
+            except OSError:
+                size_b = 0
+                mtime = 0.0
+            scored.append((priority, size_b, mtime, full))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    return scored[0][3]
+
+
+def _extract_java_version(build_text: str) -> str:
+    for pat in (
+        r"<java\.version>\s*(\d+)\s*</java\.version>",
+        r"<maven\.compiler\.release>\s*(\d+)\s*</maven\.compiler\.release>",
+        r"<maven\.compiler\.source>\s*(?:1\.)?(\d+)\s*</maven\.compiler\.source>",
+        r"JavaLanguageVersion\.of\(\s*(\d+)\s*\)",
+        r"sourceCompatibility\s*=\s*['\"]?(?:JavaVersion\.VERSION_)?(?:1\.)?(\d+)['\"]?",
+        r"jvmToolchain\(\s*(\d+)\s*\)",
+    ):
+        m = re.search(pat, build_text)
+        if m:
+            return m.group(1)
+    return "21"
+
+
+def find_java_project(work_dir: str) -> Optional[Dict[str, Any]]:
+    """Detect Spring Boot, Quarkus, Micronaut, Ktor, Vert.x, or generic Java/Kotlin Maven/Gradle/JAR projects."""
+    if not os.path.isdir(work_dir):
+        return None
+
+    pom_path = os.path.join(work_dir, "pom.xml")
+    gradle_path = os.path.join(work_dir, "build.gradle")
+    gradle_kts_path = os.path.join(work_dir, "build.gradle.kts")
+    has_pom = os.path.isfile(pom_path)
+    has_gradle = os.path.isfile(gradle_path) or os.path.isfile(gradle_kts_path)
+
+    build_texts: List[str] = []
+    if has_pom:
+        build_texts.append(_read_text_safe(pom_path, limit=131072))
+    if os.path.isfile(gradle_path):
+        build_texts.append(_read_text_safe(gradle_path, limit=131072))
+    if os.path.isfile(gradle_kts_path):
+        build_texts.append(_read_text_safe(gradle_kts_path, limit=131072))
+
+    # For multi-module Maven/Gradle repos, also inspect 1-level child build files
+    if has_pom or has_gradle:
+        skip = {".git", ".mvn", ".gradle", "target", "build", "node_modules", ".venv", "venv", "src"}
+        try:
+            for entry in sorted(os.listdir(work_dir)):
+                if entry in skip or entry.startswith("."):
+                    continue
+                sub = os.path.join(work_dir, entry)
+                if not os.path.isdir(sub):
+                    continue
+                for bf in ("pom.xml", "build.gradle", "build.gradle.kts"):
+                    p = os.path.join(sub, bf)
+                    if os.path.isfile(p):
+                        build_texts.append(_read_text_safe(p, limit=65536))
+        except OSError:
+            pass
+
+    combined = "\n".join(build_texts)
+    low = combined.lower()
+
+    build_tool = ""
+    if has_pom:
+        has_mvnw = os.path.isfile(os.path.join(work_dir, "mvnw")) or os.path.isfile(os.path.join(work_dir, "mvnw.cmd"))
+        build_tool = "mvnw" if has_mvnw else "mvn"
+    elif has_gradle:
+        has_gradlew = os.path.isfile(os.path.join(work_dir, "gradlew")) or os.path.isfile(os.path.join(work_dir, "gradlew.bat"))
+        build_tool = "gradlew" if has_gradlew else "gradle"
+
+    if build_tool:
+        java_ver = _extract_java_version(combined)
+        is_war = bool(
+            re.search(r"<packaging>\s*war\s*</packaging>", low)
+            or re.search(r"\b(?:bootwar|id\s*\(?\s*['\"]war['\"]|apply\s+plugin\s*:\s*['\"]war['\"])", low)
+        )
+        if "org.springframework.boot" in low or "spring-boot-starter" in low or "spring-boot-maven-plugin" in low:
+            jfw = "spring"
+            base_label = "Spring Boot"
+        elif "io.quarkus" in low or "quarkus-maven-plugin" in low:
+            jfw = "quarkus"
+            base_label = "Quarkus"
+        elif "io.micronaut" in low or "micronaut-maven-plugin" in low:
+            jfw = "micronaut"
+            base_label = "Micronaut"
+        elif "io.ktor" in low:
+            jfw = "java"
+            base_label = "Ktor"
+        elif "io.vertx" in low:
+            jfw = "java"
+            base_label = "Vert.x"
+        elif "io.javalin" in low:
+            jfw = "java"
+            base_label = "Javalin"
+        elif "io.dropwizard" in low:
+            jfw = "java"
+            base_label = "Dropwizard"
+        else:
+            jfw = "java"
+            base_label = "Java"
+
+        tool_label = "Maven" if build_tool in ("mvnw", "mvn") else "Gradle"
+        out_dir = "target" if tool_label == "Maven" else "build/libs"
+        return {
+            "framework": jfw,
+            "display_name": f"{base_label} ({tool_label})",
+            "build_tool": build_tool,
+            "package_manager": tool_label.lower(),
+            "packaging": "war" if is_war else "jar",
+            "java_version": java_ver,
+            "output_directory": out_dir,
+            "entry_target": "",
+        }
+
+    # Pre-built JAR / executable WAR upload (no pom.xml / build.gradle)
+    prebuilt = find_java_runnable_artifact(work_dir)
+    if prebuilt:
+        manifest = _inspect_jar_manifest(prebuilt)
+        is_spring = bool(manifest.get("Spring-Boot-Version") or manifest.get("Start-Class"))
+        return {
+            "framework": "spring" if is_spring else "java",
+            "display_name": "Spring Boot (JAR)" if is_spring else "Java (JAR)",
+            "build_tool": "jar",
+            "package_manager": "jar",
+            "packaging": "war" if prebuilt.lower().endswith(".war") else "jar",
+            "java_version": "21",
+            "output_directory": "./",
+            "entry_target": os.path.relpath(prebuilt, work_dir).replace("\\", "/"),
+        }
+
+    return None
+
+
 def _has_python_dep(work_dir: str, dep_name: str) -> bool:
     needle = dep_name.lower()
     for fname in ("requirements.txt", "pyproject.toml", "Pipfile", "setup.py"):
@@ -312,6 +579,23 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "output_directory": ".crosspanel_dotnet_out/wwwroot" if is_blazor_wasm else ".crosspanel_dotnet_out",
             "is_static_spa": is_blazor_wasm,
             "entry_target": str(dotnet_info.get("csproj") or ""),
+            "scripts": {},
+        }
+
+    # 3c. Java / Spring Boot / Quarkus / Micronaut / Ktor (Maven, Gradle, or pre-built JAR/WAR)
+    java_info = find_java_project(work_dir)
+    if java_info:
+        return {
+            "framework": str(java_info.get("framework") or "java"),
+            "display_name": str(java_info.get("display_name") or "Java"),
+            "runtime": "Java",
+            "package_manager": str(java_info.get("package_manager") or "maven"),
+            "build_tool": str(java_info.get("build_tool") or ""),
+            "packaging": str(java_info.get("packaging") or "jar"),
+            "java_version": str(java_info.get("java_version") or "21"),
+            "output_directory": str(java_info.get("output_directory") or "target"),
+            "is_static_spa": False,
+            "entry_target": str(java_info.get("entry_target") or ""),
             "scripts": {},
         }
 
@@ -427,11 +711,29 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
                 "scripts": scripts,
             }
 
-        # Generic Node.js / Express / NestJS / Fastify
-        display = "NestJS" if "@nestjs/core" in deps else ("Express" if "express" in deps else "Node.js")
+        # Generic Node.js / Express / NestJS / Fastify / Hono / Angular
+        if "@nestjs/core" in deps:
+            display = "NestJS"
+            icon = "nestjs"
+        elif "@angular/core" in deps:
+            display = "Angular"
+            icon = "angular"
+        elif "fastify" in deps:
+            display = "Fastify"
+            icon = "fastify"
+        elif "hono" in deps:
+            display = "Hono"
+            icon = "hono"
+        elif "express" in deps:
+            display = "Express"
+            icon = "express"
+        else:
+            display = "Node.js"
+            icon = "nodejs"
         return {
             "framework": "node",
             "display_name": display,
+            "icon": icon,
             "runtime": "Node.js",
             "package_manager": pm_name,
             "output_directory": "dist",
@@ -481,11 +783,17 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "scripts": {},
         }
 
-    # 8. Generic PHP
-    if composer_txt or os.path.isfile(os.path.join(work_dir, "index.php")) or os.path.isfile(os.path.join(work_dir, "public", "index.php")):
+    # 8. WordPress & Generic PHP
+    is_wordpress = (
+        os.path.isfile(os.path.join(work_dir, "wp-config.php"))
+        or os.path.isfile(os.path.join(work_dir, "wp-config-sample.php"))
+        or os.path.isdir(os.path.join(work_dir, "wp-includes"))
+    )
+    if is_wordpress or composer_txt or os.path.isfile(os.path.join(work_dir, "index.php")) or os.path.isfile(os.path.join(work_dir, "public", "index.php")):
         return {
             "framework": "php",
-            "display_name": "PHP",
+            "display_name": "WordPress" if is_wordpress else "PHP",
+            "icon": "wordpress" if is_wordpress else "php",
             "runtime": "PHP",
             "package_manager": "composer" if composer_txt else "",
             "output_directory": "public" if os.path.isfile(os.path.join(work_dir, "public", "index.php")) else "./",
@@ -499,6 +807,7 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
         return {
             "framework": "go",
             "display_name": "Go",
+            "icon": "go",
             "runtime": "Go",
             "package_manager": "go",
             "output_directory": "./",
@@ -507,10 +816,41 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
             "scripts": {},
         }
 
+    # 9b. Ruby / Rails
+    gemfile_txt = _read_text_safe(os.path.join(work_dir, "Gemfile"))
+    if gemfile_txt:
+        is_rails = "rails" in gemfile_txt.lower()
+        return {
+            "framework": "ruby",
+            "display_name": "Ruby on Rails" if is_rails else "Ruby",
+            "icon": "rails" if is_rails else "ruby",
+            "runtime": "Ruby",
+            "package_manager": "bundler",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": "",
+            "scripts": {},
+        }
+
+    # 9c. Rust
+    if os.path.isfile(os.path.join(work_dir, "Cargo.toml")):
+        return {
+            "framework": "rust",
+            "display_name": "Rust",
+            "icon": "rust",
+            "runtime": "Rust",
+            "package_manager": "cargo",
+            "output_directory": "./",
+            "is_static_spa": False,
+            "entry_target": "",
+            "scripts": {},
+        }
+
     # 10. Static site
     return {
         "framework": "static",
         "display_name": "Static site",
+        "icon": "html",
         "runtime": "Static site",
         "package_manager": "",
         "output_directory": "./",
@@ -518,6 +858,122 @@ def detect_project_framework(work_dir: str) -> Dict[str, Any]:
         "entry_target": "",
         "scripts": {},
     }
+
+
+def resolve_framework_icon(
+    fw_info: Optional[Dict[str, Any]] = None,
+    template_name: str = "",
+    runtime: str = "",
+) -> str:
+    """Resolve the best SkillIcon key for a project's detected framework (falling back to template/runtime)."""
+    info = fw_info or {}
+    explicit = str(info.get("icon") or "").strip().lower()
+    if explicit and explicit != "html":
+        return explicit
+
+    disp = str(info.get("display_name") or "").lower()
+    fw = str(info.get("framework") or "").lower()
+
+    # Prefer specific detected framework icon over generic runtime
+    for needle, icon in (
+        ("spring", "spring"),
+        ("quarkus", "quarkus"),
+        ("micronaut", "micronaut"),
+        ("ktor", "ktor"),
+        ("vert.x", "vertx"),
+        ("next", "nextjs"),
+        ("nuxt", "nuxtjs"),
+        ("astro", "astro"),
+        ("svelte", "svelte"),
+        ("vite", "vite"),
+        ("react", "react"),
+        ("vue", "vue"),
+        ("nestjs", "nestjs"),
+        ("angular", "angular"),
+        ("fastify", "fastify"),
+        ("hono", "hono"),
+        ("express", "express"),
+        ("laravel", "laravel"),
+        ("wordpress", "wordpress"),
+        ("fastapi", "fastapi"),
+        ("django", "django"),
+        ("flask", "flask"),
+        ("flutter", "flutter"),
+        ("blazor", "blazor"),
+        ("asp.net", "dotnet"),
+        (".net", "dotnet"),
+        ("dotnet", "dotnet"),
+        ("rails", "rails"),
+        ("rust", "rust"),
+    ):
+        if needle in disp or needle == fw:
+            return icon
+
+    if fw in ("go", "ruby", "java", "python", "php"):
+        return fw
+    if fw == "node":
+        return "nodejs"
+
+    # Fall back to one-click catalog template slug if not a generic git/zip project
+    tpl = (template_name or "").strip().lower()
+    if tpl and tpl not in ("git-repo", "zip-upload", "custom", "custom-compose"):
+        tpl_map = {
+            "wordpress": "wordpress",
+            "fastapi": "fastapi",
+            "django": "django",
+            "flask": "flask",
+            "laravel": "laravel",
+            "spring": "spring",
+            "nextjs": "nextjs",
+            "nuxt": "nuxtjs",
+            "react": "react",
+            "vuejs": "vue",
+            "vue": "vue",
+            "svelte": "svelte",
+            "nestjs": "nestjs",
+            "express": "express",
+            "tailwind": "tailwindcss",
+            "supabase": "supabase",
+            "phpmyadmin": "phpmyadmin",
+            "grafana": "grafana",
+            "prometheus": "prometheus",
+            "minio": "minio",
+            "gitea": "gitea",
+            "n8n": "n8n",
+            "portainer": "portainer",
+            "uptime-kuma": "uptime-kuma",
+            "ghost": "ghost",
+        }
+        if tpl in tpl_map:
+            return tpl_map[tpl]
+
+    if explicit:
+        return explicit
+
+    rt = (runtime or "").strip().lower()
+    if "node" in rt:
+        return "nodejs"
+    if "python" in rt:
+        return "python"
+    if "php" in rt:
+        return "php"
+    if "c#" in rt or ".net" in rt or "dotnet" in rt:
+        return "dotnet"
+    if "flutter" in rt or "dart" in rt:
+        return "flutter"
+    if "java" in rt or "spring" in rt:
+        return "java"
+    if "go" in rt:
+        return "go"
+    if "ruby" in rt:
+        return "ruby"
+    if "rust" in rt:
+        return "rust"
+    if "static" in rt:
+        return "html"
+    if "docker" in rt:
+        return "docker"
+    return "docker"
 
 
 def get_venv_bins(work_dir: str) -> Tuple[str, str, str, str]:
@@ -568,6 +1024,59 @@ def detect_launch_path(work_dir: str, framework: str = "") -> str:
                 if re.search(r'\.get\(\s*["\']\/["\']', txt):
                     return ""
                 return "/docs"
+    if framework in ("spring", "java", "quarkus", "micronaut") or any(
+        os.path.isfile(os.path.join(work_dir, f)) for f in ("pom.xml", "build.gradle", "build.gradle.kts")
+    ):
+        res_dirs = [os.path.join(work_dir, "src", "main", "resources")]
+        try:
+            for entry in sorted(os.listdir(work_dir)):
+                cand_res = os.path.join(work_dir, entry, "src", "main", "resources")
+                if os.path.isdir(cand_res):
+                    res_dirs.append(cand_res)
+        except OSError:
+            pass
+        context_path = ""
+        swagger_path = ""
+        for rdir in res_dirs:
+            for fname in ("application.properties", "application.yml", "application.yaml"):
+                fp = os.path.join(rdir, fname)
+                if not os.path.isfile(fp):
+                    continue
+                txt = _read_text_safe(fp, limit=32768)
+                if fname.endswith(".properties"):
+                    m_ctx = re.search(r"^\s*server\.servlet\.context-path\s*=\s*(\S+)", txt, re.MULTILINE)
+                    if m_ctx and not context_path:
+                        context_path = m_ctx.group(1).strip()
+                    m_sw = re.search(r"^\s*springdoc\.swagger-ui\.path\s*=\s*(\S+)", txt, re.MULTILINE)
+                    if m_sw and not swagger_path:
+                        swagger_path = m_sw.group(1).strip()
+                else:
+                    m_ctx = re.search(r"context-path\s*:\s*['\"]?(\/\S*?)['\"]?(?:\s|$)", txt)
+                    if m_ctx and not context_path:
+                        context_path = m_ctx.group(1).strip()
+                    m_sw = re.search(r"swagger-ui\s*:\s*(?:\n\s+[^\n]*)*?\n\s+path\s*:\s*['\"]?(\/\S*?)['\"]?(?:\s|$)", txt)
+                    if m_sw and not swagger_path:
+                        swagger_path = m_sw.group(1).strip()
+        prefix = context_path.rstrip("/") if context_path and context_path != "/" else ""
+        if swagger_path:
+            clean_sw = "/" + swagger_path.lstrip("/")
+            return f"{prefix}{clean_sw}"
+        build_meta = "\n".join(
+            _read_text_safe(os.path.join(work_dir, bf), limit=65536).lower()
+            for bf in ("pom.xml", "build.gradle", "build.gradle.kts")
+        )
+        has_static_root = any(
+            os.path.isfile(os.path.join(rdir, sub, "index.html"))
+            for rdir in res_dirs
+            for sub in ("static", "public", "templates", "META-INF/resources")
+        )
+        if not has_static_root:
+            if "springdoc-openapi" in build_meta or "springfox-swagger-ui" in build_meta:
+                return f"{prefix}/swagger-ui/index.html"
+            if "quarkus-smallrye-openapi" in build_meta:
+                return f"{prefix}/q/swagger-ui"
+        if prefix:
+            return prefix
     return ""
 
 
@@ -712,6 +1221,80 @@ def generate_framework_dockerfile(
             f"EXPOSE {port}\n"
             f"{cmd_line}",
             "Generated Django Dockerfile",
+        )
+    if fw in ("spring", "java", "quarkus", "micronaut"):
+        java_ver = str(fw_info.get("java_version") or "21").strip()
+        if not java_ver.isdigit():
+            java_ver = "21"
+        build_tool = str(fw_info.get("build_tool") or "")
+        packaging = str(fw_info.get("packaging") or "jar")
+        ext = "war" if packaging == "war" else "jar"
+        if fw == "quarkus":
+            run_args = f'["java", "-Dquarkus.http.host=0.0.0.0", "-Dquarkus.http.port={port}", "-jar", "/app/app.{ext}"]'
+        elif fw == "micronaut":
+            run_args = f'["java", "-Dmicronaut.server.host=0.0.0.0", "-Dmicronaut.server.port={port}", "-jar", "/app/app.{ext}"]'
+        elif fw == "spring":
+            run_args = f'["java", "-jar", "/app/app.{ext}", "--server.address=0.0.0.0", "--server.port={port}"]'
+        else:
+            run_args = f'["java", "-jar", "/app/app.{ext}"]'
+
+        pick_jar_shell = (
+            f'ARTIFACT=$(find . -maxdepth 3 \\( -path "*/target/*.{ext}" -o -path "*/build/libs/*.{ext}" \\) '
+            f'! -name "*-plain.*" ! -name "*-sources.*" ! -name "*-javadoc.*" ! -name "original-*" | head -n 1) && '
+            f'cp "$ARTIFACT" /app/app.{ext}'
+        )
+        if build_tool in ("mvnw", "mvn"):
+            builder_img = f"maven:3.9-eclipse-temurin-{java_ver}"
+            build_cmd = (
+                "chmod +x mvnw && ./mvnw -B package -DskipTests"
+                if build_tool == "mvnw" and os.path.isfile(os.path.join(work_dir, "mvnw"))
+                else "mvn -B package -DskipTests"
+            )
+            return (
+                f"FROM {builder_img} AS build\n"
+                "WORKDIR /src\n"
+                "COPY . .\n"
+                f"RUN {build_cmd}\n"
+                f"RUN mkdir -p /app && {pick_jar_shell}\n"
+                f"FROM eclipse-temurin:{java_ver}-jre-alpine\n"
+                "WORKDIR /app\n"
+                f"COPY --from=build /app/app.{ext} /app/app.{ext}\n"
+                f"ENV PORT={port} SERVER_PORT={port} SERVER_ADDRESS=0.0.0.0\n"
+                f"EXPOSE {port}\n"
+                f"ENTRYPOINT {run_args}\n",
+                f"Generated {fw_info.get('display_name', 'Java')} (Java {java_ver} Maven) multi-stage Dockerfile",
+            )
+        if build_tool in ("gradlew", "gradle"):
+            builder_img = f"gradle:8-jdk{java_ver}"
+            gradle_task = ("bootWar" if packaging == "war" else "bootJar") if fw == "spring" else "build"
+            build_cmd = (
+                f"chmod +x gradlew && ./gradlew {gradle_task} -x test --no-daemon"
+                if build_tool == "gradlew" and os.path.isfile(os.path.join(work_dir, "gradlew"))
+                else f"gradle {gradle_task} -x test --no-daemon"
+            )
+            return (
+                f"FROM {builder_img} AS build\n"
+                "WORKDIR /src\n"
+                "COPY . .\n"
+                f"RUN {build_cmd}\n"
+                f"RUN mkdir -p /app && {pick_jar_shell}\n"
+                f"FROM eclipse-temurin:{java_ver}-jre-alpine\n"
+                "WORKDIR /app\n"
+                f"COPY --from=build /app/app.{ext} /app/app.{ext}\n"
+                f"ENV PORT={port} SERVER_PORT={port} SERVER_ADDRESS=0.0.0.0\n"
+                f"EXPOSE {port}\n"
+                f"ENTRYPOINT {run_args}\n",
+                f"Generated {fw_info.get('display_name', 'Java')} (Java {java_ver} Gradle) multi-stage Dockerfile",
+            )
+        entry_jar = str(fw_info.get("entry_target") or f"app.{ext}")
+        return (
+            f"FROM eclipse-temurin:{java_ver}-jre-alpine\n"
+            "WORKDIR /app\n"
+            f"COPY {entry_jar} /app/app.{ext}\n"
+            f"ENV PORT={port} SERVER_PORT={port} SERVER_ADDRESS=0.0.0.0\n"
+            f"EXPOSE {port}\n"
+            f"ENTRYPOINT {run_args}\n",
+            f"Generated {fw_info.get('display_name', 'Java')} (Java {java_ver} JAR) Dockerfile",
         )
     if fw == "laravel":
         return (

@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Btn, Pill, inputCls } from "./ui";
+import { SkillIcon } from "./SkillIcon";
 import { LiveBuildLogDialog } from "./LiveBuildLogDialog";
 import { runtimes, versionsFor, statusTone, type DeployProject } from "./deploy-data";
 import { defaultProjectSettings, projectSettingsStore, validateProjectSettings, type ProjectSettings } from "./project-settings-data";
@@ -248,15 +249,27 @@ export function ProjectSettingsWorkspace({
       </Link>
 
       <header className="mb-6 flex flex-wrap items-start justify-between gap-4 border-b border-border pb-6">
-        <div className="min-w-0">
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            <Pill tone="primary">Project settings</Pill>
-            <Pill tone={statusTone(project.status)}>{project.status}</Pill>
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="grid size-12 shrink-0 place-items-center rounded-xl border border-border/60 bg-card/80 p-1.5">
+            <SkillIcon
+              name={project.frameworkIcon || project.framework || baseline.runtime}
+              size={34}
+              alt={`${project.frameworkName || baseline.runtime} logo`}
+            />
           </div>
-          <h1 className="break-words font-display text-2xl font-bold">{baseline.name}</h1>
-          <p className="mt-2 break-all text-sm text-muted-foreground">
-            {baseline.domain} <span className="px-2">·</span> {baseline.runtime} {baseline.version}
-          </p>
+          <div className="min-w-0">
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <Pill tone="primary">Project settings</Pill>
+              <Pill tone={statusTone(project.status)}>{project.status}</Pill>
+              {project.frameworkName && project.frameworkName.toLowerCase() !== baseline.runtime.toLowerCase() && (
+                <Pill tone="muted">{project.frameworkName}</Pill>
+              )}
+            </div>
+            <h1 className="break-words font-display text-2xl font-bold">{baseline.name}</h1>
+            <p className="mt-2 break-all text-sm text-muted-foreground">
+              {baseline.domain} <span className="px-2">·</span> {baseline.runtime} {baseline.version}
+            </p>
+          </div>
         </div>
         <Pill tone={liveMode ? "success" : "muted"}>
           {liveMode ? "Live · Host & .env Synced" : "Demo · Not connected"}

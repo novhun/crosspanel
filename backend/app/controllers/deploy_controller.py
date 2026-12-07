@@ -65,11 +65,14 @@ from app.services.framework_detector import (
     find_fastapi_target,
     find_flask_target,
     find_host_python,
+    find_java_project,
+    find_java_runnable_artifact,
     generate_framework_dockerfile,
     get_venv_bins,
     merge_laravel_env,
     node_install_command,
     node_run_command,
+    resolve_framework_icon,
 )
 from app.services.task_queue import TaskQueueManager
 
@@ -253,7 +256,7 @@ APP_CATALOG_SPECS: Dict[str, Dict[str, Any]] = {
     "Ghost CMS": {"slug": "ghost", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "docker_only", "docker_template": "ghost", "default_port": 2368, "native_supported": False},
     "NestJS": {"slug": "nestjs", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["express"], "docker_template": "nestjs", "default_port": 3000},
     "SvelteKit": {"slug": "svelte", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "node_project", "npm_packages": ["vite"], "docker_template": "svelte", "default_port": 5173},
-    "Spring Boot": {"slug": "spring", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "docker_only", "docker_template": "spring", "default_port": 8080, "native_supported": False},
+    "Spring Boot": {"slug": "spring", "app_type": "web_app", "multi_instance": True, "website_managed": True, "native_kind": "java_app", "docker_template": "spring", "default_port": 8080, "native_supported": True},
     "Flutter": {"slug": "flutter", "app_type": "program", "multi_version": True, "native_kind": "os_package", "pkg_key": "flutter", "docker_template": None, "default_port": 8080},
 }
 
@@ -302,6 +305,59 @@ def _is_dotnet_runtime(runtime: Optional[str]) -> bool:
 def _is_flutter_runtime(runtime: Optional[str]) -> bool:
     rt = (runtime or "").lower()
     return any(k in rt for k in ("flutter", "dart"))
+
+
+def _is_java_runtime(runtime: Optional[str]) -> bool:
+    rt = (runtime or "").lower()
+    return any(k in rt for k in ("java", "spring", "quarkus", "micronaut", "jvm", "kotlin"))
+
+
+def _find_java_binary(preferred_version: Optional[str] = None) -> Optional[str]:
+    if preferred_version:
+        m_maj = re.search(r"(\d+)", str(preferred_version))
+        if m_maj:
+            maj = m_maj.group(1)
+            import glob as _glob
+            patterns = (
+                [
+                    rf"C:\Program Files\Eclipse Adoptium\jdk-{maj}*\bin\java.exe",
+                    rf"C:\Program Files\Java\jdk-{maj}*\bin\java.exe",
+                ]
+                if os.name == "nt"
+                else [
+                    f"/opt/homebrew/opt/openjdk@{maj}/bin/java",
+                    f"/usr/local/opt/openjdk@{maj}/bin/java",
+                    f"/Library/Java/JavaVirtualMachines/*{maj}*/Contents/Home/bin/java",
+                    f"/usr/lib/jvm/*{maj}*/bin/java",
+                ]
+            )
+            for pat in patterns:
+                for hit in sorted(_glob.glob(pat), reverse=True):
+                    if os.path.isfile(hit):
+                        return hit
+    return PackageManagerService.find_binary(
+        ["java", "java.exe"],
+        [
+            r"C:\Program Files\Eclipse Adoptium\jdk-*\bin\java.exe",
+            r"C:\Program Files\Java\jdk-*\bin\java.exe",
+        ],
+        service_key="java",
+    )
+
+
+def _resolve_java_home(java_bin: Optional[str]) -> str:
+    if not java_bin:
+        return ""
+    try:
+        real_java = os.path.realpath(java_bin)
+        bin_dir = os.path.dirname(real_java)
+        if os.path.basename(bin_dir).lower() == "bin":
+            cand = os.path.dirname(bin_dir)
+            if os.path.isdir(cand):
+                return cand
+    except OSError:
+        pass
+    return ""
 
 
 def _find_flutter_binary() -> Optional[str]:
@@ -503,6 +559,17 @@ def _build_runtime_env(env_map: Dict[str, str], work_dir: Optional[str] = None) 
 
     # Also include real parent dirs of discovered host toolchains (e.g. /opt/homebrew/opt/php@8.3/bin)
     discovered_dirs: List[str] = []
+    java_bin = _find_java_binary(env_map.get("CROSSPANEL_JAVA_VERSION") or None)
+    java_home = _resolve_java_home(java_bin)
+    if java_home:
+        java_home_bin = os.path.join(java_home, "bin")
+        if os.path.isdir(java_home_bin):
+            prefix_paths.append(java_home_bin)
+    if java_bin:
+        jb_dir = os.path.dirname(java_bin)
+        if jb_dir and jb_dir not in prefix_paths:
+            prefix_paths.append(jb_dir)
+
     for bins in (
         ["node", "node.exe"],
         ["php", "php.exe"],
@@ -511,6 +578,8 @@ def _build_runtime_env(env_map: Dict[str, str], work_dir: Optional[str] = None) 
         ["go", "go.exe"],
         ["dotnet", "dotnet.exe"],
         ["flutter", "flutter.bat", "flutter.exe"],
+        ["mvn", "mvn.cmd"],
+        ["gradle", "gradle.bat"],
     ):
         hit = PackageManagerService.find_binary(bins)
         if hit:
@@ -557,6 +626,11 @@ def _build_runtime_env(env_map: Dict[str, str], work_dir: Optional[str] = None) 
             final_parts.append(p)
     merged["PATH"] = sep.join(final_parts)
 
+    if java_home:
+        existing_jh = (merged.get("JAVA_HOME") or "").strip()
+        if not existing_jh or not os.path.isdir(existing_jh):
+            merged["JAVA_HOME"] = java_home
+
     # Ensure .NET CLI always has a writable home & root (prevents macOS/daemon "home directory could not be determined" error)
     dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"])
     if dotnet_bin:
@@ -589,6 +663,8 @@ def _infer_runtime(template_name: str, mode: str, explicit_runtime: Optional[str
         return "C# (.NET)"
     if low in ("flutter", "flutter web", "flutter-web", "dart"):
         return "Flutter Web"
+    if low in ("java", "spring", "spring-boot", "springboot", "quarkus", "micronaut", "jvm", "kotlin"):
+        return "Java"
     if low in ("nginx", "static", "static site"):
         return "Static site"
     return "Node.js"
@@ -608,8 +684,8 @@ def _default_commands_for_runtime(runtime: str, port: int, output_dir: str = "./
         return {"install": "dotnet restore", "build": "dotnet publish -c Release -o ./out", "start": ""}
     if _is_flutter_runtime(rt):
         return {"install": "flutter pub get", "build": "flutter build web --release", "start": ""}
-    if rt == "java":
-        return {"install": "", "build": "mvn -B package -DskipTests", "start": "java -jar target/app.jar"}
+    if _is_java_runtime(rt):
+        return {"install": "", "build": "", "start": ""}
     if rt == "ruby":
         return {"install": "bundle install", "build": "", "start": f"bundle exec rackup -o 0.0.0.0 -p {port}"}
     if rt == "static site":
@@ -1019,6 +1095,34 @@ def _infer_start_command(
     if csproj_entry and (_is_dotnet_runtime(runtime) or fw == "dotnet"):
         dotnet_bin = PackageManagerService.find_binary(["dotnet", "dotnet.exe"], [r"C:\Program Files\dotnet\dotnet.exe"]) or "dotnet"
         return f'"{dotnet_bin}" run --project "{csproj_entry}" --no-launch-profile --urls http://0.0.0.0:{port}'
+
+    # 13b. Java / Spring Boot / Quarkus / Micronaut / Maven / Gradle / Pre-built JAR/WAR
+    if fw in ("spring", "java", "quarkus", "micronaut") or _is_java_runtime(runtime):
+        java_bin = _find_java_binary(info.get("java_version") or None) or "java"
+        jar_artifact = find_java_runnable_artifact(work_dir, output_dir, java_framework=fw)
+        if jar_artifact:
+            if fw == "quarkus":
+                return f'"{java_bin}" -Dquarkus.http.host=0.0.0.0 -Dquarkus.http.port={port} -jar "{jar_artifact}"'
+            if fw == "micronaut":
+                return f'"{java_bin}" -Dmicronaut.server.host=0.0.0.0 -Dmicronaut.server.port={port} -jar "{jar_artifact}"'
+            if fw == "spring":
+                return f'"{java_bin}" -jar "{jar_artifact}" --server.address=0.0.0.0 --server.port={port}'
+            return f'"{java_bin}" -Dserver.address=0.0.0.0 -Dserver.port={port} -jar "{jar_artifact}"'
+        if fw == "spring":
+            mvnw_name = "mvnw.cmd" if os.name == "nt" else "mvnw"
+            mvnw_path = os.path.join(work_dir, mvnw_name)
+            gradlew_name = "gradlew.bat" if os.name == "nt" else "gradlew"
+            gradlew_path = os.path.join(work_dir, gradlew_name)
+            if os.path.isfile(mvnw_path):
+                return f'"{mvnw_path}" spring-boot:run -Dspring-boot.run.arguments="--server.address=0.0.0.0 --server.port={port}"'
+            mvn_bin = PackageManagerService.find_binary(["mvn", "mvn.cmd"])
+            if mvn_bin and os.path.isfile(os.path.join(work_dir, "pom.xml")):
+                return f'"{mvn_bin}" spring-boot:run -Dspring-boot.run.arguments="--server.address=0.0.0.0 --server.port={port}"'
+            if os.path.isfile(gradlew_path):
+                return f'"{gradlew_path}" bootRun --args="--server.address=0.0.0.0 --server.port={port}"'
+            gradle_bin = PackageManagerService.find_binary(["gradle", "gradle.bat"])
+            if gradle_bin and (os.path.isfile(os.path.join(work_dir, "build.gradle")) or os.path.isfile(os.path.join(work_dir, "build.gradle.kts"))):
+                return f'"{gradle_bin}" bootRun --args="--server.address=0.0.0.0 --server.port={port}"'
 
     # 14. Static site / SPA fallback
     out_target = os.path.join(work_dir, output_dir) if output_dir and output_dir != "./" else work_dir
@@ -1664,13 +1768,33 @@ async def _serialize_app(
         or (f"{row.name}.localhost" if row.name else f"localhost:{row.port or 3000}")
     )
     launch_path = str(extra_settings.get("launchPath") or "").strip()
-    if not launch_path and os.path.isdir(app_dir):
+    fw_detected: Dict[str, Any] = {}
+    if os.path.isdir(app_dir):
         try:
             wd = _safe_work_dir(app_dir, row.root_directory or "./")
-            fw_hint = "dotnet" if _is_dotnet_runtime(runtime) else ("fastapi" if runtime == "Python" else "")
-            launch_path = detect_launch_path(wd, fw_hint)
+            fw_detected = detect_project_framework(wd)
+            if not launch_path:
+                fw_hint = (
+                    fw_detected.get("framework")
+                    or (
+                        "dotnet"
+                        if _is_dotnet_runtime(runtime)
+                        else ("spring" if _is_java_runtime(runtime) else ("fastapi" if runtime == "Python" else ""))
+                    )
+                )
+                launch_path = detect_launch_path(wd, str(fw_hint))
         except Exception:
-            launch_path = ""
+            fw_detected = {}
+            if not launch_path:
+                launch_path = ""
+
+    framework_slug = str(fw_detected.get("framework") or "")
+    framework_name = str(fw_detected.get("display_name") or "")
+    if framework_slug == "static" and (row.template_name or "").lower() not in ("", "git-repo", "zip-upload"):
+        tpl_spec = _resolve_spec(row.template_name)
+        framework_name = tpl_spec.get("name") or framework_name
+        framework_slug = tpl_spec.get("slug") or framework_slug
+    framework_icon = resolve_framework_icon(fw_detected, template_name=row.template_name or "", runtime=runtime)
 
     return {
         "id": row.id,
@@ -1689,6 +1813,9 @@ async def _serialize_app(
         "launch_path": launch_path,
         "runtime": runtime,
         "runtime_version": row.runtime_version or ("latest" if mode == "docker" else "latest"),
+        "framework": framework_slug,
+        "framework_name": framework_name,
+        "framework_icon": framework_icon,
         "version": row.runtime_version or "latest",
         "deploy_method": row.deploy_method or "Git push",
         "builds_count": int(row.builds_count or 1),
@@ -1866,6 +1993,8 @@ async def _execute_deployment_build(
         app_row.runtime = "Flutter Web"
     elif (fw == "dotnet" or is_dotnet) and app_row.runtime != "Docker":
         app_row.runtime = "C# (.NET)"
+    elif fw in ("spring", "java", "quarkus", "micronaut") and app_row.runtime != "Docker":
+        app_row.runtime = "Java"
     elif fw in ("laravel", "django", "fastapi", "flask", "nextjs", "nuxt", "react", "vue", "svelte", "astro") and app_row.runtime != "Docker":
         detected_rt = fw_info.get("runtime")
         if detected_rt and (not app_row.runtime or app_row.runtime in ("Static site", "Node.js", "Python", "PHP")):
@@ -1910,6 +2039,19 @@ async def _execute_deployment_build(
         env_map["ASPNETCORE_URLS"] = f"http://0.0.0.0:{port}"
         env_map["DOTNET_URLS"] = f"http://0.0.0.0:{port}"
         env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
+    if fw in ("spring", "java", "quarkus", "micronaut") or _is_java_runtime(app_row.runtime or ""):
+        env_map["SERVER_PORT"] = str(port)
+        env_map["SERVER_ADDRESS"] = "0.0.0.0"
+        if app_row.runtime_version:
+            env_map.setdefault("CROSSPANEL_JAVA_VERSION", str(app_row.runtime_version))
+        elif fw_info.get("java_version"):
+            env_map.setdefault("CROSSPANEL_JAVA_VERSION", str(fw_info["java_version"]))
+        if fw == "quarkus":
+            env_map["QUARKUS_HTTP_PORT"] = str(port)
+            env_map["QUARKUS_HTTP_HOST"] = "0.0.0.0"
+        elif fw == "micronaut":
+            env_map["MICRONAUT_SERVER_PORT"] = str(port)
+            env_map["MICRONAUT_SERVER_HOST"] = "0.0.0.0"
 
     detected_launch = detect_launch_path(work_dir, fw)
     if detected_launch:
@@ -2280,6 +2422,90 @@ async def _execute_deployment_build(
                     if not await _run_shell_step(f'"{go_bin}" build -o {out_bin} .', work_dir, env_map, log_lines, "go build", timeout=240.0):
                         build_ok = False
 
+            # Auto-build for Java / Spring Boot / Quarkus / Micronaut (Maven Wrapper, Maven, Gradle Wrapper, Gradle, or Pre-built JAR/WAR)
+            if build_ok and (fw in ("spring", "java", "quarkus", "micronaut") or _is_java_runtime(app_row.runtime or "")):
+                java_bin = _find_java_binary(app_row.runtime_version or fw_info.get("java_version"))
+                if not java_bin:
+                    log_lines.append("[java] FAILED: Java JDK (java) is not installed on this host. Install Java (OpenJDK) in Applications or switch Deployment Target to Docker Container.")
+                    build_ok = False
+                else:
+                    java_home_log = _resolve_java_home(java_bin)
+                    if java_home_log:
+                        log_lines.append(f"[java] Using JDK at {java_home_log}")
+                    build_tool = str(fw_info.get("build_tool") or "")
+                    packaging = str(fw_info.get("packaging") or "jar")
+                    if build_tool == "jar":
+                        prebuilt_jar = find_java_runnable_artifact(work_dir, app_row.output_directory or "./", java_framework=fw)
+                        if prebuilt_jar:
+                            log_lines.append(f"[java] Detected pre-built runnable artifact: {os.path.relpath(prebuilt_jar, work_dir)}")
+                    elif not app_row.build_command and build_tool in ("mvnw", "mvn"):
+                        mvnw_path = os.path.join(work_dir, "mvnw.cmd" if os.name == "nt" else "mvnw")
+                        mvn_exec = ""
+                        if os.path.isfile(mvnw_path):
+                            if os.name != "nt":
+                                try:
+                                    os.chmod(mvnw_path, os.stat(mvnw_path).st_mode | 0o111)
+                                except OSError:
+                                    pass
+                            mvn_exec = mvnw_path
+                        else:
+                            mvn_exec = PackageManagerService.find_binary(["mvn", "mvn.cmd"]) or ""
+                        if not mvn_exec:
+                            log_lines.append("[java] FAILED: Maven (mvn) is not installed and no mvnw wrapper was found in the project. Add mvnw or install Maven.")
+                            build_ok = False
+                        else:
+                            if not await _run_shell_step(
+                                f'"{mvn_exec}" -B package -DskipTests',
+                                work_dir,
+                                env_map,
+                                log_lines,
+                                f"{fw_info.get('display_name', 'Maven')} build",
+                                timeout=600.0,
+                            ):
+                                build_ok = False
+                    elif not app_row.build_command and build_tool in ("gradlew", "gradle"):
+                        gradlew_path = os.path.join(work_dir, "gradlew.bat" if os.name == "nt" else "gradlew")
+                        gradle_exec = ""
+                        if os.path.isfile(gradlew_path):
+                            if os.name != "nt":
+                                try:
+                                    os.chmod(gradlew_path, os.stat(gradlew_path).st_mode | 0o111)
+                                except OSError:
+                                    pass
+                            gradle_exec = gradlew_path
+                        else:
+                            gradle_exec = PackageManagerService.find_binary(["gradle", "gradle.bat"]) or ""
+                        if not gradle_exec:
+                            log_lines.append("[java] FAILED: Gradle (gradle) is not installed and no gradlew wrapper was found in the project. Add gradlew or install Gradle.")
+                            build_ok = False
+                        else:
+                            primary_task = ("bootWar" if packaging == "war" else "bootJar") if fw == "spring" else ("quarkusBuild" if fw == "quarkus" else "build")
+                            g_ok = await _run_shell_step(
+                                f'"{gradle_exec}" {primary_task} -x test --no-daemon',
+                                work_dir,
+                                env_map,
+                                log_lines,
+                                f"{fw_info.get('display_name', 'Gradle')} build",
+                                timeout=600.0,
+                            )
+                            if not g_ok and primary_task != "build":
+                                log_lines.append(f"[java] Retrying Gradle build with generic 'build' task...")
+                                g_ok = await _run_shell_step(
+                                    f'"{gradle_exec}" build -x test --no-daemon',
+                                    work_dir,
+                                    env_map,
+                                    log_lines,
+                                    "Gradle build",
+                                    timeout=600.0,
+                                )
+                            if not g_ok:
+                                build_ok = False
+
+                    if build_ok and not app_row.start_command:
+                        built_artifact = find_java_runnable_artifact(work_dir, app_row.output_directory or "./", java_framework=fw)
+                        if built_artifact:
+                            log_lines.append(f"[java] Runnable artifact ready: {os.path.relpath(built_artifact, work_dir)}")
+
             if build_ok:
                 start_cmd_str = _infer_start_command(
                     work_dir,
@@ -2339,7 +2565,11 @@ async def _execute_deployment_build(
                                 )
                             with open(os.path.join(app_dir, ".crosspanel.pid"), "w", encoding="utf-8") as pf:
                                 pf.write(str(proc.pid))
-                            await asyncio.sleep(0.85 if fw in ("nextjs", "nuxt", "django", "fastapi", "laravel", "dotnet") else 0.45)
+                            await asyncio.sleep(
+                                1.25
+                                if fw in ("spring", "java", "quarkus", "micronaut")
+                                else (0.85 if fw in ("nextjs", "nuxt", "django", "fastapi", "laravel", "dotnet") else 0.45)
+                            )
                             exit_code = proc.poll()
                             if exit_code is None:
                                 log_lines.append(f"[start] Process running PID {proc.pid} on port {port}")
@@ -2767,6 +2997,60 @@ async def _install_native_app(
             )
         start_cmd = [node_bin, "server.js"]
 
+    elif kind == "java_app":
+        java_bin = _find_java_binary()
+        javac_bin = PackageManagerService.find_binary(
+            ["javac", "javac.exe"],
+            [
+                r"C:\Program Files\Eclipse Adoptium\jdk-*\bin\javac.exe",
+                r"C:\Program Files\Java\jdk-*\bin\javac.exe",
+            ],
+            service_key="java",
+        )
+        if not java_bin:
+            return {
+                "success": False,
+                "requires_terminal": False,
+                "message": "Java (OpenJDK) is not installed on this host. Install Java (OpenJDK) from Application Library first or switch Execution Engine to Docker.",
+            }
+        proc_env = _build_runtime_env({**proc_env, "PORT": str(port), "SERVER_PORT": str(port), "SERVER_ADDRESS": "0.0.0.0"}, work_dir=app_dir)
+        existing_jar = find_java_runnable_artifact(app_dir)
+        if existing_jar:
+            start_cmd = [java_bin, "-jar", existing_jar, "--server.address=0.0.0.0", f"--server.port={port}"]
+        else:
+            src_file = os.path.join(app_dir, "SpringBootApp.java")
+            if not os.path.isfile(src_file):
+                with open(src_file, "w", encoding="utf-8") as jf:
+                    jf.write(
+                        "import com.sun.net.httpserver.HttpServer;\n"
+                        "import java.io.OutputStream;\n"
+                        "import java.net.InetSocketAddress;\n"
+                        "import java.nio.charset.StandardCharsets;\n\n"
+                        "public class SpringBootApp {\n"
+                        "    public static void main(String[] args) throws Exception {\n"
+                        "        int port = Integer.parseInt(System.getenv().getOrDefault(\"PORT\", \"8080\"));\n"
+                        "        HttpServer server = HttpServer.create(new InetSocketAddress(\"0.0.0.0\", port), 0);\n"
+                        "        String payload = \"{\\\"app\\\":\\\"Spring Boot\\\",\\\"managed_by\\\":\\\"CrossPanel\\\",\\\"status\\\":\\\"UP\\\",\\\"port\\\":\" + port + \"}\";\n"
+                        "        byte[] body = payload.getBytes(StandardCharsets.UTF_8);\n"
+                        "        server.createContext(\"/\", exchange -> {\n"
+                        "            exchange.getResponseHeaders().add(\"Content-Type\", \"application/json\");\n"
+                        "            exchange.sendResponseHeaders(200, body.length);\n"
+                        "            try (OutputStream os = exchange.getResponseBody()) { os.write(body); }\n"
+                        "        });\n"
+                        "        server.setExecutor(null);\n"
+                        "        server.start();\n"
+                        "        System.out.println(\"Spring Boot native service listening on 0.0.0.0:\" + port);\n"
+                        "    }\n"
+                        "}\n"
+                    )
+            if javac_bin:
+                comp_res = await PackageManagerService.run_exec([javac_bin, src_file], cwd=app_dir, env=proc_env, timeout=60.0, task_id=task_id)
+                if not comp_res["success"]:
+                    return {"success": False, "requires_terminal": False, "message": comp_res["stderr"] or "Failed to compile Java service"}
+                start_cmd = [java_bin, "-cp", app_dir, "SpringBootApp"]
+            else:
+                start_cmd = [java_bin, src_file]
+
     elif kind == "php_archive":
         zip_path = os.path.join(app_dir, "wordpress.zip")
         if not os.path.isfile(os.path.join(app_dir, "wp-config-sample.php")):
@@ -2930,11 +3214,11 @@ _DEPLOY_RUNTIME_SPECS: List[Dict[str, Any]] = [
         "win_globs": [r"C:\Program Files\Eclipse Adoptium\jdk-*\bin\java.exe", r"C:\Program Files\Java\jdk-*\bin\java.exe"],
         "version_args": ["-version"],
         "versions": ["17", "21"],
-        "note": "Spring Boot & Maven/Gradle",
+        "note": "Auto-detects Spring Boot, Quarkus, Micronaut, Maven/Gradle & JAR/WAR",
         "default_port": 8080,
         "install_command": "",
-        "build_command": "mvn -B package -DskipTests",
-        "start_command": "java -jar target/app.jar",
+        "build_command": "",
+        "start_command": "",
         "output_directory": "./",
     },
     {
@@ -3648,11 +3932,15 @@ def _spawn_background_build(
                         TaskQueueManager.append_log(task_id, "[git] ✓ Repository synced")
 
                     work_dir_check = _safe_work_dir(app_dir, app_row.root_directory or "./")
-                    if not explicit_runtime and (_is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check)):
-                        app_row.runtime = "Flutter Web"
-                        if not app_row.output_directory or app_row.output_directory in ("./", "."):
-                            app_row.output_directory = "build/web"
-                        await bg_db.commit()
+                    if not explicit_runtime:
+                        if _is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check):
+                            app_row.runtime = "Flutter Web"
+                            if not app_row.output_directory or app_row.output_directory in ("./", "."):
+                                app_row.output_directory = "build/web"
+                            await bg_db.commit()
+                        elif find_java_project(work_dir_check):
+                            app_row.runtime = "Java"
+                            await bg_db.commit()
 
                 await _execute_deployment_build(bg_db, app_row, app_dir, trigger_method, task_id)
         except Exception as exc:
@@ -3719,8 +4007,11 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
 
     if not req.async_mode:
         work_dir_check = _safe_work_dir(app_dir, req.root_directory or "./")
-        if not req.runtime and (_is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check)):
-            runtime = "Flutter Web"
+        if not req.runtime:
+            if _is_flutter_project(work_dir_check) or _is_prebuilt_flutter_web(work_dir_check):
+                runtime = "Flutter Web"
+            elif find_java_project(work_dir_check):
+                runtime = "Java"
     out_dir_resolved = (req.output_directory or "").strip()
     if not out_dir_resolved or out_dir_resolved in ("./", "."):
         out_dir_resolved = "build/web" if _is_flutter_runtime(runtime) else "./"
@@ -3884,8 +4175,11 @@ async def deploy_from_zip(
 
     clean_mode = mode.lower() if mode else "native"
     resolved_runtime = runtime or "Static site"
-    if resolved_runtime == "Static site" and (_is_flutter_project(app_dir) or _is_prebuilt_flutter_web(app_dir)):
-        resolved_runtime = "Flutter Web"
+    if resolved_runtime == "Static site":
+        if _is_flutter_project(app_dir) or _is_prebuilt_flutter_web(app_dir):
+            resolved_runtime = "Flutter Web"
+        elif find_java_project(app_dir):
+            resolved_runtime = "Java"
     resolved_output = (output_directory or "").strip()
     if not resolved_output:
         resolved_output = "build/web" if (_is_flutter_runtime(resolved_runtime) and _is_flutter_project(app_dir)) else "./"
@@ -4306,6 +4600,16 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                     env_map.setdefault("ASPNETCORE_URLS", f"http://0.0.0.0:{p}")
                     env_map.setdefault("DOTNET_URLS", f"http://0.0.0.0:{p}")
                     env_map.setdefault("ASPNETCORE_ENVIRONMENT", "Production")
+                fw_ctrl_name = fw_info_ctrl.get("framework") or ""
+                if fw_ctrl_name in ("spring", "java", "quarkus", "micronaut") or _is_java_runtime(app_row.runtime or ""):
+                    env_map["SERVER_PORT"] = str(p)
+                    env_map["SERVER_ADDRESS"] = "0.0.0.0"
+                    if fw_ctrl_name == "quarkus":
+                        env_map["QUARKUS_HTTP_PORT"] = str(p)
+                        env_map["QUARKUS_HTTP_HOST"] = "0.0.0.0"
+                    elif fw_ctrl_name == "micronaut":
+                        env_map["MICRONAUT_SERVER_PORT"] = str(p)
+                        env_map["MICRONAUT_SERVER_HOST"] = "0.0.0.0"
                 port_check = _inspect_port(p)
                 if not port_check["available"]:
                     app_row.status = "failed"

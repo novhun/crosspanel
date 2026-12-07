@@ -42,6 +42,25 @@ describe("Deployments ProjectSettingsWorkspace", () => {
     fireEvent.click(screen.getByRole("button", { name: /Environment/i }));
     expect(screen.getByText(/Saved directly to database and project \.env file/i)).toBeInTheDocument();
   });
+
+  it("renders detected framework logo and badge in ProjectSettingsWorkspace header", () => {
+    const springProject = {
+      ...demoProjects[0]!,
+      id: 101,
+      name: "test-spring-boot-api",
+      runtime: "Java",
+      version: "21.0.13",
+      framework: "spring",
+      frameworkName: "Spring Boot (Maven)",
+      frameworkIcon: "spring",
+    };
+    render(<ProjectSettingsWorkspace project={springProject} liveMode />);
+    expect(screen.getByText("Spring Boot (Maven)")).toBeInTheDocument();
+    expect(screen.getByAltText("Spring Boot (Maven) logo")).toHaveAttribute(
+      "src",
+      "https://skillicons.dev/icons?i=spring"
+    );
+  });
 });
 
 describe("GitProvidersPanel GitHub & GitLab Login", () => {

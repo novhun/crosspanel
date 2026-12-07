@@ -23,7 +23,13 @@ export const Route = createFileRoute("/deployments_/$projectId/settings")({
 
 function toDeployProject(app: DeployedApp): DeployProject {
   const status: DeployStatus =
-    app.status === "running" ? "Ready" : app.status === "failed" ? "Failed" : "Building";
+    app.status === "running"
+      ? "Ready"
+      : app.status === "failed"
+      ? "Failed"
+      : app.status === "building" || Boolean(app.active_task_id)
+      ? "Building"
+      : "Stopped";
   const method = (app.deploy_method as DeployMethod) || "Git push";
   return {
     id: app.id,
@@ -39,6 +45,9 @@ function toDeployProject(app: DeployedApp): DeployProject {
     lastDeploy: app.updated_at ? new Date(app.updated_at).toLocaleString() : "Active",
     builds: app.builds_count ?? 1,
     ...(app.mode ? { mode: app.mode } : {}),
+    ...(app.framework ? { framework: app.framework } : {}),
+    ...(app.framework_name ? { frameworkName: app.framework_name } : {}),
+    ...(app.framework_icon ? { frameworkIcon: app.framework_icon } : {}),
     ...(app.webhook_url ? { webhookUrl: app.webhook_url } : {}),
     ...(app.webhook_token ? { webhookToken: app.webhook_token } : {}),
   };

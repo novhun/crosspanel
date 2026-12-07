@@ -92,7 +92,20 @@ const SKILL_ICON_MAP: Record<string, string> = {
   prometheus: "prometheus",
   nestjs: "nestjs",
   svelte: "svelte",
+  sveltekit: "svelte",
   spring: "spring",
+  springboot: "spring",
+  "spring boot": "spring",
+  astro: "astro",
+  vite: "vite",
+  rails: "rails",
+  "ruby on rails": "rails",
+  ktor: "ktor",
+  remix: "remix",
+  angular: "angular",
+  gatsby: "gatsby",
+  maven: "maven",
+  gradle: "gradle",
   sqlite: "sqlite",
 };
 
@@ -137,6 +150,12 @@ const CLOUD_BRAND_MAP: Record<string, { slug: string; color: string; domain: str
   google_drive: { slug: "googledrive", color: "4285F4", domain: "drive.google.com" },
   onedrive: { slug: "microsoftonedrive", color: "0078D4", domain: "onedrive.live.com" },
   nextcloud: { slug: "nextcloud", color: "0082C9", domain: "nextcloud.com" },
+  quarkus: { slug: "quarkus", color: "4695EB", domain: "quarkus.io" },
+  micronaut: { slug: "micronaut", color: "38BDF8", domain: "micronaut.io" },
+  blazor: { slug: "blazor", color: "512BD4", domain: "dotnet.microsoft.com" },
+  fastify: { slug: "fastify", color: "FFFFFF", domain: "fastify.dev" },
+  hono: { slug: "hono", color: "E36002", domain: "hono.dev" },
+  vertx: { slug: "eclipsevertdotx", color: "782B90", domain: "vertx.io" },
 };
 
 interface SkillIconProps {

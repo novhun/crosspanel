@@ -114,8 +114,73 @@ const methodIcon: Record<DeployMethod, typeof GitBranch> = {
   Webhook,
 };
 
+function runtimeFrameworkLogos(runtimeName: string): { key: string; label: string }[] {
+  const r = runtimeName.toLowerCase();
+  if (r.includes("node")) {
+    return [
+      { key: "nextjs", label: "Next.js" },
+      { key: "nuxtjs", label: "Nuxt" },
+      { key: "react", label: "React" },
+      { key: "vue", label: "Vue.js" },
+      { key: "vite", label: "Vite" },
+      { key: "svelte", label: "SvelteKit" },
+      { key: "astro", label: "Astro" },
+      { key: "nestjs", label: "NestJS" },
+      { key: "express", label: "Express" },
+    ];
+  }
+  if (r.includes("python")) {
+    return [
+      { key: "fastapi", label: "FastAPI" },
+      { key: "django", label: "Django" },
+      { key: "flask", label: "Flask" },
+    ];
+  }
+  if (r.includes("php")) {
+    return [
+      { key: "laravel", label: "Laravel" },
+      { key: "wordpress", label: "WordPress" },
+    ];
+  }
+  if (r.includes("java") || r.includes("spring")) {
+    return [
+      { key: "spring", label: "Spring Boot" },
+      { key: "quarkus", label: "Quarkus" },
+      { key: "micronaut", label: "Micronaut" },
+      { key: "ktor", label: "Ktor" },
+      { key: "maven", label: "Maven" },
+      { key: "gradle", label: "Gradle" },
+    ];
+  }
+  if (r.includes("c#") || r.includes(".net") || r.includes("dotnet")) {
+    return [
+      { key: "dotnet", label: "ASP.NET Core" },
+      { key: "blazor", label: "Blazor" },
+    ];
+  }
+  if (r.includes("flutter")) {
+    return [
+      { key: "flutter", label: "Flutter Web" },
+      { key: "dart", label: "Dart" },
+    ];
+  }
+  if (r.includes("ruby")) {
+    return [{ key: "rails", label: "Ruby on Rails" }];
+  }
+  if (r.includes("static")) {
+    return [
+      { key: "html", label: "HTML" },
+      { key: "css", label: "CSS" },
+      { key: "js", label: "JavaScript" },
+      { key: "tailwindcss", label: "Tailwind CSS" },
+    ];
+  }
+  return [];
+}
+
 function runtimeSkillKey(runtime: string): string {
   const r = runtime.toLowerCase();
+  if (r.includes("spring")) return "spring";
   if (r.includes("node")) return "nodejs";
   if (r.includes("python")) return "python";
   if (r.includes("php")) return "php";
@@ -125,13 +190,53 @@ function runtimeSkillKey(runtime: string): string {
   if (r.includes("docker")) return "docker";
   if (r.includes("static")) return "html";
   if (r.includes("ruby")) return "ruby";
+  if (r.includes("rust")) return "rust";
   if (r.includes("java")) return "java";
   return "docker";
 }
 
+function projectFrameworkSkillKey(project: DeployProject): string {
+  const explicit = (project.frameworkIcon || "").trim().toLowerCase();
+  if (explicit && explicit !== "html") return explicit;
+  const hint = `${project.frameworkName || ""} ${project.framework || ""}`.toLowerCase();
+  if (hint.includes("spring")) return "spring";
+  if (hint.includes("quarkus")) return "quarkus";
+  if (hint.includes("micronaut")) return "micronaut";
+  if (hint.includes("ktor")) return "ktor";
+  if (hint.includes("vert.x") || hint.includes("vertx")) return "vertx";
+  if (hint.includes("next")) return "nextjs";
+  if (hint.includes("nuxt")) return "nuxtjs";
+  if (hint.includes("astro")) return "astro";
+  if (hint.includes("svelte")) return "svelte";
+  if (hint.includes("vite")) return "vite";
+  if (hint.includes("react")) return "react";
+  if (hint.includes("vue")) return "vue";
+  if (hint.includes("nest")) return "nestjs";
+  if (hint.includes("angular")) return "angular";
+  if (hint.includes("fastify")) return "fastify";
+  if (hint.includes("hono")) return "hono";
+  if (hint.includes("express")) return "express";
+  if (hint.includes("laravel")) return "laravel";
+  if (hint.includes("wordpress")) return "wordpress";
+  if (hint.includes("fastapi")) return "fastapi";
+  if (hint.includes("django")) return "django";
+  if (hint.includes("flask")) return "flask";
+  if (hint.includes("flutter")) return "flutter";
+  if (hint.includes("blazor")) return "blazor";
+  if (hint.includes("rails")) return "rails";
+  if (explicit) return explicit;
+  return runtimeSkillKey(project.runtime);
+}
+
 function mapDeployedAppToProject(app: DeployedApp): DeployProject {
   const status: DeployStatus =
-    app.status === "running" ? "Ready" : app.status === "failed" ? "Failed" : "Building";
+    app.status === "running"
+      ? "Ready"
+      : app.status === "failed"
+      ? "Failed"
+      : app.status === "building" || Boolean(app.active_task_id)
+      ? "Building"
+      : "Stopped";
   const method = (app.deploy_method as DeployMethod) || "Git push";
   const validMethod: DeployMethod =
     method === "Upload ZIP" || method === "Webhook" ? method : "Git push";
@@ -154,6 +259,9 @@ function mapDeployedAppToProject(app: DeployedApp): DeployProject {
       : "Active",
     ...(app.port ? { port: app.port } : {}),
     ...(app.launch_path ? { launchPath: app.launch_path } : {}),
+    ...(app.framework ? { framework: app.framework } : {}),
+    ...(app.framework_name ? { frameworkName: app.framework_name } : {}),
+    ...(app.framework_icon ? { frameworkIcon: app.framework_icon } : {}),
     ...(app.active_task_id ? { activeTaskId: app.active_task_id } : {}),
     ...(app.mode ? { mode: app.mode } : {}),
     ...(app.last_commit ? { lastCommit: app.last_commit } : {}),
@@ -555,7 +663,7 @@ function ProjectsTab({
           />
         </div>
         <div className="flex rounded-lg border border-border p-0.5 text-xs">
-          {(["All", "Ready", "Building", "Failed"] as const).map((s) => (
+          {(["All", "Ready", "Building", "Stopped", "Failed"] as const).map((s) => (
             <button
               key={s}
               type="button"
@@ -607,12 +715,31 @@ function ProjectsTab({
             : `http://${displayHost}${launchSuffix}`;
           const displayLabel = `${displayHost}${launchSuffix}`;
 
+          const fwSkill = projectFrameworkSkillKey(p);
+          const rtSkill = runtimeSkillKey(p.runtime);
+          const showRuntimeCorner = fwSkill !== rtSkill;
+          const showFrameworkPill =
+            Boolean(p.frameworkName) &&
+            p.frameworkName!.toLowerCase() !== p.runtime.toLowerCase() &&
+            p.frameworkName!.toLowerCase() !== "static site";
+
           return (
             <article key={p.id} className="glass flex min-w-0 flex-col justify-between rounded-2xl p-5">
               <div>
                 <div className="flex flex-wrap items-center gap-3">
-                  <div className="grid size-11 shrink-0 place-items-center rounded-xl border border-border/60 bg-card/80 p-1">
-                    <SkillIcon name={runtimeSkillKey(p.runtime)} size={32} />
+                  <div
+                    className="relative grid size-11 shrink-0 place-items-center rounded-xl border border-border/60 bg-card/80 p-1"
+                    title={p.frameworkName ? `${p.frameworkName} · ${p.runtime}` : p.runtime}
+                  >
+                    <SkillIcon name={fwSkill} size={32} alt={`${p.frameworkName || p.runtime} logo`} />
+                    {showRuntimeCorner && (
+                      <span
+                        className="absolute -bottom-1 -right-1 grid size-5 place-items-center rounded-md border border-border bg-background/95 p-0.5 shadow-sm"
+                        title={`Runtime: ${p.runtime}`}
+                      >
+                        <SkillIcon name={rtSkill} size={13} alt={`${p.runtime} logo`} />
+                      </span>
+                    )}
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -643,8 +770,19 @@ function ProjectsTab({
                     <span className="truncate font-mono">{p.repo}</span>
                   </span>
                   <Pill tone="muted">{p.branch}</Pill>
+                  {showFrameworkPill && (
+                    <Pill tone="muted">
+                      <span className="inline-flex items-center gap-1.5">
+                        <SkillIcon name={fwSkill} size={13} className="rounded-sm" alt={`${p.frameworkName} icon`} />
+                        {p.frameworkName}
+                      </span>
+                    </Pill>
+                  )}
                   <Pill tone="primary">
-                    {p.runtime} {p.version}
+                    <span className="inline-flex items-center gap-1.5">
+                      <SkillIcon name={rtSkill} size={13} className="rounded-sm" alt={`${p.runtime} icon`} />
+                      {p.runtime} {p.version}
+                    </span>
                   </Pill>
                   <span className="flex items-center gap-1">
                     <MethodIcon className="h-3.5 w-3.5" />
@@ -1614,6 +1752,20 @@ function NewDeploymentTab({
                     </span>
                   </div>
                   <p className="mt-1 text-xs text-muted-foreground">{r.note}</p>
+                  {runtimeFrameworkLogos(r.name).length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {runtimeFrameworkLogos(r.name).map((fw) => (
+                        <span
+                          key={fw.key}
+                          title={fw.label}
+                          className="inline-flex items-center gap-1 rounded-md border border-border/60 bg-card/80 px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                        >
+                          <SkillIcon name={fw.key} size={13} className="rounded-sm" alt={`${fw.label} logo`} />
+                          {fw.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             ))}

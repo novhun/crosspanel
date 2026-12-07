@@ -110,6 +110,9 @@ export interface DeployedApp {
   launch_path?: string;
   runtime?: string;
   runtime_version?: string;
+  framework?: string;
+  framework_name?: string;
+  framework_icon?: string;
   version?: string;
   deploy_method?: string;
   builds_count?: number;

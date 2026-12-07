@@ -1,6 +1,6 @@
 // Deployment types, runtimes, filter helpers, and isolated test-mode fixtures.
 
-export type DeployStatus = "Ready" | "Building" | "Failed";
+export type DeployStatus = "Ready" | "Building" | "Stopped" | "Failed";
 export type DeployMethod = "Git push" | "Upload ZIP" | "Webhook";
 
 export type DeployProject = {
@@ -12,6 +12,9 @@ export type DeployProject = {
   branch: string;
   runtime: string;
   version: string;
+  framework?: string;
+  frameworkName?: string;
+  frameworkIcon?: string;
   method: DeployMethod;
   status: DeployStatus;
   lastDeploy: string;
@@ -38,7 +41,7 @@ export const runtimes: { name: string; versions: string[]; note: string }[] = [
   { name: "PHP", versions: ["8.1", "8.2", "8.3"], note: "Composer, PHP-FPM, Laravel & WordPress" },
   { name: "Go", versions: ["1.21", "1.22", "1.23"], note: "go build, single binary output" },
   { name: "C# (.NET)", versions: ["8.0", "9.0", "10.0"], note: "dotnet restore/publish, ASP.NET Core & Kestrel web apps" },
-  { name: "Java", versions: ["17", "21"], note: "Maven / Gradle, Spring Boot jars" },
+  { name: "Java", versions: ["21", "17", "23"], note: "Spring Boot, Maven/Gradle, Quarkus, Micronaut & JAR/WAR" },
   { name: "Ruby", versions: ["3.2", "3.3"], note: "Bundler, Rails & Sinatra" },
   { name: "Flutter Web", versions: ["stable", "3.24", "3.27", "3.29"], note: "flutter pub get & flutter build web --release (SPA hosting)" },
   { name: "Static site", versions: ["—"], note: "HTML/CSS/JS, Hugo, Astro, Vite, or pre-built Flutter Web output" },
@@ -86,8 +89,14 @@ export function filterProjects(projects: DeployProject[], query: string, status:
   );
 }
 
-export function statusTone(status: DeployStatus): "success" | "warning" | "danger" {
-  return status === "Ready" ? "success" : status === "Building" ? "warning" : "danger";
+export function statusTone(status: DeployStatus): "success" | "warning" | "danger" | "muted" {
+  return status === "Ready"
+    ? "success"
+    : status === "Building"
+    ? "warning"
+    : status === "Stopped"
+    ? "muted"
+    : "danger";
 }
 
 export function versionsFor(runtimeName: string): string[] {

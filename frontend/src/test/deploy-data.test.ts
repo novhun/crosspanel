@@ -19,6 +19,7 @@ describe("deploy-data", () => {
   it("maps statuses to tones", () => {
     expect(statusTone("Ready")).toBe("success");
     expect(statusTone("Building")).toBe("warning");
+    expect(statusTone("Stopped")).toBe("muted");
     expect(statusTone("Failed")).toBe("danger");
   });
 
