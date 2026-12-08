@@ -123,7 +123,12 @@ export const deployApi = {
       { timeoutMs: 300000 }
     ),
 
-  deployCustomCompose: (payload: { name: string; compose_yaml: string }) =>
+  deployCustomCompose: (payload: {
+    name: string;
+    compose_yaml: string;
+    port?: number;
+    domain?: string;
+  }) =>
     apiClient.post<{ success: boolean; message: string; app_id?: number }>(
       "/deploy/custom-compose",
       payload,
@@ -132,6 +137,17 @@ export const deployApi = {
 
   deployGit: (payload: GitDeployPayload) =>
     apiClient.post<DeployExecutionResponse>("/deploy/git", payload, { timeoutMs: 180000 }),
+
+  deployZipUrl: (payload: {
+    name: string;
+    zip_url: string;
+    port?: number;
+    mode?: "native" | "docker";
+    runtime?: string;
+    domain?: string;
+    async_mode?: boolean;
+  }) =>
+    apiClient.post<DeployExecutionResponse>("/deploy/zip-url", payload, { timeoutMs: 180000 }),
 
   deployZip: async (formData: FormData): Promise<DeployExecutionResponse> => {
     const token = typeof window !== "undefined" ? localStorage.getItem("cp_token") : null;

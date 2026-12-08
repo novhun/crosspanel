@@ -126,12 +126,24 @@ class SetDefaultVersionRequest(BaseModel):
 class CustomComposeRequest(BaseModel):
     name: str
     compose_yaml: str
+    port: int = 0
+    domain: Optional[str] = None
+
+
+class ZipUrlDeployRequest(BaseModel):
+    name: str
+    zip_url: str
+    port: int = 3000
+    mode: str = "native"
+    runtime: Optional[str] = "Static site"
+    domain: Optional[str] = None
+    async_mode: Optional[bool] = True
 
 
 class GitDeployRequest(BaseModel):
     name: str
     repo_url: str = ""
-    branch: str = "main"
+    branch: str = ""
     port: int = 3000
     mode: str = "native"
     runtime: Optional[str] = None
@@ -4487,28 +4499,96 @@ async def deploy_one_click(req: OneClickDeployRequest, db: AsyncSession = Depend
     return {"success": True, "mode": "docker", "app": new_app, "message": result.get("message")}
 
 
+def _extract_compose_host_port(compose_yaml: str) -> int:
+    m = re.search(r"-\s*[\"']?(?:\d+\.\d+\.\d+\.\d+:)?(\d{2,5}):\d{2,5}(?:/[a-z]+)?[\"']?", compose_yaml or "", re.IGNORECASE)
+    if m:
+        try:
+            p = int(m.group(1))
+            if 1 <= p <= 65535:
+                return p
+        except ValueError:
+            pass
+    return 0
+
+
+def _extract_zip_bytes_to_dir(raw_bytes: bytes, app_dir: str) -> None:
+    _kill_pid(app_dir)
+    if os.path.isdir(app_dir):
+        shutil.rmtree(app_dir, ignore_errors=True)
+    os.makedirs(app_dir, exist_ok=True)
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            real_base = os.path.realpath(app_dir)
+            for member in zf.infolist():
+                target_path = os.path.realpath(os.path.join(real_base, member.filename))
+                if target_path != real_base and not target_path.startswith(real_base + os.sep):
+                    raise HTTPException(status_code=400, detail=f"Unsafe ZIP entry path: {member.filename}")
+            zf.extractall(real_base)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid ZIP archive: {exc}")
+
+    entries = [e for e in os.listdir(app_dir) if e != "__MACOSX"]
+    if len(entries) == 1 and os.path.isdir(os.path.join(app_dir, entries[0])):
+        nested = os.path.join(app_dir, entries[0])
+        for child in os.listdir(nested):
+            shutil.move(os.path.join(nested, child), os.path.join(app_dir, child))
+        shutil.rmtree(nested, ignore_errors=True)
+
+
 @router.post("/custom-compose")
 async def deploy_custom_compose(req: CustomComposeRequest, db: AsyncSession = Depends(get_db)):
     clean_name = _sanitize_project_name(req.name)
+    if not (req.compose_yaml or "").strip():
+        raise HTTPException(status_code=400, detail="Compose YAML configuration cannot be empty.")
+
     result = await DockerService.deploy_custom_compose(clean_name, req.compose_yaml)
     if not result.get("success"):
-        raise HTTPException(status_code=400, detail=result.get("message"))
+        raise HTTPException(status_code=400, detail=result.get("message") or "Docker Compose failed.")
 
-    new_app = DeployedApp(
-        name=clean_name,
-        template_name="custom-compose",
-        status="running",
-        port=0,
-        container_id=f"crosspanel_{clean_name}",
-        source_url="docker",
-        runtime="Docker",
-        deploy_method="Compose",
-        webhook_token=f"cpdep_{secrets.token_hex(12)}",
-        compose_content=req.compose_yaml,
-    )
-    db.add(new_app)
+    resolved_port = int(req.port or 0) or _extract_compose_host_port(req.compose_yaml)
+    resolved_domain = (req.domain or "").strip() or (f"{clean_name}.localhost" if resolved_port > 0 else "")
+    app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
+
+    app_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == clean_name))).scalar_one_or_none()
+    if not app_row:
+        app_row = DeployedApp(
+            name=clean_name,
+            template_name="custom-compose",
+            status="running",
+            port=resolved_port,
+            container_id=f"crosspanel_{clean_name}",
+            source_url="docker",
+            domain=resolved_domain,
+            runtime="Docker",
+            deploy_method="Compose",
+            webhook_token=f"cpdep_{secrets.token_hex(12)}",
+            compose_content=req.compose_yaml,
+            builds_count=1,
+        )
+        db.add(app_row)
+    else:
+        app_row.status = "running"
+        app_row.template_name = app_row.template_name or "custom-compose"
+        app_row.port = resolved_port or app_row.port
+        app_row.container_id = f"crosspanel_{clean_name}"
+        app_row.source_url = "docker"
+        app_row.runtime = "Docker"
+        app_row.deploy_method = "Compose"
+        app_row.compose_content = req.compose_yaml
+        app_row.builds_count = int(app_row.builds_count or 0) + 1
+        app_row.updated_at = datetime.utcnow()
+        if resolved_domain:
+            app_row.domain = resolved_domain
+
     await db.commit()
-    return {"success": True, "message": result.get("message"), "app_id": new_app.id}
+    await db.refresh(app_row)
+    if app_row.port and app_row.domain:
+        await _sync_website_entry(db, app_row, app_dir)
+        await db.commit()
+    emit_sync_event("deployment", "deployed", project_name=app_row.name, domain=app_row.domain or "")
+    return {"success": True, "message": result.get("message"), "app_id": app_row.id}
 
 
 def _spawn_background_build(
@@ -4542,14 +4622,22 @@ def _spawn_background_build(
                         return
 
                     git_conn = await _resolve_git_connection(bg_db, app_row.git_connection_id, app_row.source_url)
-                    branch = app_row.git_branch or "main"
+                    raw_branch = (app_row.git_branch or "").strip()
+                    use_default_branch = raw_branch.lower() in ("", "auto")
+                    branch = "main" if use_default_branch else raw_branch
                     if fresh_clone or not os.path.isdir(os.path.join(app_dir, ".git")):
-                        TaskQueueManager.append_log(task_id, f"[git] Cloning {app_row.source_url} (branch: {branch})...")
+                        branch_label = "default branch" if use_default_branch else f"branch: {branch}"
+                        TaskQueueManager.append_log(task_id, f"[git] Cloning {app_row.source_url} ({branch_label})...")
                         if os.path.isdir(app_dir):
                             _kill_pid(app_dir)
                             shutil.rmtree(app_dir, ignore_errors=True)
+                        clone_cmd = (
+                            [git_bin, "clone", "--depth", "1", app_row.source_url.strip(), app_dir]
+                            if use_default_branch
+                            else [git_bin, "clone", "--depth", "1", "-b", branch, app_row.source_url.strip(), app_dir]
+                        )
                         res = await run_git_with_connection(
-                            [git_bin, "clone", "--depth", "1", "-b", branch, app_row.source_url.strip(), app_dir],
+                            clone_cmd,
                             conn=git_conn,
                             timeout=180.0,
                         )
@@ -4564,6 +4652,12 @@ def _spawn_background_build(
                             TaskQueueManager.complete_task(task_id, success=False, message=f"Git clone failed: {err_msg}")
                             emit_sync_event("deployment", "deployed", project_name=app_row.name, domain=app_row.domain or "")
                             return
+                        if use_default_branch:
+                            head_res = await PackageManagerService.run_exec([git_bin, "rev-parse", "--abbrev-ref", "HEAD"], cwd=app_dir, timeout=10.0)
+                            resolved_br = (head_res.get("stdout") or "").strip()
+                            if resolved_br and resolved_br != "HEAD":
+                                app_row.git_branch = resolved_br
+                                await bg_db.commit()
                         TaskQueueManager.append_log(task_id, "[git] ✓ Repository cloned")
                     else:
                         TaskQueueManager.append_log(task_id, f"[git] Fetching latest from origin/{branch}...")
@@ -4643,8 +4737,14 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
         if os.path.isdir(app_dir):
             _kill_pid(app_dir)
             shutil.rmtree(app_dir, ignore_errors=True)
+        req_branch = (req.branch or "").strip()
+        clone_cmd = (
+            [git_bin, "clone", "--depth", "1", req.repo_url.strip(), app_dir]
+            if req_branch.lower() in ("", "auto")
+            else [git_bin, "clone", "--depth", "1", "-b", req_branch, req.repo_url.strip(), app_dir]
+        )
         res = await run_git_with_connection(
-            [git_bin, "clone", "--depth", "1", "-b", req.branch, req.repo_url.strip(), app_dir],
+            clone_cmd,
             conn=git_conn,
             timeout=120.0,
         )
@@ -4675,6 +4775,14 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
     if req.env_text:
         initial_env.update(parse_env_text(req.env_text))
 
+    git_branch_val = (req.branch or "").strip()
+    if not git_branch_val and not req.async_mode and os.path.isdir(os.path.join(app_dir, ".git")):
+        git_bin_br = PackageManagerService.find_binary(["git", "git.exe"])
+        if git_bin_br:
+            br_res = await PackageManagerService.run_exec([git_bin_br, "rev-parse", "--abbrev-ref", "HEAD"], cwd=app_dir, timeout=10.0)
+            if (br_res.get("stdout") or "").strip():
+                git_branch_val = br_res["stdout"].strip()
+
     app_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == clean_name))).scalar_one_or_none()
     if not app_row:
         app_row = DeployedApp(
@@ -4684,7 +4792,7 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
             port=req.port,
             container_id=f"{'crosspanel_' if mode == 'docker' else 'native:'}{clean_name}",
             source_url=req.repo_url.strip() if req.repo_url else mode,
-            git_branch=req.branch.strip() or "main",
+            git_branch=git_branch_val,
             domain=(req.domain or "").strip() or f"{clean_name}.localhost",
             runtime=runtime,
             runtime_version=(req.runtime_version or ("latest" if mode == "docker" else ("stable" if _is_flutter_runtime(runtime) else "20"))).strip(),
@@ -4708,7 +4816,8 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
         app_row.status = "building"
         app_row.port = req.port
         app_row.source_url = req.repo_url.strip() if req.repo_url else app_row.source_url
-        app_row.git_branch = req.branch.strip() or "main"
+        if git_branch_val:
+            app_row.git_branch = git_branch_val
         app_row.runtime = runtime
         if git_conn:
             app_row.git_connection_id = git_conn.id
@@ -4788,31 +4897,7 @@ async def deploy_from_zip(
         raise HTTPException(status_code=400, detail="Uploaded ZIP file is empty.")
 
     app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
-    _kill_pid(app_dir)
-    if os.path.isdir(app_dir):
-        shutil.rmtree(app_dir, ignore_errors=True)
-    os.makedirs(app_dir, exist_ok=True)
-
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-            real_base = os.path.realpath(app_dir)
-            for member in zf.infolist():
-                target_path = os.path.realpath(os.path.join(real_base, member.filename))
-                if target_path != real_base and not target_path.startswith(real_base + os.sep):
-                    raise HTTPException(status_code=400, detail=f"Unsafe ZIP entry path: {member.filename}")
-            zf.extractall(real_base)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid ZIP archive: {exc}")
-
-    # Unwrap single nested folder (typical GitHub/macOS ZIP archive)
-    entries = [e for e in os.listdir(app_dir) if e != "__MACOSX"]
-    if len(entries) == 1 and os.path.isdir(os.path.join(app_dir, entries[0])):
-        nested = os.path.join(app_dir, entries[0])
-        for child in os.listdir(nested):
-            shutil.move(os.path.join(nested, child), os.path.join(app_dir, child))
-        shutil.rmtree(nested, ignore_errors=True)
+    _extract_zip_bytes_to_dir(raw_bytes, app_dir)
 
     parsed_env: Dict[str, str] = {}
     raw_env_input = (env_vars or "").strip()
@@ -4890,6 +4975,111 @@ async def deploy_from_zip(
         await db.commit()
 
     if async_mode:
+        _spawn_background_build(
+            app_id=app_row.id,
+            app_dir=app_dir,
+            trigger_method="Upload ZIP",
+            task_id=task_id,
+            do_git_sync=False,
+        )
+        emit_sync_event("deployment", "building", project_name=app_row.name, domain=app_row.domain or "")
+        is_docker = await DockerService.is_docker_running()
+        return {
+            "success": True,
+            "building": True,
+            "task_id": task_id,
+            "message": f"Build started for {app_row.name} — streaming live logs...",
+            "app": await _serialize_app(app_row, is_docker),
+        }
+
+    build_res = await _execute_deployment_build(db, app_row, app_dir, "Upload ZIP", task_id)
+    is_docker = await DockerService.is_docker_running()
+    return {
+        "success": build_res["success"],
+        "building": False,
+        "task_id": task_id,
+        "message": build_res["message"],
+        "log": build_res["logs"],
+        "record": build_res["record"],
+        "app": await _serialize_app(app_row, is_docker),
+    }
+
+
+@router.post("/zip-url")
+async def deploy_from_zip_url(req: ZipUrlDeployRequest, db: AsyncSession = Depends(get_db)):
+    import httpx
+
+    zip_url = (req.zip_url or "").strip()
+    parsed = urlparse(zip_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Enter a valid http:// or https:// ZIP archive URL.")
+
+    clean_name = _sanitize_project_name(req.name)
+    app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+            resp = await client.get(zip_url)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to download ZIP archive: {exc}")
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"ZIP download returned HTTP {resp.status_code}.")
+    raw_bytes = resp.content
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Downloaded ZIP archive is empty.")
+    if len(raw_bytes) > 150 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="ZIP archive exceeds 150 MB limit.")
+
+    _extract_zip_bytes_to_dir(raw_bytes, app_dir)
+
+    clean_mode = (req.mode or "native").lower()
+    resolved_runtime = (req.runtime or "Static site").strip() or "Static site"
+    if resolved_runtime == "Static site":
+        fw_zip = detect_project_framework(app_dir)
+        if _is_flutter_project(app_dir) or _is_prebuilt_flutter_web(app_dir):
+            resolved_runtime = "Flutter Web"
+        elif fw_zip.get("runtime") and fw_zip.get("runtime") != "Static site":
+            resolved_runtime = fw_zip["runtime"]
+        elif find_java_project(app_dir):
+            resolved_runtime = "Java"
+    resolved_output = "build/web" if (_is_flutter_runtime(resolved_runtime) and _is_flutter_project(app_dir)) else "./"
+    task_id = TaskQueueManager.create_task(f"Deploy ZIP URL {clean_name}", category="deploy")
+
+    app_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == clean_name))).scalar_one_or_none()
+    if not app_row:
+        app_row = DeployedApp(
+            name=clean_name,
+            template_name="zip-upload",
+            status="building",
+            port=req.port,
+            container_id=f"{'crosspanel_' if clean_mode == 'docker' else 'native:'}{clean_name}",
+            source_url=zip_url,
+            git_branch="upload",
+            domain=(req.domain or "").strip() or f"{clean_name}.localhost",
+            runtime=resolved_runtime,
+            runtime_version="stable" if _is_flutter_runtime(resolved_runtime) else "latest",
+            deploy_method="Upload ZIP",
+            output_directory=resolved_output,
+            webhook_token=f"cpdep_{secrets.token_hex(12)}",
+            builds_count=0,
+            env_vars=json.dumps({}),
+        )
+        db.add(app_row)
+        await db.commit()
+        await db.refresh(app_row)
+    else:
+        app_row.status = "building"
+        app_row.port = req.port
+        app_row.source_url = zip_url
+        app_row.runtime = resolved_runtime or app_row.runtime
+        app_row.deploy_method = "Upload ZIP"
+        app_row.output_directory = resolved_output
+        if req.domain and req.domain.strip():
+            app_row.domain = req.domain.strip()
+        await db.commit()
+
+    if req.async_mode:
         _spawn_background_build(
             app_id=app_row.id,
             app_dir=app_dir,

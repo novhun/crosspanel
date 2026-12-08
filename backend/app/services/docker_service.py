@@ -1064,16 +1064,14 @@ services:
 
     @classmethod
     async def list_containers(cls) -> List[Dict[str, Any]]:
-        is_up = await cls.is_docker_running()
-        if not is_up:
+        if not cls.resolve_docker_bin():
             return []
-        
         cmd = ["docker", "ps", "-a", "--format", "{{json .}}"]
-        res = await cls.run_cmd(cmd)
+        res = await cls.run_cmd(cmd, timeout=10.0)
         containers = []
         if res["success"] and res["stdout"]:
-            for line in res["stdout"].strip().split("\n"):
-                if line:
+            for line in res["stdout"].strip().splitlines():
+                if line.strip():
                     try:
                         containers.append(json.loads(line))
                     except Exception:
@@ -1158,9 +1156,14 @@ services:
         port: int,
         env_vars: Optional[Dict[str, str]] = None,
         version: Optional[str] = None,
+        restart_policy: Optional[str] = None,
+        extra_volumes: Optional[List[str]] = None,
+        network: Optional[str] = None,
     ) -> Dict[str, Any]:
         if template_key not in cls.TEMPLATES:
             return {"success": False, "message": f"Template {template_key} not found"}
+
+        from app.services.env_sync_service import format_env_text
 
         template_def = cls.TEMPLATES[template_key]
         app_dir = os.path.join(settings.PROJECTS_DIR, app_name)
@@ -1168,7 +1171,10 @@ services:
 
         combined_env = dict(template_def.get("default_env", {}))
         if env_vars:
-            combined_env.update(env_vars)
+            for k, v in env_vars.items():
+                ks = str(k).strip()
+                if ks:
+                    combined_env[ks] = str(v)
 
         # Avoid secondary host port collisions when running multiple MinIO / RabbitMQ instances
         console_port = 9001 if int(port) == 9000 else int(port) + 1
@@ -1188,6 +1194,88 @@ services:
             compose_content = compose_content.replace(f"{{{k}}}", str(v))
         compose_content = cls._apply_template_version(compose_content, template_key, version)
 
+        # Write real .env file inside app_dir so Docker Compose & containers load all variables
+        env_file_path = os.path.join(app_dir, ".env")
+        if combined_env:
+            with open(env_file_path, "w", encoding="utf-8") as ef:
+                ef.write(format_env_text(combined_env) + "\n")
+
+        # Apply extra custom env vars, restart policy, extra volumes, and optional network into Compose YAML
+        valid_restart = (restart_policy or "").strip().lower()
+        if valid_restart not in ("always", "unless-stopped", "on-failure", "no"):
+            valid_restart = ""
+        clean_volumes = [str(v).strip() for v in (extra_volumes or []) if str(v).strip() and ":" in str(v)]
+        clean_network = (network or "").strip()
+
+        if combined_env or valid_restart or clean_volumes or clean_network:
+            try:
+                parsed = yaml.safe_load(compose_content)
+                if isinstance(parsed, dict) and isinstance(parsed.get("services"), dict) and parsed["services"]:
+                    svc_names = list(parsed["services"].keys())
+                    # Primary service is the last service (e.g. wordpress comes after db)
+                    primary_svc_name = svc_names[-1]
+                    for sname in svc_names:
+                        svc = parsed["services"].get(sname)
+                        if not isinstance(svc, dict):
+                            continue
+                        if valid_restart:
+                            svc["restart"] = valid_restart
+                        if clean_network:
+                            nets = svc.get("networks")
+                            if isinstance(nets, list):
+                                if clean_network not in nets:
+                                    nets.append(clean_network)
+                            elif isinstance(nets, dict):
+                                nets.setdefault(clean_network, {})
+                            else:
+                                svc["networks"] = [clean_network]
+                    primary_svc = parsed["services"].get(primary_svc_name)
+                    if isinstance(primary_svc, dict):
+                        if combined_env:
+                            # Attach .env via env_file and also merge extra custom vars into environment
+                            ef_list = primary_svc.get("env_file")
+                            if isinstance(ef_list, list):
+                                if ".env" not in ef_list:
+                                    ef_list.append(".env")
+                            elif isinstance(ef_list, str):
+                                if ef_list != ".env":
+                                    primary_svc["env_file"] = [ef_list, ".env"]
+                            else:
+                                primary_svc["env_file"] = [".env"]
+
+                            env_block = primary_svc.get("environment")
+                            if isinstance(env_block, dict):
+                                for ek, ev in combined_env.items():
+                                    env_block[ek] = ev
+                            elif isinstance(env_block, list):
+                                existing_keys = {str(item).split("=", 1)[0].strip() for item in env_block}
+                                for ek, ev in combined_env.items():
+                                    if ek not in existing_keys:
+                                        env_block.append(f"{ek}={ev}")
+                            else:
+                                primary_svc["environment"] = dict(combined_env)
+                        if clean_volumes:
+                            vols = primary_svc.get("volumes")
+                            if not isinstance(vols, list):
+                                vols = []
+                                primary_svc["volumes"] = vols
+                            for cv in clean_volumes:
+                                if cv not in vols:
+                                    vols.append(cv)
+                                # Register named volume if source doesn't look like a host path
+                                src_part = cv.split(":", 1)[0].strip()
+                                if src_part and not src_part.startswith(("/", ".", "~")) and "\\" not in src_part:
+                                    top_vols = parsed.setdefault("volumes", {})
+                                    if isinstance(top_vols, dict) and src_part not in top_vols:
+                                        top_vols[src_part] = None
+                    if clean_network:
+                        top_nets = parsed.setdefault("networks", {})
+                        if isinstance(top_nets, dict) and clean_network not in top_nets:
+                            top_nets[clean_network] = {"external": True}
+                    compose_content = yaml.safe_dump(parsed, sort_keys=False)
+            except Exception:
+                pass
+
         compose_file = os.path.join(app_dir, "docker-compose.yml")
         with open(compose_file, "w", encoding="utf-8") as f:
             f.write(compose_content)
@@ -1199,6 +1287,8 @@ services:
                 "success": res["success"],
                 "message": f"Container {app_name} deployed successfully on port {port}." if res["success"] else (res["stderr"] or res["stdout"]),
                 "compose_yaml": compose_content,
+                "env_file": env_file_path if combined_env else "",
+                "env_vars": combined_env,
                 "app_dir": app_dir,
                 "docker_active": True
             }
@@ -1207,6 +1297,8 @@ services:
                 "success": False,
                 "message": f"Docker engine is not running or not installed. Start Docker or choose Native OS mode. (Compose saved to {compose_file})",
                 "compose_yaml": compose_content,
+                "env_file": env_file_path if combined_env else "",
+                "env_vars": combined_env,
                 "app_dir": app_dir,
                 "docker_active": False
             }

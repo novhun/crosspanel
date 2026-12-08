@@ -36,7 +36,7 @@ import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
-import { XTermTerminal } from "./XTermTerminal";
+import { XTermTerminal, type XTermActions } from "./XTermTerminal";
 import { confirmAction } from "./ConfirmActionDialog";
 import { cn } from "@/lib/utils";
 import {
@@ -45,6 +45,7 @@ import {
   DockerContainer,
   DockerImage,
   DockerVolume,
+  DockerMount,
   DockerNetwork,
   DockerSettings,
   DockerComposeStack,
@@ -66,18 +67,63 @@ const tabs = [
 
 type Tab = (typeof tabs)[number];
 
-const templates = [
-  { name: "WordPress", skill: "wordpress", cat: "CMS", port: 8080, img: "wordpress:latest", desc: "Publish websites, blogs and eCommerce stores with MariaDB." },
-  { name: "MariaDB", skill: "mysql", cat: "Database", port: 3306, img: "mariadb:10.11", desc: "Fast, reliable SQL database server compatible with MySQL." },
-  { name: "FastAPI", skill: "fastapi", cat: "Python", port: 8000, img: "python:3.11-slim", desc: "Modern, high-performance async Python API with Swagger docs." },
-  { name: "Redis", skill: "redis", cat: "Cache", port: 6379, img: "redis:alpine", desc: "In-memory caching, message broker, and key-value store." },
-  { name: "Nginx", skill: "nginx", cat: "Web", port: 80, img: "nginx:alpine", desc: "High-performance reverse proxy and static HTTP web server." },
-  { name: "PostgreSQL", skill: "postgres", cat: "Database", port: 5432, img: "postgres:16-alpine", desc: "Powerful open-source object-relational database system." },
-  { name: "Node.js", skill: "nodejs", cat: "Runtime", port: 3000, img: "node:20-alpine", desc: "JavaScript runtime for building scalable server apps." },
-  { name: "MongoDB", skill: "mongodb", cat: "Database", port: 27017, img: "mongo:7.0", desc: "Document-oriented NoSQL database for flexible data schemas." },
-  { name: "Portainer CE", skill: "docker", cat: "DevOps", port: 9000, img: "portainer/portainer-ce:latest", desc: "Visual container management Web UI dashboard." },
-  { name: "Next.js", skill: "nextjs", cat: "Frontend", port: 3000, img: "node:20-alpine", desc: "Full-stack React framework with server-side rendering." },
+type DockerTemplateCard = {
+  name: string;
+  templateKey: string;
+  skill: string;
+  cat: string;
+  port: number;
+  img: string;
+  desc: string;
+  defaultEnv: Record<string, string>;
+};
+
+const templates: DockerTemplateCard[] = [
+  { name: "WordPress", templateKey: "wordpress", skill: "wordpress", cat: "CMS", port: 8080, img: "wordpress:latest", desc: "Publish websites, blogs and eCommerce stores with MariaDB.", defaultEnv: { WORDPRESS_DB_USER: "crosspanel_user", WORDPRESS_DB_PASSWORD: "crosspanel_db_pass", WORDPRESS_DB_NAME: "wordpress" } },
+  { name: "MariaDB", templateKey: "mariadb", skill: "mariadb", cat: "Database", port: 3306, img: "mariadb:10.11", desc: "Fast, reliable SQL database server compatible with MySQL.", defaultEnv: { MARIADB_ROOT_PASSWORD: "crosspanel_db_pass", MARIADB_DATABASE: "app_db" } },
+  { name: "MySQL", templateKey: "mysql", skill: "mysql", cat: "Database", port: 3306, img: "mysql:8.4", desc: "Popular open-source relational SQL database server.", defaultEnv: { MYSQL_ROOT_PASSWORD: "crosspanel_db_pass", MYSQL_DATABASE: "app_db" } },
+  { name: "PostgreSQL", templateKey: "postgres", skill: "postgres", cat: "Database", port: 5432, img: "postgres:16-alpine", desc: "Powerful open-source object-relational database system.", defaultEnv: { POSTGRES_USER: "crosspanel", POSTGRES_PASSWORD: "secure_db_password", POSTGRES_DB: "crosspanel_db" } },
+  { name: "Redis", templateKey: "redis", skill: "redis", cat: "Cache", port: 6379, img: "redis:alpine", desc: "In-memory caching, message broker, and key-value store.", defaultEnv: {} },
+  { name: "MongoDB", templateKey: "mongodb", skill: "mongodb", cat: "Database", port: 27017, img: "mongo:7.0", desc: "Document-oriented NoSQL database for flexible data schemas.", defaultEnv: { MONGO_INITDB_ROOT_USERNAME: "root", MONGO_INITDB_ROOT_PASSWORD: "crosspanel_db_pass" } },
+  { name: "Nginx", templateKey: "nginx", skill: "nginx", cat: "Web", port: 8085, img: "nginx:alpine", desc: "High-performance reverse proxy and static HTTP web server.", defaultEnv: {} },
+  { name: "FastAPI", templateKey: "fastapi", skill: "fastapi", cat: "Python", port: 8000, img: "python:3.11-slim", desc: "Modern, high-performance async Python API with Swagger docs.", defaultEnv: { ENVIRONMENT: "production", WORKERS: "2" } },
+  { name: "Node.js", templateKey: "nodejs", skill: "nodejs", cat: "Runtime", port: 3000, img: "node:20-alpine", desc: "JavaScript runtime for building scalable server apps.", defaultEnv: { NODE_ENV: "production", PORT: "3000" } },
+  { name: "Next.js", templateKey: "nextjs", skill: "nextjs", cat: "Frontend", port: 3001, img: "node:20-alpine", desc: "Full-stack React framework with server-side rendering.", defaultEnv: { NODE_ENV: "production" } },
+  { name: "Portainer CE", templateKey: "portainer", skill: "portainer", cat: "DevOps", port: 9443, img: "portainer/portainer-ce:latest", desc: "Visual container management Web UI dashboard.", defaultEnv: {} },
+  { name: "Grafana", templateKey: "grafana", skill: "grafana", cat: "Monitoring", port: 3000, img: "grafana/grafana-oss:latest", desc: "Observability dashboards and metrics visualization platform.", defaultEnv: { GF_SECURITY_ADMIN_PASSWORD: "admin" } },
+  { name: "MinIO", templateKey: "minio", skill: "minio", cat: "Storage", port: 9000, img: "minio/minio:latest", desc: "High-performance S3-compatible object storage server.", defaultEnv: { MINIO_ROOT_USER: "minioadmin", MINIO_ROOT_PASSWORD: "minioadmin_password" } },
+  { name: "RabbitMQ", templateKey: "rabbitmq", skill: "rabbitmq", cat: "Queue", port: 15672, img: "rabbitmq:3-management", desc: "Reliable message broker with Management Web UI.", defaultEnv: { RABBITMQ_DEFAULT_USER: "crosspanel", RABBITMQ_DEFAULT_PASS: "crosspanel_pass" } },
+  { name: "n8n", templateKey: "n8n", skill: "n8n", cat: "Automation", port: 5678, img: "docker.n8n.io/n8nio/n8n:latest", desc: "Workflow automation platform with visual node editor.", defaultEnv: { GENERIC_TIMEZONE: "UTC" } },
 ];
+
+function parseTemplateEnvText(raw: string): { key: string; value: string }[] {
+  const rows: { key: string; value: string }[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    const cleaned = t.startsWith("export ") ? t.slice(7).trim() : t;
+    const idx = cleaned.indexOf("=");
+    if (idx <= 0) continue;
+    const k = cleaned.slice(0, idx).trim();
+    let v = cleaned.slice(idx + 1).trim();
+    if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")))) {
+      v = v.slice(1, -1);
+    }
+    if (k) rows.push({ key: k, value: v });
+  }
+  return rows;
+}
+
+function serializeTemplateEnvRows(rows: { key: string; value: string }[]): string {
+  return rows
+    .filter((r) => r.key.trim())
+    .map((r) => {
+      const k = r.key.trim();
+      const v = r.value ?? "";
+      return /[\s#"']/.test(v) ? `${k}="${v.replace(/"/g, '\\"')}"` : `${k}=${v}`;
+    })
+    .join("\n");
+}
 
 export function DockerWorkspace() {
   const [tab, setTab] = useState<Tab>("Overview");
@@ -85,6 +131,7 @@ export function DockerWorkspace() {
   const [containers, setContainers] = useState<DockerContainer[]>([]);
   const [images, setImages] = useState<DockerImage[]>([]);
   const [volumes, setVolumes] = useState<DockerVolume[]>([]);
+  const [mounts, setMounts] = useState<DockerMount[]>([]);
   const [networks, setNetworks] = useState<DockerNetwork[]>([]);
   const [composeStacks, setComposeStacks] = useState<DockerComposeStack[]>([]);
   const [repositories, setRepositories] = useState<DockerRepository[]>([]);
@@ -106,14 +153,32 @@ export function DockerWorkspace() {
   const [selectedStackConfig, setSelectedStackConfig] = useState<{ name: string; yaml: string } | null>(null);
   const [lifecycleBusy, setLifecycleBusy] = useState<"install" | "upgrade" | "uninstall" | "start" | "stop" | "restart" | "repair" | null>(null);
   const [dockerTerminal, setDockerTerminal] = useState<{ title: string; command: string } | null>(null);
+  const [containerTerminal, setContainerTerminal] = useState<{ name: string; image: string } | null>(null);
+  const [containerTerminalShell, setContainerTerminalShell] = useState<string>("auto");
+  const [containerTerminalNonce, setContainerTerminalNonce] = useState<number>(0);
+  const [containerTerminalConnected, setContainerTerminalConnected] = useState<boolean>(false);
+  const [containerTermActions, setContainerTermActions] = useState<XTermActions | null>(null);
+
+  // 1-Click Template Config Modal state
+  const [configTpl, setConfigTpl] = useState<DockerTemplateCard | null>(null);
+  const [tplName, setTplName] = useState("");
+  const [tplPort, setTplPort] = useState("8080");
+  const [tplVersion, setTplVersion] = useState("");
+  const [tplRestart, setTplRestart] = useState("always");
+  const [tplNetwork, setTplNetwork] = useState("");
+  const [tplVolumesText, setTplVolumesText] = useState("");
+  const [tplEnvMode, setTplEnvMode] = useState<"kv" | "raw">("kv");
+  const [tplEnvRows, setTplEnvRows] = useState<{ key: string; value: string }[]>([]);
+  const [tplEnvRaw, setTplEnvRaw] = useState("");
 
   const refreshAll = async () => {
     try {
-      const [s, c, img, vol, net, st, cs, repos] = await Promise.all([
+      const [s, c, img, vol, mnt, net, st, cs, repos] = await Promise.all([
         dockerApi.getStatus().catch(() => null),
         dockerApi.getContainers().catch(() => []),
         dockerApi.getImages().catch(() => []),
         dockerApi.getVolumes().catch(() => []),
+        dockerApi.getMounts().catch(() => []),
         dockerApi.getNetworks().catch(() => []),
         dockerApi.getSettings().catch(() => null),
         dockerApi.getComposeStacks().catch(() => []),
@@ -123,6 +188,7 @@ export function DockerWorkspace() {
       if (Array.isArray(c)) setContainers(c);
       if (Array.isArray(img)) setImages(img);
       if (Array.isArray(vol)) setVolumes(vol);
+      if (Array.isArray(mnt)) setMounts(mnt);
       if (Array.isArray(net)) setNetworks(net);
       if (Array.isArray(cs)) setComposeStacks(cs);
       if (Array.isArray(repos)) setRepositories(repos);
@@ -233,18 +299,55 @@ export function DockerWorkspace() {
     }
   };
 
-  // Deploy 1-Click Template
-  const handleDeployTemplate = async (tpl: typeof templates[0]) => {
+  // Open 1-Click Template Config Modal (.env, port, tag, volumes, network, restart)
+  const openTemplateConfig = (tpl: DockerTemplateCard) => {
+    const defaultName = tpl.name.toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+    const envRows = Object.entries(tpl.defaultEnv || {}).map(([key, value]) => ({ key, value }));
+    setConfigTpl(tpl);
+    setTplName(defaultName);
+    setTplPort(String(tpl.port));
+    setTplVersion("");
+    setTplRestart("always");
+    setTplNetwork("");
+    setTplVolumesText("");
+    setTplEnvMode("kv");
+    setTplEnvRows(envRows.length > 0 ? envRows : [{ key: "", value: "" }]);
+    setTplEnvRaw(serializeTemplateEnvRows(envRows));
+  };
+
+  // Deploy 1-Click Template (Quick or Configured)
+  const handleDeployTemplate = async (
+    tpl: DockerTemplateCard,
+    opts?: {
+      name?: string;
+      port?: number;
+      version?: string;
+      restartPolicy?: string;
+      volumes?: string[];
+      network?: string;
+      env?: Record<string, string>;
+      envText?: string;
+    }
+  ) => {
+    const finalName = (opts?.name || tpl.name.toLowerCase().replace(/[^a-z0-9_-]/g, "_")).trim();
+    const finalPort = opts?.port ?? tpl.port;
     setDeployingTemplate(tpl.name);
-    toast.info(`Deploying ${tpl.name} container on port ${tpl.port}...`);
+    toast.info(`Deploying ${finalName} (${tpl.name}) on port ${finalPort}...`);
     try {
       const res = await dockerApi.deployTemplate({
-        name: tpl.name.toLowerCase().replace(/[^a-z0-9_-]/g, "_"),
-        template: tpl.skill,
-        port: tpl.port,
+        name: finalName,
+        template: tpl.templateKey,
+        port: finalPort,
+        ...(opts?.version ? { version: opts.version } : {}),
+        ...(opts?.restartPolicy ? { restart_policy: opts.restartPolicy } : {}),
+        ...(opts?.volumes && opts.volumes.length > 0 ? { volumes: opts.volumes } : {}),
+        ...(opts?.network ? { network: opts.network } : {}),
+        ...(opts?.env && Object.keys(opts.env).length > 0 ? { env: opts.env } : {}),
+        ...(opts?.envText ? { env_text: opts.envText } : {}),
       });
       if (res.success) {
-        toast.success(res.message || `${tpl.name} deployed successfully!`);
+        toast.success(res.message || `${finalName} deployed successfully!`);
+        setConfigTpl(null);
         refreshAll();
       } else {
         toast.error(`Deploy error: ${res.message}`);
@@ -925,6 +1028,22 @@ export function DockerWorkspace() {
                               <Button
                                 size="icon"
                                 variant="ghost"
+                                title="Open Container Terminal"
+                                onClick={() => {
+                                  if (!isRunning) {
+                                    toast.info(`Container "${name}" is stopped. Start it first to open a shell.`);
+                                    return;
+                                  }
+                                  setContainerTerminalShell("auto");
+                                  setContainerTerminalNonce((n) => n + 1);
+                                  setContainerTerminal({ name, image: String(c.Image || "") });
+                                }}
+                              >
+                                <Terminal className="size-3.5 text-cyan" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
                                 title="View Logs"
                                 onClick={() => handleViewLogs(name)}
                               >
@@ -981,16 +1100,26 @@ export function DockerWorkspace() {
                         <span className="text-[10px] text-muted-foreground">{tpl.cat}</span>
                       </div>
                     </div>
-                    <Pill tone="info">Port {tpl.port}</Pill>
+                    <Pill tone="primary">Port {tpl.port}</Pill>
                   </div>
                   <p className="text-xs text-muted-foreground leading-relaxed">{tpl.desc}</p>
-                  <div className="mt-3 flex items-center gap-2 text-[11px] font-mono text-muted-foreground">
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-mono text-muted-foreground">
                     <span className="text-cyan">{tpl.img}</span>
+                    {Object.keys(tpl.defaultEnv).length > 0 && (
+                      <Pill tone="muted">{Object.keys(tpl.defaultEnv).length} .env vars</Pill>
+                    )}
                   </div>
                 </div>
 
-                <div className="mt-5 pt-3 border-t border-border flex items-center justify-between">
-                  <span className="text-[10px] text-muted-foreground">Auto-restart</span>
+                <div className="mt-5 pt-3 border-t border-border flex items-center justify-between gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={deployingTemplate === tpl.name}
+                    onClick={() => openTemplateConfig(tpl)}
+                  >
+                    <Settings className="mr-1.5 size-3.5" />Configure (.env)
+                  </Button>
                   <Button
                     size="sm"
                     disabled={deployingTemplate === tpl.name}
@@ -1285,11 +1414,34 @@ export function DockerWorkspace() {
       )}
 
       {/* TAB 8: VOLUME */}
-      {tab === "Volume" && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="font-display text-lg font-semibold">Docker Storage Volumes</h2>
-            <div className="flex gap-2">
+      {tab === "Volume" && (() => {
+        const volNeedle = query.trim().toLowerCase();
+        const filteredVolumes = volumes.filter((vol) =>
+          !volNeedle || `${vol.Name} ${vol.Driver || ""} ${vol.Mountpoint || ""} ${(vol.Containers || []).join(" ")}`.toLowerCase().includes(volNeedle)
+        );
+        const filteredMounts = mounts.filter((m) =>
+          !volNeedle || `${m.Container} ${m.Type} ${m.Name || ""} ${m.Source} ${m.Destination}`.toLowerCase().includes(volNeedle)
+        );
+        return (
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-lg font-semibold">Docker Storage Volumes</h2>
+              <p className="text-xs text-muted-foreground">Named persistent volumes and host bind mounts attached to containers</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" />
+                <input
+                  className={cn(inputCls, "h-8 pl-8 text-xs w-48")}
+                  placeholder="Filter volumes or mounts..."
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+              <Button size="sm" variant="outline" onClick={refreshAll}>
+                <RefreshCw className="mr-1 size-3.5" />Refresh
+              </Button>
               <Button size="sm" variant="outline" onClick={handlePruneVolumes}>
                 Prune Unused
               </Button>
@@ -1302,25 +1454,41 @@ export function DockerWorkspace() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-border bg-card overflow-hidden">
+          <div className="rounded-xl border border-border bg-card overflow-x-auto">
             <table className="w-full text-left text-xs font-mono">
               <thead className="border-b border-border bg-secondary/50 font-sans font-medium text-muted-foreground">
                 <tr>
                   <th className="px-4 py-3">Volume Name</th>
                   <th className="px-4 py-3">Driver</th>
+                  <th className="px-4 py-3">Mounted By</th>
                   <th className="px-4 py-3">Mountpoint</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {volumes.map((vol) => (
-                  <tr key={vol.Name} className="hover:bg-secondary/30 transition-colors">
-                    <td className="px-4 py-3 font-semibold text-foreground flex items-center gap-2">
-                      <HardDrive className="size-4 text-warning" />
-                      {vol.Name}
+                {filteredVolumes.map((vol, idx) => (
+                  <tr key={vol.Name || idx} className="hover:bg-secondary/30 transition-colors">
+                    <td className="px-4 py-3 font-semibold text-foreground">
+                      <div className="flex items-center gap-2">
+                        <HardDrive className="size-4 shrink-0 text-warning" />
+                        <span className="truncate max-w-[220px]" title={vol.Name}>{vol.Name}</span>
+                      </div>
                     </td>
-                    <td className="px-4 py-3 text-cyan">{vol.Driver}</td>
-                    <td className="px-4 py-3 text-muted-foreground truncate max-w-xs">{vol.Mountpoint || `/var/lib/docker/volumes/${vol.Name}`}</td>
+                    <td className="px-4 py-3 text-cyan">{vol.Driver || "local"}</td>
+                    <td className="px-4 py-3">
+                      {Array.isArray(vol.Containers) && vol.Containers.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {vol.Containers.map((cname) => (
+                            <Pill key={cname} tone="primary">{cname}</Pill>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-muted-foreground font-sans">Unused</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-muted-foreground truncate max-w-xs" title={vol.Mountpoint || `/var/lib/docker/volumes/${vol.Name}/_data`}>
+                      {vol.Mountpoint || `/var/lib/docker/volumes/${vol.Name}/_data`}
+                    </td>
                     <td className="px-4 py-3 text-right">
                       <Button
                         size="icon"
@@ -1338,7 +1506,11 @@ export function DockerWorkspace() {
                             confirmLabel: "Yes, Delete Volume",
                           });
                           if (!confirmed) return;
-                          dockerApi.deleteVolume(vol.Name).then(() => {
+                          dockerApi.deleteVolume(vol.Name).then((res) => {
+                            if (res && res.success === false) {
+                              toast.error(res.message || "Failed to remove volume.");
+                              return;
+                            }
                             toast.success(`Volume "${vol.Name}" permanently deleted.`);
                             refreshAll();
                           }).catch((err) => toast.error(err?.message || "Failed to remove volume."));
@@ -1349,18 +1521,60 @@ export function DockerWorkspace() {
                     </td>
                   </tr>
                 ))}
-                {volumes.length === 0 && (
+                {filteredVolumes.length === 0 && (
                   <tr>
-                    <td colSpan={4} className="text-center py-12 text-muted-foreground font-sans">
-                      No volumes found on host PC.
+                    <td colSpan={5} className="text-center py-10 text-muted-foreground font-sans">
+                      {volumes.length === 0
+                        ? "No named Docker volumes found on this host yet. Click Create Volume or deploy a stateful Compose stack."
+                        : "No named Docker volumes match your search filter."}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
+
+          <div className="space-y-2">
+            <h3 className="font-display text-sm font-semibold">Container Bind &amp; Volume Mounts ({filteredMounts.length})</h3>
+            <div className="rounded-xl border border-border bg-card overflow-x-auto">
+              <table className="w-full text-left text-xs font-mono">
+                <thead className="border-b border-border bg-secondary/50 font-sans font-medium text-muted-foreground">
+                  <tr>
+                    <th className="px-4 py-2.5">Container</th>
+                    <th className="px-4 py-2.5">Type</th>
+                    <th className="px-4 py-2.5">Host Source / Volume</th>
+                    <th className="px-4 py-2.5">Container Path</th>
+                    <th className="px-4 py-2.5">Access</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {filteredMounts.map((m, i) => (
+                    <tr key={`${m.Container}-${m.Destination}-${i}`} className="hover:bg-secondary/30 transition-colors">
+                      <td className="px-4 py-2.5 font-semibold text-foreground">{m.Container}</td>
+                      <td className="px-4 py-2.5">
+                        <Pill tone={m.Type === "volume" ? "primary" : "muted"}>{m.Type || "bind"}</Pill>
+                      </td>
+                      <td className="px-4 py-2.5 text-muted-foreground truncate max-w-xs" title={m.Name || m.Source}>
+                        {m.Type === "volume" && m.Name ? m.Name : m.Source}
+                      </td>
+                      <td className="px-4 py-2.5 text-cyan truncate max-w-xs" title={m.Destination}>{m.Destination}</td>
+                      <td className="px-4 py-2.5 text-muted-foreground">{m.RW === false ? "RO" : "RW"}</td>
+                    </tr>
+                  ))}
+                  {filteredMounts.length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="text-center py-6 text-muted-foreground font-sans">
+                        No container mounts detected.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* TAB 9: REPOSITORY */}
       {tab === "Repository" && (
@@ -1812,6 +2026,15 @@ export function DockerWorkspace() {
                 onChange={(e) => setModalInput((prev) => ({ ...prev, volName: e.target.value }))}
               />
             </label>
+            <label className="block space-y-1 text-xs">
+              <span>Driver</span>
+              <input
+                className={inputCls}
+                placeholder="local"
+                value={modalInput["volDriver"] || "local"}
+                onChange={(e) => setModalInput((prev) => ({ ...prev, volDriver: e.target.value }))}
+              />
+            </label>
           </div>
           <div className="flex justify-end gap-2 pt-3">
             <Button variant="outline" onClick={() => setActiveModal(null)}>Cancel</Button>
@@ -2093,6 +2316,349 @@ export function DockerWorkspace() {
               Done &amp; Refresh Status
             </Button>
           </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* MODAL: PER-CONTAINER INTERACTIVE SHELL TERMINAL */}
+      <Dialog
+        open={containerTerminal !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setContainerTerminal(null);
+            setContainerTerminalConnected(false);
+          }
+        }}
+      >
+        <DialogContent className="max-h-[92dvh] sm:max-w-5xl">
+          <DialogHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
+              <div>
+                <DialogTitle className="flex items-center gap-2">
+                  <Terminal className="size-5 text-cyan" />
+                  <span>Container Terminal · {containerTerminal?.name}</span>
+                  <Pill tone={containerTerminalConnected ? "success" : "muted"}>
+                    {containerTerminalConnected ? "Connected" : "Connecting"}
+                  </Pill>
+                </DialogTitle>
+                <DialogDescription className="font-mono text-xs">
+                  {containerTerminal?.image || "Interactive PTY shell inside container"}
+                </DialogDescription>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Container shell"
+                  className={cn(inputCls, "h-8 w-auto text-xs font-mono")}
+                  value={containerTerminalShell}
+                  onChange={(e) => {
+                    setContainerTerminalShell(e.target.value);
+                    setContainerTerminalNonce((n) => n + 1);
+                  }}
+                >
+                  <option value="auto">Auto (bash / ash / sh)</option>
+                  <option value="/bin/bash">/bin/bash</option>
+                  <option value="/bin/sh">/bin/sh</option>
+                  <option value="/bin/ash">/bin/ash</option>
+                  <option value="/bin/zsh">/bin/zsh</option>
+                </select>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => containerTermActions?.clear()}
+                >
+                  Clear
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setContainerTerminalNonce((n) => n + 1)}
+                >
+                  <RotateCw className="mr-1 size-3.5" />Reconnect
+                </Button>
+              </div>
+            </div>
+          </DialogHeader>
+          <div className="h-[60vh] w-full overflow-hidden rounded-lg border border-border bg-[#0B0F19]">
+            {containerTerminal && (
+              <XTermTerminal
+                active={true}
+                container={containerTerminal.name}
+                shell={containerTerminalShell}
+                reconnectNonce={containerTerminalNonce}
+                onStatusChange={setContainerTerminalConnected}
+                onRegisterActions={setContainerTermActions}
+              />
+            )}
+          </div>
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span>Tip: Type <code className="font-mono">exit</code> to end the container shell session.</span>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setContainerTerminal(null);
+                setContainerTerminalConnected(false);
+              }}
+            >
+              Close
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* MODAL: CONFIGURE & DEPLOY 1-CLICK DOCKER TEMPLATE (.env, port, version, volumes, network) */}
+      <Dialog
+        open={configTpl !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfigTpl(null);
+        }}
+      >
+        <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto">
+          {configTpl && (
+            <>
+              <DialogHeader>
+                <div className="flex items-center gap-3">
+                  <SkillIcon name={configTpl.skill} size={36} />
+                  <div>
+                    <DialogTitle>Configure &amp; Deploy · {configTpl.name}</DialogTitle>
+                    <DialogDescription className="font-mono text-xs">
+                      {configTpl.img} · Customize name, port, version, volumes &amp; .env before launch
+                    </DialogDescription>
+                  </div>
+                </div>
+              </DialogHeader>
+
+              <div className="space-y-4 py-1">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-muted-foreground">Container / Stack Name</span>
+                    <input
+                      aria-label="Template stack name"
+                      className={cn(inputCls, "font-mono text-xs")}
+                      placeholder="my_service"
+                      value={tplName}
+                      onChange={(e) => setTplName(e.target.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-muted-foreground">Host Port</span>
+                    <input
+                      aria-label="Template host port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      className={cn(inputCls, "font-mono text-xs")}
+                      value={tplPort}
+                      onChange={(e) => setTplPort(e.target.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-muted-foreground">Image Version / Tag (optional)</span>
+                    <input
+                      aria-label="Template version"
+                      className={cn(inputCls, "font-mono text-xs")}
+                      placeholder="Default template tag (e.g. 16, 8.4, latest)"
+                      value={tplVersion}
+                      onChange={(e) => setTplVersion(e.target.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-muted-foreground">Restart Policy</span>
+                    <select
+                      aria-label="Template restart policy"
+                      className={inputCls}
+                      value={tplRestart}
+                      onChange={(e) => setTplRestart(e.target.value)}
+                    >
+                      <option value="always">always</option>
+                      <option value="unless-stopped">unless-stopped</option>
+                      <option value="on-failure">on-failure</option>
+                      <option value="no">no</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-muted-foreground">Extra Volume / Bind Mounts (optional, 1 per line)</span>
+                    <textarea
+                      aria-label="Template volumes"
+                      rows={2}
+                      spellCheck={false}
+                      className={cn(inputCls, "h-auto py-2 font-mono text-xs")}
+                      placeholder={"/host/data:/data\nmy_named_vol:/var/lib/app"}
+                      value={tplVolumesText}
+                      onChange={(e) => setTplVolumesText(e.target.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1 text-xs">
+                    <span className="text-muted-foreground">Attach Network (optional)</span>
+                    <select
+                      aria-label="Template network"
+                      className={inputCls}
+                      value={tplNetwork}
+                      onChange={(e) => setTplNetwork(e.target.value)}
+                    >
+                      <option value="">Default Compose network</option>
+                      {networks
+                        .filter((n) => n.Name && n.Name !== "none" && n.Name !== "host")
+                        .map((n) => (
+                          <option key={n.Name} value={n.Name}>
+                            {n.Name} ({n.Driver})
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                </div>
+
+                <div className="space-y-2 rounded-xl border border-border bg-secondary/20 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-semibold text-foreground">Environment Variables (.env)</h4>
+                      <p className="text-[11px] text-muted-foreground">
+                        Saved to <code className="font-mono">.env</code> and injected into the container
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1 rounded-lg border border-border bg-card p-0.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={tplEnvMode === "kv" ? "secondary" : "ghost"}
+                        className="h-7 px-2.5 text-xs"
+                        onClick={() => {
+                          if (tplEnvMode === "raw") {
+                            const parsed = parseTemplateEnvText(tplEnvRaw);
+                            setTplEnvRows(parsed.length > 0 ? parsed : [{ key: "", value: "" }]);
+                          }
+                          setTplEnvMode("kv");
+                        }}
+                      >
+                        Key / Value
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={tplEnvMode === "raw" ? "secondary" : "ghost"}
+                        className="h-7 px-2.5 text-xs"
+                        onClick={() => {
+                          if (tplEnvMode === "kv") {
+                            setTplEnvRaw(serializeTemplateEnvRows(tplEnvRows));
+                          }
+                          setTplEnvMode("raw");
+                        }}
+                      >
+                        Raw .env
+                      </Button>
+                    </div>
+                  </div>
+
+                  {tplEnvMode === "kv" ? (
+                    <div className="space-y-2">
+                      {tplEnvRows.map((row, idx) => (
+                        <div key={idx} className="grid grid-cols-[1fr_1fr_auto] gap-2">
+                          <input
+                            aria-label={`Env key ${idx + 1}`}
+                            className={cn(inputCls, "h-8 font-mono text-xs")}
+                            placeholder="KEY"
+                            value={row.key}
+                            onChange={(e) => {
+                              const next = [...tplEnvRows];
+                              next[idx] = { key: e.target.value, value: row.value };
+                              setTplEnvRows(next);
+                            }}
+                          />
+                          <input
+                            aria-label={`Env value ${idx + 1}`}
+                            className={cn(inputCls, "h-8 font-mono text-xs")}
+                            placeholder="value"
+                            value={row.value}
+                            onChange={(e) => {
+                              const next = [...tplEnvRows];
+                              next[idx] = { key: row.key, value: e.target.value };
+                              setTplEnvRows(next);
+                            }}
+                          />
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="h-8 w-8 text-muted-foreground hover:text-destructive"
+                            title="Remove variable"
+                            onClick={() => {
+                              const next = tplEnvRows.filter((_, i) => i !== idx);
+                              setTplEnvRows(next.length > 0 ? next : [{ key: "", value: "" }]);
+                            }}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      ))}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => setTplEnvRows([...tplEnvRows, { key: "", value: "" }])}
+                      >
+                        <Plus className="mr-1 size-3" />Add Variable
+                      </Button>
+                    </div>
+                  ) : (
+                    <textarea
+                      aria-label="Template raw .env"
+                      rows={6}
+                      spellCheck={false}
+                      className={cn(inputCls, "h-auto py-2.5 font-mono text-xs leading-5")}
+                      placeholder={"POSTGRES_USER=crosspanel\nPOSTGRES_PASSWORD=secret\nPOSTGRES_DB=app"}
+                      value={tplEnvRaw}
+                      onChange={(e) => setTplEnvRaw(e.target.value)}
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
+                <Button type="button" variant="outline" onClick={() => setConfigTpl(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  disabled={deployingTemplate === configTpl.name || !tplName.trim()}
+                  onClick={() => {
+                    const envMap: Record<string, string> = {};
+                    const activeRows =
+                      tplEnvMode === "raw" ? parseTemplateEnvText(tplEnvRaw) : tplEnvRows;
+                    for (const r of activeRows) {
+                      if (r.key.trim()) envMap[r.key.trim()] = r.value;
+                    }
+                    const extraVols = tplVolumesText
+                      .split(/\r?\n/)
+                      .map((v) => v.trim())
+                      .filter((v) => v.includes(":"));
+                    void handleDeployTemplate(configTpl, {
+                      name: tplName.trim(),
+                      port: Number(tplPort) || configTpl.port,
+                      ...(tplVersion.trim() ? { version: tplVersion.trim() } : {}),
+                      restartPolicy: tplRestart,
+                      volumes: extraVols,
+                      ...(tplNetwork ? { network: tplNetwork } : {}),
+                      env: envMap,
+                      envText: tplEnvMode === "raw" ? tplEnvRaw : serializeTemplateEnvRows(activeRows),
+                    });
+                  }}
+                >
+                  {deployingTemplate === configTpl.name ? (
+                    <>
+                      <RefreshCw className="mr-1.5 size-3.5 animate-spin" />Deploying...
+                    </>
+                  ) : (
+                    <>
+                      <Play className="mr-1.5 size-3.5" />Launch Container
+                    </>
+                  )}
+                </Button>
+              </div>
+            </>
+          )}
         </DialogContent>
       </Dialog>
     </>

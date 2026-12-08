@@ -63,6 +63,21 @@ export interface DockerVolume {
   Mountpoint?: string;
   Scope?: string;
   Size?: string;
+  Labels?: string | Record<string, string>;
+  CreatedAt?: string;
+  Containers?: string[];
+}
+
+export interface DockerMount {
+  Container: string;
+  ContainerId?: string;
+  Type: string;
+  Name?: string;
+  Source: string;
+  Destination: string;
+  Driver?: string;
+  Mode?: string;
+  RW?: boolean;
 }
 
 export interface DockerNetwork {
@@ -74,6 +89,15 @@ export interface DockerNetwork {
   Gateway?: string;
   IPv6?: string;
   Internal?: string;
+}
+
+export interface DockerTemplateMeta {
+  key: string;
+  name: string;
+  category: string;
+  description: string;
+  default_port: number;
+  default_env: Record<string, string>;
 }
 
 export interface DockerComposeStack {
@@ -130,6 +154,8 @@ export const dockerApi = {
 
   getVolumes: () => apiClient.get<DockerVolume[]>("/docker/volumes"),
 
+  getMounts: () => apiClient.get<DockerMount[]>("/docker/mounts"),
+
   createVolume: (name: string, driver: string = "local") =>
     apiClient.post<{ success: boolean; name: string; message?: string }>("/docker/volumes/create", { name, driver }),
 
@@ -155,8 +181,20 @@ export const dockerApi = {
   getComposeConfig: (projectName: string) =>
     apiClient.get<{ name: string; compose_yaml: string; path: string }>(`/docker/compose/${projectName}/config`),
 
-  deployTemplate: (payload: { name: string; template: string; port: number; env?: Record<string, string> }) =>
-    apiClient.post<{ success: boolean; message: string }>("/docker/templates/deploy", payload),
+  getTemplates: () => apiClient.get<DockerTemplateMeta[]>("/docker/templates"),
+
+  deployTemplate: (payload: {
+    name: string;
+    template: string;
+    port: number;
+    version?: string;
+    env?: Record<string, string>;
+    env_text?: string;
+    restart_policy?: string;
+    volumes?: string[];
+    network?: string;
+  }) =>
+    apiClient.post<{ success: boolean; message: string; compose_yaml?: string; env_file?: string }>("/docker/templates/deploy", payload),
 
   getRepositories: () => apiClient.get<DockerRepository[]>("/docker/repositories"),
 

@@ -33,6 +33,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { AppVersionActions } from "./AppVersionActions";
+import { LiveBuildLogDialog } from "./LiveBuildLogDialog";
 import { XTermTerminal } from "./XTermTerminal";
 import { confirmAction, isConfirmDialogMounted } from "./ConfirmActionDialog";
 import { PageHeader, Pill, inputCls } from "./ui";
@@ -912,6 +913,13 @@ export function ApplicationsWorkspace() {
   const [source, setSource] = useState("Docker Hub");
   const [sourceValue, setSourceValue] = useState("");
   const [sourceName, setSourceName] = useState("");
+  const [sourceBranch, setSourceBranch] = useState("");
+  const [sourcePort, setSourcePort] = useState("8080");
+  const [sourceMode, setSourceMode] = useState<"native" | "docker">("native");
+  const [sourceZipFile, setSourceZipFile] = useState<File | null>(null);
+  const [sourceDeploying, setSourceDeploying] = useState(false);
+  const [composeLaunching, setComposeLaunching] = useState(false);
+  const [liveBuildTask, setLiveBuildTask] = useState<{ taskId: string; projectName: string } | null>(null);
   const [isLive, setIsLive] = useState(false);
   const [composeName, setComposeName] = useState("custom-stack");
   const [compose, setCompose] = useState(
@@ -1962,11 +1970,15 @@ export function ApplicationsWorkspace() {
               {["Docker Hub", "Git Repo", "Zip Archive"].map((name) => (
                 <Button
                   key={name}
+                  type="button"
                   variant={source === name ? "secondary" : "ghost"}
                   className="px-1 text-xs"
                   onClick={() => {
                     setSource(name);
                     setSourceValue("");
+                    setSourceZipFile(null);
+                    setSourceBranch("");
+                    setSourcePort(name === "Docker Hub" ? "8080:80" : "3000");
                   }}
                 >
                   {name}
@@ -1980,41 +1992,109 @@ export function ApplicationsWorkspace() {
                   preview(`source deployment from ${source}`);
                   return;
                 }
-                const targetName = (sourceName || sourceValue.split("/").pop() || "custom-app").replace(/[^a-zA-Z0-9_-]/g, "-");
+                const derivedRaw =
+                  source === "Zip Archive" && sourceZipFile
+                    ? sourceZipFile.name.replace(/\.zip$/i, "")
+                    : sourceValue.trim().replace(/\.git$/i, "").replace(/\.zip$/i, "").split("/").pop()?.split(":")[0] || "custom-app";
+                const targetName =
+                  (sourceName.trim() || derivedRaw)
+                    .toLowerCase()
+                    .replace(/[^a-z0-9._-]+/g, "-")
+                    .replace(/^-+|-+$/g, "") || "custom-app";
+                const parsedHostPort = Number(sourcePort.trim().split(":")[0]) || (source === "Docker Hub" ? 8080 : 3000);
+
+                setSourceDeploying(true);
                 try {
                   if (source === "Git Repo") {
                     const res = await deployApi.deployGit({
                       name: targetName,
                       repo_url: sourceValue.trim(),
-                      branch: "main",
-                      port: 8080,
+                      branch: sourceBranch.trim(),
+                      port: parsedHostPort,
+                      mode: sourceMode,
+                      deploy_method: "Git push",
+                      async_mode: true,
                     });
-                    toast.success(res.message);
-                    await loadLiveApps();
+                    if (res.building && res.task_id) {
+                      setLiveBuildTask({ taskId: res.task_id, projectName: targetName });
+                    } else {
+                      toast.success(res.message || `Deployed ${targetName}`);
+                      await loadLiveApps();
+                    }
                   } else if (source === "Docker Hub") {
-                    const yaml = `services:\n  app:\n    image: ${sourceValue.trim()}\n    restart: always\n`;
-                    const res = await deployApi.deployCustomCompose({ name: targetName, compose_yaml: yaml });
-                    toast.success(res.message);
+                    const portSpec = sourcePort.trim();
+                    const portBlock = portSpec
+                      ? `    ports:\n      - "${portSpec.includes(":") ? portSpec : `${portSpec}:${portSpec}`}"\n`
+                      : "";
+                    const yaml = `services:\n  app:\n    image: ${sourceValue.trim()}\n    restart: always\n${portBlock}`;
+                    const res = await deployApi.deployCustomCompose({
+                      name: targetName,
+                      compose_yaml: yaml,
+                      port: portSpec ? parsedHostPort : 0,
+                    });
+                    toast.success(res.message || `Deployed ${targetName}`);
                     await loadLiveApps();
+                  } else if (sourceZipFile) {
+                    const fd = new FormData();
+                    fd.append("name", targetName);
+                    fd.append("file", sourceZipFile);
+                    fd.append("port", String(parsedHostPort));
+                    fd.append("mode", sourceMode);
+                    fd.append("runtime", "Static site");
+                    fd.append("async_mode", "true");
+                    const res = await deployApi.deployZip(fd);
+                    if (res.building && res.task_id) {
+                      setLiveBuildTask({ taskId: res.task_id, projectName: targetName });
+                    } else {
+                      toast.success(res.message || `Deployed ${targetName}`);
+                      await loadLiveApps();
+                    }
                   } else {
-                    toast.info("Zip deployments can be extracted in Files & launched from Compose.");
+                    const res = await deployApi.deployZipUrl({
+                      name: targetName,
+                      zip_url: sourceValue.trim(),
+                      port: parsedHostPort,
+                      mode: sourceMode,
+                      runtime: "Static site",
+                      async_mode: true,
+                    });
+                    if (res.building && res.task_id) {
+                      setLiveBuildTask({ taskId: res.task_id, projectName: targetName });
+                    } else {
+                      toast.success(res.message || `Deployed ${targetName}`);
+                      await loadLiveApps();
+                    }
                   }
                 } catch (err: any) {
                   toast.error(err?.message || "Deployment failed");
+                } finally {
+                  setSourceDeploying(false);
                 }
               }}
             >
               {import.meta.env.MODE !== "test" && (
-                <label className="mb-3 block space-y-1.5 text-sm">
-                  <span>App / Project Name (optional)</span>
-                  <input
-                    className={inputCls}
-                    placeholder="my-app"
-                    value={sourceName}
-                    onChange={(e) => setSourceName(e.target.value)}
-                  />
-                </label>
+                <div className="mb-3 grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1.5 text-sm">
+                    <span>App / Project Name (optional)</span>
+                    <input
+                      className={inputCls}
+                      placeholder="my-app"
+                      value={sourceName}
+                      onChange={(e) => setSourceName(e.target.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-sm">
+                    <span>{source === "Docker Hub" ? "Port Mapping (host:container)" : "Port"}</span>
+                    <input
+                      className={cn(inputCls, "font-mono text-xs")}
+                      placeholder={source === "Docker Hub" ? "8080:80" : "3000"}
+                      value={sourcePort}
+                      onChange={(e) => setSourcePort(e.target.value)}
+                    />
+                  </label>
+                </div>
               )}
+
               <label className="block space-y-2 text-sm">
                 <span>
                   {source === "Docker Hub"
@@ -2024,7 +2104,7 @@ export function ApplicationsWorkspace() {
                     : "Zip Archive URL"}
                 </span>
                 <input
-                  required
+                  required={source !== "Zip Archive" || !sourceZipFile}
                   aria-label="Custom source"
                   className={inputCls}
                   placeholder={
@@ -2032,15 +2112,80 @@ export function ApplicationsWorkspace() {
                       ? "ghost:alpine"
                       : source === "Git Repo"
                       ? "https://github.com/user/my-app.git"
-                      : "https://example.com/app.zip"
+                      : "https://github.com/user/repo/archive/refs/heads/main.zip"
                   }
                   value={sourceValue}
                   onChange={(e) => setSourceValue(e.target.value)}
                 />
               </label>
-              <Button disabled={!sourceValue.trim()} className="mt-5" type="submit">
-                <Play className="mr-1 size-4" />
-                {import.meta.env.MODE === "test" ? "Preview deployment" : "Deploy Source"}
+
+              {import.meta.env.MODE !== "test" && source === "Git Repo" && (
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Branch (optional)</span>
+                    <input
+                      className={cn(inputCls, "font-mono text-xs")}
+                      placeholder="Auto (default branch)"
+                      value={sourceBranch}
+                      onChange={(e) => setSourceBranch(e.target.value)}
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Execution Target</span>
+                    <select
+                      aria-label="Custom Git target"
+                      className={inputCls}
+                      value={sourceMode}
+                      onChange={(e) => setSourceMode(e.target.value as "native" | "docker")}
+                    >
+                      <option value="native">Native OS Process</option>
+                      <option value="docker">Docker Container</option>
+                    </select>
+                  </label>
+                </div>
+              )}
+
+              {import.meta.env.MODE !== "test" && source === "Zip Archive" && (
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Or Upload Local .zip File</span>
+                    <input
+                      type="file"
+                      accept=".zip,application/zip"
+                      className="block w-full cursor-pointer rounded-lg border border-border bg-secondary/40 px-3 py-2 text-xs text-foreground file:mr-3 file:rounded-md file:border-0 file:bg-cyan/15 file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-cyan"
+                      onChange={(e) => setSourceZipFile(e.target.files?.[0] ?? null)}
+                    />
+                  </label>
+                  <label className="block space-y-1.5 text-sm">
+                    <span>Execution Target</span>
+                    <select
+                      aria-label="Custom ZIP target"
+                      className={inputCls}
+                      value={sourceMode}
+                      onChange={(e) => setSourceMode(e.target.value as "native" | "docker")}
+                    >
+                      <option value="native">Native OS Process</option>
+                      <option value="docker">Docker Container</option>
+                    </select>
+                  </label>
+                </div>
+              )}
+
+              <Button
+                disabled={sourceDeploying || (!sourceValue.trim() && !(source === "Zip Archive" && sourceZipFile))}
+                className="mt-5"
+                type="submit"
+              >
+                {sourceDeploying ? (
+                  <Loader2 className="mr-1 size-4 animate-spin" />
+                ) : (
+                  <Play className="mr-1 size-4" />
+                )}
+                {import.meta.env.MODE === "test"
+                  ? "Preview deployment"
+                  : sourceDeploying
+                  ? "Deploying..."
+                  : "Deploy Source"}
               </Button>
             </form>
           </section>
@@ -2072,25 +2217,33 @@ export function ApplicationsWorkspace() {
             </label>
             <Button
               className="mt-5"
-              disabled={!compose.trim()}
+              disabled={composeLaunching || !compose.trim()}
               onClick={async () => {
                 if (import.meta.env.MODE === "test") {
                   preview("Docker Compose stack deploy");
                   return;
                 }
+                setComposeLaunching(true);
                 try {
                   const res = await deployApi.deployCustomCompose({
                     name: composeName.trim() || "custom-stack",
                     compose_yaml: compose,
                   });
-                  toast.success(res.message);
+                  toast.success(res.message || "Compose stack launched");
                   await loadLiveApps();
                 } catch (err: any) {
                   toast.error(err?.message || "Compose deploy failed");
+                } finally {
+                  setComposeLaunching(false);
                 }
               }}
             >
-              <Play className="mr-1 size-4" />Launch Stack
+              {composeLaunching ? (
+                <Loader2 className="mr-1 size-4 animate-spin" />
+              ) : (
+                <Play className="mr-1 size-4" />
+              )}
+              {composeLaunching ? "Launching..." : "Launch Stack"}
             </Button>
           </section>
         </div>
@@ -3143,6 +3296,19 @@ export function ApplicationsWorkspace() {
           </div>
         </DialogContent>
       </Dialog>
+
+      <LiveBuildLogDialog
+        taskId={liveBuildTask?.taskId ?? null}
+        projectName={liveBuildTask?.projectName ?? ""}
+        open={liveBuildTask !== null}
+        onClose={() => {
+          setLiveBuildTask(null);
+          void loadLiveApps();
+        }}
+        onCompleted={() => {
+          void loadLiveApps();
+        }}
+      />
     </>
   );
 }

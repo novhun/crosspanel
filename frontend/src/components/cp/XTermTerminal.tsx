@@ -16,6 +16,8 @@ interface XTermTerminalProps {
   enabled?: boolean;
   fontSize?: number;
   cwd?: string | undefined;
+  container?: string | undefined;
+  shell?: string | undefined;
   initialCommand?: string | undefined;
   reconnectNonce?: number;
   className?: string | undefined;
@@ -28,6 +30,8 @@ export function XTermTerminal({
   enabled = true,
   fontSize = 13,
   cwd,
+  container,
+  shell,
   initialCommand,
   reconnectNonce = 0,
   className,
@@ -133,6 +137,12 @@ export function XTermTerminal({
       if (cwd) {
         params.set("cwd", cwd);
       }
+      if (container) {
+        params.set("container", container);
+      }
+      if (shell && shell !== "auto") {
+        params.set("shell", shell);
+      }
       const token = typeof window !== "undefined" ? localStorage.getItem("cp_token") : null;
       if (token) {
         params.set("token", token);
@@ -235,7 +245,7 @@ export function XTermTerminal({
       fitRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, reconnectNonce, cwd]);
+  }, [enabled, reconnectNonce, cwd, container, shell]);
 
   useEffect(() => {
     if (termRef.current) {

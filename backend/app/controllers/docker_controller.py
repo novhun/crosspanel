@@ -35,7 +35,12 @@ class TemplateDeployRequest(BaseModel):
     name: str
     template: str
     port: int = 8080
+    version: Optional[str] = None
     env: Optional[Dict[str, str]] = None
+    env_text: Optional[str] = None
+    restart_policy: Optional[str] = None
+    volumes: Optional[List[str]] = None
+    network: Optional[str] = None
 
 class ComposeDeployRequest(BaseModel):
     name: str
@@ -197,14 +202,13 @@ async def container_logs(container_id: str, lines: int = Query(100, ge=10, le=10
 
 @router.get("/images")
 async def list_images():
-    is_up = await DockerService.is_docker_running()
-    if not is_up:
+    if not DockerService.resolve_docker_bin():
         return []
-    res = await DockerService.run_cmd(["docker", "images", "--format", "{{json .}}"])
+    res = await DockerService.run_cmd(["docker", "images", "--format", "{{json .}}"], timeout=10.0)
     images = []
     if res["success"] and res["stdout"]:
-        for line in res["stdout"].strip().split("\n"):
-            if line:
+        for line in res["stdout"].strip().splitlines():
+            if line.strip():
                 try:
                     images.append(json.loads(line))
                 except Exception:
@@ -242,27 +246,125 @@ async def delete_image(image_id: str, force: bool = Query(False)):
     return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
 
 
+async def _collect_container_mounts() -> List[Dict[str, Any]]:
+    """Collect mount entries across all containers (bind mounts & named volumes)."""
+    if not DockerService.resolve_docker_bin():
+        return []
+    ps_res = await DockerService.run_cmd(["docker", "ps", "-aq"], timeout=8.0)
+    if not ps_res.get("success") or not ps_res.get("stdout"):
+        return []
+    cids = [c.strip() for c in ps_res["stdout"].splitlines() if c.strip()]
+    if not cids:
+        return []
+    insp_res = await DockerService.run_cmd(
+        ["docker", "inspect", "--format", "{{.Id}}\t{{.Name}}\t{{json .Mounts}}", *cids[:100]],
+        timeout=10.0,
+    )
+    if not insp_res.get("success") or not insp_res.get("stdout"):
+        return []
+    mounts: List[Dict[str, Any]] = []
+    for line in insp_res["stdout"].splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        cid, cname, mounts_json = parts
+        clean_cname = cname.strip().lstrip("/")
+        try:
+            items = json.loads(mounts_json)
+            if not isinstance(items, list):
+                continue
+            for m in items:
+                if not isinstance(m, dict):
+                    continue
+                mounts.append({
+                    "Container": clean_cname or cid[:12],
+                    "ContainerId": cid[:12],
+                    "Type": str(m.get("Type") or ""),
+                    "Name": str(m.get("Name") or ""),
+                    "Source": str(m.get("Source") or ""),
+                    "Destination": str(m.get("Destination") or ""),
+                    "Driver": str(m.get("Driver") or ""),
+                    "Mode": str(m.get("Mode") or ""),
+                    "RW": bool(m.get("RW", True)),
+                })
+        except Exception:
+            continue
+    return mounts
+
+
 @router.get("/volumes")
 async def list_volumes():
-    is_up = await DockerService.is_docker_running()
-    if not is_up:
+    if not DockerService.resolve_docker_bin():
         return []
-    res = await DockerService.run_cmd(["docker", "volume", "ls", "--format", "{{json .}}"])
-    volumes = []
-    if res["success"] and res["stdout"]:
-        for line in res["stdout"].strip().split("\n"):
-            if line:
+
+    volumes: List[Dict[str, Any]] = []
+    res = await DockerService.run_cmd(["docker", "volume", "ls", "--format", "{{json .}}"], timeout=10.0)
+    raw_out = (res.get("stdout") or "").strip() if res.get("success") else ""
+
+    if raw_out.startswith("["):
+        try:
+            loaded = json.loads(raw_out)
+            if isinstance(loaded, list):
+                volumes = [v for v in loaded if isinstance(v, dict)]
+        except Exception:
+            volumes = []
+    elif raw_out:
+        for line in raw_out.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            try:
+                parsed = json.loads(line_s)
+                if isinstance(parsed, dict):
+                    volumes.append(parsed)
+            except Exception:
+                pass
+
+    # Fallback: if `--format {{json .}}` returned nothing, try `docker volume ls -q` + inspect
+    if not volumes:
+        q_res = await DockerService.run_cmd(["docker", "volume", "ls", "-q"], timeout=8.0)
+        names = [n.strip() for n in (q_res.get("stdout") or "").splitlines() if n.strip()] if q_res.get("success") else []
+        if names:
+            insp = await DockerService.run_cmd(["docker", "volume", "inspect", *names[:100]], timeout=10.0)
+            if insp.get("success") and insp.get("stdout"):
                 try:
-                    volumes.append(json.loads(line))
+                    loaded = json.loads(insp["stdout"])
+                    if isinstance(loaded, list):
+                        volumes = [v for v in loaded if isinstance(v, dict)]
                 except Exception:
-                    pass
+                    volumes = [{"Name": n, "Driver": "local"} for n in names]
+            else:
+                volumes = [{"Name": n, "Driver": "local"} for n in names]
+
+    if volumes:
+        mounts = await _collect_container_mounts()
+        by_vol: Dict[str, List[str]] = {}
+        for m in mounts:
+            vname = m.get("Name") or ""
+            if m.get("Type") == "volume" and vname:
+                by_vol.setdefault(vname, [])
+                if m["Container"] not in by_vol[vname]:
+                    by_vol[vname].append(m["Container"])
+        for v in volumes:
+            vname = str(v.get("Name") or "")
+            if vname and "Containers" not in v:
+                v["Containers"] = by_vol.get(vname, [])
+
     return volumes
+
+
+@router.get("/mounts")
+async def list_container_mounts():
+    return await _collect_container_mounts()
 
 
 @router.post("/volumes/create")
 async def create_volume(req: CreateVolumeRequest):
-    res = await DockerService.run_cmd(["docker", "volume", "create", "--driver", req.driver, req.name])
-    return {"success": res["success"], "name": req.name, "message": res["stdout"] or res["stderr"]}
+    clean_name = (req.name or "").strip()
+    if not clean_name:
+        return {"success": False, "name": "", "message": "Volume name is required."}
+    res = await DockerService.run_cmd(["docker", "volume", "create", "--driver", req.driver or "local", clean_name])
+    return {"success": res["success"], "name": clean_name, "message": res["stdout"] or res["stderr"]}
 
 
 @router.delete("/volumes/{name}")
@@ -274,19 +376,18 @@ async def delete_volume(name: str):
 @router.post("/volumes/prune")
 async def prune_volumes():
     res = await DockerService.run_cmd(["docker", "volume", "prune", "-f"])
-    return {"success": res["success"], "output": res["stdout"]}
+    return {"success": res["success"], "output": res["stdout"] or res["stderr"]}
 
 
 @router.get("/networks")
 async def list_networks():
-    is_up = await DockerService.is_docker_running()
-    if not is_up:
+    if not DockerService.resolve_docker_bin():
         return []
-    res = await DockerService.run_cmd(["docker", "network", "ls", "--format", "{{json .}}"])
+    res = await DockerService.run_cmd(["docker", "network", "ls", "--format", "{{json .}}"], timeout=10.0)
     networks = []
     if res["success"] and res["stdout"]:
-        for line in res["stdout"].strip().split("\n"):
-            if line:
+        for line in res["stdout"].strip().splitlines():
+            if line.strip():
                 try:
                     networks.append(json.loads(line))
                 except Exception:
@@ -414,13 +515,40 @@ async def get_compose_config(project_name: str):
 # 1-CLICK TEMPLATES
 # ==========================================
 
+@router.get("/templates")
+async def list_docker_templates():
+    items = []
+    for key, tpl in DockerService.TEMPLATES.items():
+        items.append({
+            "key": key,
+            "name": tpl.get("name", key),
+            "category": tpl.get("category", "App"),
+            "description": tpl.get("description", ""),
+            "default_port": tpl.get("default_port", 8080),
+            "default_env": tpl.get("default_env", {}),
+        })
+    return items
+
+
 @router.post("/templates/deploy")
 async def deploy_template(req: TemplateDeployRequest):
+    from app.services.env_sync_service import parse_env_text
+
+    merged_env: Dict[str, str] = {}
+    if req.env_text:
+        merged_env.update(parse_env_text(req.env_text))
+    if req.env:
+        merged_env.update({str(k).strip(): str(v) for k, v in req.env.items() if str(k).strip()})
+
     return await DockerService.deploy_template(
         app_name=req.name,
         template_key=req.template,
         port=req.port,
-        env_vars=req.env
+        env_vars=merged_env or None,
+        version=req.version,
+        restart_policy=req.restart_policy,
+        extra_volumes=req.volumes,
+        network=req.network,
     )
 
 

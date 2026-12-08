@@ -5,7 +5,7 @@ import os
 import signal
 import struct
 import subprocess
-from typing import Optional
+from typing import List, Optional
 from fastapi import WebSocket, WebSocketDisconnect
 from app.core.config import settings
 
@@ -36,6 +36,8 @@ class TerminalSessionManager:
         cols: int = 80,
         rows: int = 24,
         cwd: str = "",
+        exec_argv: Optional[List[str]] = None,
+        error_notice: str = "",
     ) -> None:
         await websocket.accept()
 
@@ -46,11 +48,16 @@ class TerminalSessionManager:
             await websocket.close()
             return
 
-        if os.name == "nt" or pty is None:
-            await cls._handle_windows_pipe(websocket)
+        if error_notice:
+            await websocket.send_text(f"\r\n\x1b[31m{error_notice}\x1b[0m\r\n")
+            await websocket.close()
             return
 
-        await cls._handle_posix_pty(websocket, cols=cols, rows=rows, cwd=cwd)
+        if os.name == "nt" or pty is None:
+            await cls._handle_windows_pipe(websocket, exec_argv=exec_argv)
+            return
+
+        await cls._handle_posix_pty(websocket, cols=cols, rows=rows, cwd=cwd, exec_argv=exec_argv)
 
     @classmethod
     async def _handle_posix_pty(
@@ -59,6 +66,7 @@ class TerminalSessionManager:
         cols: int,
         rows: int,
         cwd: str,
+        exec_argv: Optional[List[str]] = None,
     ) -> None:
         start_dir = os.path.abspath(os.path.expanduser(cwd)) if cwd else os.path.expanduser("~")
         if not os.path.isdir(start_dir):
@@ -93,9 +101,15 @@ class TerminalSessionManager:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         reader_registered = False
 
+        argv = list(exec_argv) if exec_argv else [shell_exe, "-i"]
+        if exec_argv and exec_argv[0]:
+            bin_dir = os.path.dirname(exec_argv[0])
+            if bin_dir and bin_dir not in env.get("PATH", ""):
+                env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
         try:
             proc = subprocess.Popen(
-                [shell_exe, "-i"],
+                argv,
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
@@ -226,7 +240,7 @@ class TerminalSessionManager:
                     proc.wait(timeout=1)
 
     @classmethod
-    async def _handle_windows_pipe(cls, websocket: WebSocket) -> None:
+    async def _handle_windows_pipe(cls, websocket: WebSocket, exec_argv: Optional[List[str]] = None) -> None:
         env = os.environ.copy()
         try:
             from app.services.CLI.installer import get_cli_bin_dirs
@@ -235,9 +249,9 @@ class TerminalSessionManager:
                 env["PATH"] = os.pathsep.join(cli_dirs) + os.pathsep + env.get("PATH", "")
         except Exception:
             pass
+        argv = list(exec_argv) if exec_argv else ["powershell.exe", "-NoLogo"]
         proc = await asyncio.create_subprocess_exec(
-            "powershell.exe",
-            "-NoLogo",
+            *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
