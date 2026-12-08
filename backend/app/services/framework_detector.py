@@ -1967,7 +1967,7 @@ def generate_framework_dockerfile(
             "COPY package*.json ./\n"
             "RUN npm install --legacy-peer-deps || npm install\n"
             "COPY . .\n"
-            "ENV NUXT_TELEMETRY_DISABLED=1\n"
+            "ENV NUXT_TELEMETRY_DISABLED=1 NITRO_PRESET=node-server\n"
             "RUN npm run build\n"
             "FROM node:20-alpine\n"
             "WORKDIR /app\n"

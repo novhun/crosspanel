@@ -13,7 +13,7 @@ import time
 import urllib.request
 import zipfile
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -532,6 +532,222 @@ def _ensure_spa_server_script(app_dir: str) -> str:
     return script_path
 
 
+_NITRO_WORKER_RUNNER_SCRIPT = r'''import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { Readable } from "node:stream";
+import { pathToFileURL } from "node:url";
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".cjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".txt": "text/plain; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".map": "application/json; charset=utf-8",
+  ".pdf": "application/pdf",
+};
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i].startsWith("--") && i + 1 < argv.length) {
+      out[argv[i].slice(2)] = argv[i + 1];
+      i += 1;
+    }
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+const entryPath = path.resolve(args.entry || ".output/server/index.mjs");
+const publicDir = args.public ? path.resolve(args.public) : path.resolve(path.dirname(entryPath), "..", "public");
+const port = Number(args.port || process.env.PORT || 3000);
+const host = args.host || process.env.HOST || "0.0.0.0";
+
+const workerMod = await import(pathToFileURL(entryPath).href);
+const worker = workerMod?.default ?? workerMod;
+const fetchHandler = typeof worker?.fetch === "function" ? worker.fetch.bind(worker) : null;
+if (!fetchHandler) {
+  console.error(`[crosspanel-nitro] Missing fetch handler in ${entryPath}`);
+  process.exit(1);
+}
+
+const publicRootResolved = path.resolve(publicDir);
+const assetsBinding = {
+  async fetch(assetReq) {
+    try {
+      const reqUrl = new URL(typeof assetReq === "string" ? assetReq : assetReq.url, "http://localhost");
+      const rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
+      const candidate = path.resolve(publicRootResolved, rel);
+      if (candidate !== publicRootResolved && !candidate.startsWith(publicRootResolved + path.sep)) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      const st = fs.existsSync(candidate) ? fs.statSync(candidate) : null;
+      if (!st || !st.isFile()) {
+        return new Response("Not Found", { status: 404 });
+      }
+      const ext = path.extname(candidate).toLowerCase();
+      const headers = new Headers({
+        "content-type": MIME[ext] || "application/octet-stream",
+        "content-length": String(st.size),
+      });
+      if (reqUrl.pathname.startsWith("/assets/")) {
+        headers.set("cache-control", "public, max-age=31536000, immutable");
+      }
+      const method = (typeof assetReq === "object" && assetReq?.method) ? assetReq.method.toUpperCase() : "GET";
+      if (method === "HEAD") {
+        return new Response(null, { status: 200, headers });
+      }
+      const stream = Readable.toWeb(fs.createReadStream(candidate));
+      return new Response(stream, { status: 200, headers });
+    } catch {
+      return new Response("Not Found", { status: 404 });
+    }
+  },
+};
+
+const envObj = { ...process.env, ASSETS: assetsBinding };
+const ctxObj = {
+  waitUntil(promise) {
+    Promise.resolve(promise).catch(() => {});
+  },
+  passThroughOnException() {},
+};
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const method = (req.method || "GET").toUpperCase();
+    const reqHost = req.headers.host || `127.0.0.1:${port}`;
+    const fullUrl = new URL(req.url || "/", `http://${reqHost}`);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined) continue;
+      const low = k.toLowerCase();
+      if (low === "connection" || low === "keep-alive" || low === "transfer-encoding") continue;
+      if (Array.isArray(v)) {
+        for (const item of v) headers.append(k, item);
+      } else {
+        headers.set(k, v);
+      }
+    }
+    const init = { method, headers };
+    if (method !== "GET" && method !== "HEAD") {
+      init.body = Readable.toWeb(req);
+      init.duplex = "half";
+    }
+    const webReq = new Request(fullUrl.toString(), init);
+    const webRes = await fetchHandler(webReq, envObj, ctxObj);
+    res.statusCode = webRes.status || 200;
+    const setCookies = typeof webRes.headers.getSetCookie === "function" ? webRes.headers.getSetCookie() : [];
+    for (const [k, v] of webRes.headers.entries()) {
+      if (k.toLowerCase() === "set-cookie") continue;
+      res.setHeader(k, v);
+    }
+    if (setCookies.length > 0) {
+      res.setHeader("set-cookie", setCookies);
+    }
+    if (!webRes.body || method === "HEAD") {
+      res.end();
+      return;
+    }
+    const nodeStream = Readable.fromWeb(webRes.body);
+    nodeStream.on("error", () => {
+      if (!res.writableEnded) res.end();
+    });
+    nodeStream.pipe(res);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader("content-type", "text/plain; charset=utf-8");
+    }
+    res.end(err instanceof Error ? err.message : "Internal Server Error");
+  }
+});
+
+server.listen(port, host, () => {
+  console.log(`[crosspanel-nitro] Serving worker bundle on http://${host}:${port}`);
+});
+'''
+
+
+def _ensure_nitro_worker_script(app_dir: str) -> str:
+    os.makedirs(app_dir, exist_ok=True)
+    script_path = os.path.join(app_dir, ".crosspanel_nitro_worker.mjs")
+    with open(script_path, "w", encoding="utf-8") as fp:
+        fp.write(_NITRO_WORKER_RUNNER_SCRIPT)
+    return script_path
+
+
+def _inspect_nitro_output(work_dir: str) -> Tuple[bool, bool, str]:
+    """Return (has_entry, is_worker_fetch_bundle, public_dir_path) for `.output/server/index.mjs`."""
+    nitro_entry = os.path.join(work_dir, ".output", "server", "index.mjs")
+    if not os.path.isfile(nitro_entry):
+        return False, None, os.path.join(work_dir, ".output", "public")
+
+    pub_rel = "public"
+    preset = ""
+    nitro_json = os.path.join(work_dir, ".output", "nitro.json")
+    if os.path.isfile(nitro_json):
+        try:
+            meta = json.loads(open(nitro_json, "r", encoding="utf-8", errors="replace").read())
+            if isinstance(meta, dict):
+                preset = str(meta.get("preset") or "").strip().lower()
+                pub_rel = str(meta.get("publicDir") or "public").strip("/") or "public"
+        except Exception:
+            pass
+
+    pub_dir = os.path.join(work_dir, ".output", pub_rel)
+    if any(k in preset for k in ("cloudflare", "vercel-edge", "netlify-edge", "deno")):
+        return True, True, pub_dir
+    if os.path.isfile(os.path.join(work_dir, ".output", "server", "wrangler.json")) and "node" not in preset:
+        return True, True, pub_dir
+    if preset and "node" not in preset and "bun" not in preset:
+        return True, True, pub_dir
+
+    # Heuristic inspection when nitro.json is absent: worker bundles export default { fetch }
+    # without calling server.listen() or importing node:http.
+    if not preset:
+        try:
+            txt = open(nitro_entry, "r", encoding="utf-8", errors="replace").read()
+            tail = txt[-4096:]
+            if "cloudflare_module_default" in tail or ("env.ASSETS" in tail and "createServer" not in txt):
+                return True, True, pub_dir
+        except Exception:
+            pass
+
+    return True, False, pub_dir
+
+
+def _nitro_output_start_command(node_bin: str, work_dir: str, app_dir: Optional[str], port: int) -> str:
+    has_entry, is_worker, pub_dir = _inspect_nitro_output(work_dir)
+    if not has_entry:
+        return ""
+    nitro_entry = os.path.join(work_dir, ".output", "server", "index.mjs")
+    if is_worker:
+        runner = _ensure_nitro_worker_script(app_dir or work_dir)
+        return f'"{node_bin}" "{runner}" --entry "{nitro_entry}" --public "{pub_dir}" --port {port}'
+    return f'"{node_bin}" "{nitro_entry}"'
+
+
 def _find_dotnet_csproj(work_dir: str) -> Optional[str]:
     skip = {".git", "bin", "obj", "node_modules", "out", ".crosspanel_dotnet_out", "publish"}
     fallback: Optional[str] = None
@@ -1039,9 +1255,9 @@ def _infer_start_command(
     # 3. Nuxt (Nitro SSR `.output/server/index.mjs` or static `.output/public`)
     if fw == "nuxt":
         node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
-        nitro_entry = os.path.join(work_dir, ".output", "server", "index.mjs")
-        if os.path.isfile(nitro_entry):
-            return f'"{node_bin}" "{nitro_entry}"'
+        nitro_cmd = _nitro_output_start_command(node_bin, work_dir, app_dir, port)
+        if nitro_cmd:
+            return nitro_cmd
         for static_cand in (os.path.join(work_dir, ".output", "public"), os.path.join(work_dir, "dist")):
             if os.path.isfile(os.path.join(static_cand, "index.html")):
                 spa_script = _ensure_spa_server_script(app_dir or work_dir)
@@ -1081,8 +1297,9 @@ def _infer_start_command(
             return f'"{node_bin}" "{os.path.join(work_dir, "build", "index.js")}"'
         if fw == "astro" and os.path.isfile(os.path.join(work_dir, "dist", "server", "entry.mjs")):
             return f'"{node_bin}" "{os.path.join(work_dir, "dist", "server", "entry.mjs")}"'
-        if os.path.isfile(os.path.join(work_dir, ".output", "server", "index.mjs")):
-            return f'"{node_bin}" "{os.path.join(work_dir, ".output", "server", "index.mjs")}"'
+        nitro_cmd = _nitro_output_start_command(node_bin, work_dir, app_dir, port)
+        if nitro_cmd:
+            return nitro_cmd
         if os.path.isfile(os.path.join(work_dir, "build", "server", "index.js")):
             for srv_bin in ("react-router-serve", "remix-serve"):
                 local_srv = os.path.join(work_dir, "node_modules", ".bin", f"{srv_bin}.cmd" if os.name == "nt" else srv_bin)
@@ -1183,6 +1400,9 @@ def _infer_start_command(
     # 9. Generic Node.js / Express / NestJS
     if os.path.isfile(os.path.join(work_dir, "package.json")):
         node_bin = PackageManagerService.find_binary(["node", "node.exe"]) or "node"
+        nitro_cmd = _nitro_output_start_command(node_bin, work_dir, app_dir, port)
+        if nitro_cmd:
+            return nitro_cmd
         pm_name, pm_bin = detect_node_package_manager(work_dir)
         try:
             pkg = json.loads(open(os.path.join(work_dir, "package.json"), "r", encoding="utf-8").read())
@@ -2891,7 +3111,7 @@ async def _execute_deployment_build(
                         build_ok = False
                     else:
                         run_env = dict(env_map)
-                        if fw in ("nextjs", "nuxt", "node"):
+                        if fw in ("nextjs", "nuxt", "node") or os.path.isfile(os.path.join(work_dir, ".output", "server", "index.mjs")):
                             run_env.setdefault("NODE_ENV", "production")
                         if fw in ("nuxt", "node") or os.path.isdir(os.path.join(work_dir, ".output", "server", "node_modules")):
                             _repair_nitro_server_output(work_dir, log_lines=log_lines)
@@ -5080,7 +5300,15 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
                         for mk, mv in meta["env"].items():
                             env_map.setdefault(str(mk), str(mv))
                     if int(meta.get("port") or 0) == p and (not app_row.start_command or meta.get("start_command_str") == app_row.start_command):
-                        cmd = meta.get("start_cmd") or []
+                        cached_cmd_str = str(meta.get("start_command_str") or "")
+                        _, is_worker_nitro, _ = _inspect_nitro_output(work_dir)
+                        stale_direct_nitro = bool(
+                            is_worker_nitro
+                            and ".output" in cached_cmd_str
+                            and ".crosspanel_nitro_worker.mjs" not in cached_cmd_str
+                        )
+                        if not stale_direct_nitro:
+                            cmd = meta.get("start_cmd") or []
                 if not cmd:
                     inferred = _infer_start_command(
                         work_dir,
