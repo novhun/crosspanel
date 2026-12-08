@@ -174,25 +174,28 @@ async def list_containers():
 @router.post("/containers/{container_id}/action")
 async def container_action(container_id: str, req: DockerActionRequest):
     act = req.action.lower()
-    if act == "start":
-        return await DockerService.start_container(container_id)
-    elif act == "stop":
-        return await DockerService.stop_container(container_id)
-    elif act == "restart":
-        return await DockerService.restart_container(container_id)
-    elif act in ["delete", "remove"]:
-        return await DockerService.delete_container(container_id)
-    elif act == "pause":
-        res = await DockerService.run_cmd(["docker", "pause", container_id])
-        return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
-    elif act == "unpause":
-        res = await DockerService.run_cmd(["docker", "unpause", container_id])
-        return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
-    elif act == "kill":
-        res = await DockerService.run_cmd(["docker", "kill", container_id])
-        return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
-    else:
+    if act not in ("start", "stop", "restart", "delete", "remove", "pause", "unpause", "kill"):
         raise HTTPException(status_code=400, detail=f"Unsupported container action: {act}")
+
+    task_id = TaskQueueManager.create_task(f"Docker container {act}: {container_id}", category="process")
+    TaskQueueManager.append_log(task_id, f"$ docker {act} {container_id}")
+    if act == "start":
+        res = await DockerService.start_container(container_id)
+    elif act == "stop":
+        res = await DockerService.stop_container(container_id)
+    elif act == "restart":
+        res = await DockerService.restart_container(container_id)
+    elif act in ["delete", "remove"]:
+        res = await DockerService.delete_container(container_id)
+    else:
+        raw = await DockerService.run_cmd(["docker", act, container_id])
+        res = {"success": raw["success"], "message": raw["stdout"] or raw["stderr"]}
+
+    msg = str(res.get("message") or "")
+    if msg:
+        TaskQueueManager.append_log(task_id, msg)
+    TaskQueueManager.complete_task(task_id, success=bool(res.get("success")), message=msg or f"Container {act} completed")
+    return {**res, "task_id": task_id}
 
 
 @router.get("/containers/{container_id}/logs")
@@ -218,15 +221,11 @@ async def list_images():
 
 @router.post("/images/pull")
 async def pull_image(req: PullImageRequest):
-    from app.services.task_queue import TaskQueueManager
-
     full_image = f"{req.image}:{req.tag}" if req.tag and ":" not in req.image else req.image
     task_id = TaskQueueManager.create_task(f"Pull Docker image: {full_image}", category="download")
-    TaskQueueManager.append_log(task_id, f"Running: docker pull {full_image}")
-    res = await DockerService.run_cmd(["docker", "pull", full_image])
+    TaskQueueManager.append_log(task_id, f"$ docker pull {full_image}")
+    res = await DockerService.run_cmd_stream(["docker", "pull", full_image], task_id=task_id, timeout=300.0)
     out = res["stdout"] or res["stderr"]
-    if out:
-        TaskQueueManager.append_log(task_id, out)
     TaskQueueManager.complete_task(task_id, success=bool(res["success"]), message=f"Pulled {full_image}" if res["success"] else out)
     return {
         "success": res["success"],
@@ -465,7 +464,10 @@ async def list_compose_stacks():
 
 @router.post("/compose/deploy")
 async def deploy_compose_stack(req: ComposeDeployRequest):
-    return await DockerService.deploy_custom_compose(req.name, req.compose_yaml)
+    task_id = TaskQueueManager.create_task(f"Deploy Compose stack: {req.name}", category="deploy")
+    res = await DockerService.deploy_custom_compose(req.name, req.compose_yaml, task_id=task_id)
+    TaskQueueManager.complete_task(task_id, success=bool(res.get("success")), message=str(res.get("message") or ""))
+    return {**res, "task_id": task_id}
 
 
 @router.post("/compose/{project_name}/action")
@@ -487,8 +489,13 @@ async def compose_action(project_name: str, req: ComposeActionRequest):
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported compose action: {act}")
 
-    res = await DockerService.run_cmd(cmd, cwd=cwd)
-    return {"success": res["success"], "message": res["stdout"] or res["stderr"]}
+    cat = "download" if act == "pull" else "deploy"
+    task_id = TaskQueueManager.create_task(f"Compose {act}: {project_name}", category=cat)
+    TaskQueueManager.append_log(task_id, f"$ {' '.join(cmd)}")
+    res = await DockerService.run_cmd_stream(cmd, task_id=task_id, cwd=cwd, timeout=240.0)
+    msg = res["stdout"] or res["stderr"]
+    TaskQueueManager.complete_task(task_id, success=bool(res["success"]), message=msg or f"Compose {act} completed")
+    return {"success": res["success"], "message": msg, "task_id": task_id}
 
 
 @router.get("/compose/{project_name}/config")
@@ -540,16 +547,38 @@ async def deploy_template(req: TemplateDeployRequest):
     if req.env:
         merged_env.update({str(k).strip(): str(v) for k, v in req.env.items() if str(k).strip()})
 
-    return await DockerService.deploy_template(
-        app_name=req.name,
-        template_key=req.template,
-        port=req.port,
-        env_vars=merged_env or None,
-        version=req.version,
-        restart_policy=req.restart_policy,
-        extra_volumes=req.volumes,
-        network=req.network,
+    task_id = TaskQueueManager.create_task(
+        f"Deploy Docker Template: {req.name} ({req.template})",
+        category="deploy",
     )
+    TaskQueueManager.append_log(
+        task_id,
+        f"Preparing template '{req.template}' as '{req.name}' on port {req.port}"
+        + (f" (version={req.version})" if req.version else "")
+        + (f" with {len(merged_env)} .env var(s)" if merged_env else ""),
+    )
+    try:
+        res = await DockerService.deploy_template(
+            app_name=req.name,
+            template_key=req.template,
+            port=req.port,
+            env_vars=merged_env or None,
+            version=req.version,
+            restart_policy=req.restart_policy,
+            extra_volumes=req.volumes,
+            network=req.network,
+            task_id=task_id,
+        )
+        TaskQueueManager.complete_task(
+            task_id,
+            success=bool(res.get("success")),
+            message=str(res.get("message") or ""),
+        )
+        return {**res, "task_id": task_id}
+    except Exception as exc:
+        TaskQueueManager.append_log(task_id, f"[error] {exc}")
+        TaskQueueManager.complete_task(task_id, success=False, message=str(exc))
+        raise
 
 
 # ==========================================

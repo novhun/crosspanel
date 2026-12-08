@@ -4543,7 +4543,9 @@ async def deploy_custom_compose(req: CustomComposeRequest, db: AsyncSession = De
     if not (req.compose_yaml or "").strip():
         raise HTTPException(status_code=400, detail="Compose YAML configuration cannot be empty.")
 
-    result = await DockerService.deploy_custom_compose(clean_name, req.compose_yaml)
+    task_id = TaskQueueManager.create_task(f"Deploy Custom Compose: {clean_name}", category="deploy")
+    result = await DockerService.deploy_custom_compose(clean_name, req.compose_yaml, task_id=task_id)
+    TaskQueueManager.complete_task(task_id, success=bool(result.get("success")), message=str(result.get("message") or ""))
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("message") or "Docker Compose failed.")
 

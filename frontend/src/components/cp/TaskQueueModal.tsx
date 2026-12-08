@@ -12,15 +12,24 @@ export function TaskQueueModal({
   onOpenChange,
   tasks,
   onRefresh,
+  initialTaskId,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   tasks: QueueTask[];
   onRefresh: () => void;
+  initialTaskId?: string | null;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeQueue, setActiveQueue] = useState<string>("all");
   const logEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open && initialTaskId) {
+      setActiveQueue("all");
+      setSelectedId(initialTaskId);
+    }
+  }, [open, initialTaskId]);
 
   const queueNames = Array.from(new Set(tasks.map((t) => t.queue || "default")));
   const filteredTasks =

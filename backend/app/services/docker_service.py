@@ -1053,6 +1053,90 @@ services:
             return {"success": False, "stdout": "", "stderr": str(e), "exit_code": -1}
 
     @classmethod
+    async def run_cmd_stream(
+        cls,
+        cmd_list: List[str],
+        task_id: Optional[str] = None,
+        cwd: Optional[str] = None,
+        timeout: float = 180.0,
+    ) -> Dict[str, Any]:
+        """Run a Docker command while streaming stdout/stderr lines live into TaskQueueManager."""
+        if not task_id:
+            return await cls.run_cmd(cmd_list, cwd=cwd, timeout=timeout)
+
+        from app.services.task_queue import TaskQueueManager
+
+        resolved_cmd = list(cmd_list)
+        env = os.environ.copy()
+        if resolved_cmd and resolved_cmd[0] == "docker":
+            docker_bin = cls.resolve_docker_bin()
+            if not docker_bin:
+                msg = "Docker CLI not found on this host."
+                TaskQueueManager.append_log(task_id, f"[error] {msg}")
+                return {"success": False, "stdout": "", "stderr": msg, "exit_code": -1}
+            resolved_cmd[0] = docker_bin
+            bin_dir = os.path.dirname(docker_bin)
+            if bin_dir and bin_dir not in env.get("PATH", ""):
+                env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+
+        collected: List[str] = []
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *resolved_cmd,
+                cwd=cwd,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+
+            async def _drain() -> None:
+                assert proc is not None and proc.stdout is not None
+                buf = ""
+                while True:
+                    chunk = await proc.stdout.read(1024)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        clean = line.strip()
+                        if clean:
+                            collected.append(clean)
+                            TaskQueueManager.append_log(task_id, clean)
+                if buf.strip():
+                    clean = buf.strip()
+                    collected.append(clean)
+                    TaskQueueManager.append_log(task_id, clean)
+
+            await asyncio.wait_for(_drain(), timeout=timeout)
+            rc = await asyncio.wait_for(proc.wait(), timeout=10.0)
+            joined = "\n".join(collected)
+            return {
+                "success": rc == 0,
+                "stdout": joined if rc == 0 else "",
+                "stderr": "" if rc == 0 else joined,
+                "exit_code": rc,
+            }
+        except NotImplementedError:
+            res = await cls.run_cmd(cmd_list, cwd=cwd, timeout=timeout)
+            out = res.get("stdout") or res.get("stderr") or ""
+            if out:
+                TaskQueueManager.append_log(task_id, out)
+            return res
+        except asyncio.TimeoutError:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            TaskQueueManager.append_log(task_id, "[error] Docker command timed out.")
+            return {"success": False, "stdout": "\n".join(collected), "stderr": "Command timed out", "exit_code": -1}
+        except Exception as exc:
+            TaskQueueManager.append_log(task_id, f"[error] {exc}")
+            return {"success": False, "stdout": "", "stderr": str(exc), "exit_code": -1}
+
+    @classmethod
     async def is_docker_running(cls) -> bool:
         if not cls.resolve_docker_bin():
             return False
@@ -1159,6 +1243,7 @@ services:
         restart_policy: Optional[str] = None,
         extra_volumes: Optional[List[str]] = None,
         network: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         if template_key not in cls.TEMPLATES:
             return {"success": False, "message": f"Template {template_key} not found"}
@@ -1280,9 +1365,16 @@ services:
         with open(compose_file, "w", encoding="utf-8") as f:
             f.write(compose_content)
 
+        if task_id:
+            from app.services.task_queue import TaskQueueManager
+            TaskQueueManager.append_log(task_id, f"Generated {compose_file}" + (f" and {env_file_path}" if combined_env else ""))
+
         is_docker = await cls.is_docker_running()
         if is_docker:
-            res = await cls.run_cmd(["docker", "compose", "up", "-d"], cwd=app_dir, timeout=180.0)
+            if task_id:
+                from app.services.task_queue import TaskQueueManager
+                TaskQueueManager.append_log(task_id, f"$ docker compose up -d (in {app_dir})")
+            res = await cls.run_cmd_stream(["docker", "compose", "up", "-d"], task_id=task_id, cwd=app_dir, timeout=180.0)
             return {
                 "success": res["success"],
                 "message": f"Container {app_name} deployed successfully on port {port}." if res["success"] else (res["stderr"] or res["stdout"]),
@@ -1341,16 +1433,28 @@ services:
         return {"success": True, "compose_yaml": updated, "updated": True}
 
     @classmethod
-    async def deploy_custom_compose(cls, app_name: str, compose_yaml: str) -> Dict[str, Any]:
+    async def deploy_custom_compose(
+        cls,
+        app_name: str,
+        compose_yaml: str,
+        task_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         app_dir = os.path.join(settings.PROJECTS_DIR, app_name)
         os.makedirs(app_dir, exist_ok=True)
         compose_file = os.path.join(app_dir, "docker-compose.yml")
         with open(compose_file, "w", encoding="utf-8") as f:
             f.write(compose_yaml)
 
+        if task_id:
+            from app.services.task_queue import TaskQueueManager
+            TaskQueueManager.append_log(task_id, f"Saved {compose_file}")
+
         is_docker = await cls.is_docker_running()
         if is_docker:
-            res = await cls.run_cmd(["docker", "compose", "up", "-d"], cwd=app_dir, timeout=180.0)
+            if task_id:
+                from app.services.task_queue import TaskQueueManager
+                TaskQueueManager.append_log(task_id, f"$ docker compose up -d (in {app_dir})")
+            res = await cls.run_cmd_stream(["docker", "compose", "up", "-d"], task_id=task_id, cwd=app_dir, timeout=180.0)
             return {
                 "success": res["success"],
                 "message": "Custom Docker Compose executed successfully." if res["success"] else (res["stderr"] or res["stdout"]),

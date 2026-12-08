@@ -1,6 +1,6 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
-import { Menu, SquareTerminal, Bell, Sprout, Heart, WifiOff } from "lucide-react";
+import { Menu, SquareTerminal, Sprout, Heart, WifiOff, Activity, Loader2 } from "lucide-react";
 import { mainNav, mgmtNav } from "./nav";
 import { cn } from "@/lib/utils";
 import { ThemeSwitcher } from "./theme";
@@ -73,6 +73,7 @@ function NavItem({
 export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [queueFocusTaskId, setQueueFocusTaskId] = useState<string | null>(null);
   const [tasks, setTasks] = useState<QueueTask[]>([]);
   const [runningCount, setRunningCount] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
@@ -161,6 +162,26 @@ export function AppShell({ children }: { children: ReactNode }) {
     const timer = setInterval(fetchTasks, intervalMs);
     return () => clearInterval(timer);
   }, [path, userRole, isSubAccountUser, isRouteAllowed, hasToken, queueOpen, runningCount]);
+
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    const handleOpenQueue = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ taskId?: string | null }>).detail;
+      if (detail?.taskId) setQueueFocusTaskId(detail.taskId);
+      else setQueueFocusTaskId(null);
+      void fetchTasks();
+      setQueueOpen(true);
+    };
+    const handleRefreshQueue = () => {
+      void fetchTasks();
+    };
+    window.addEventListener("crosspanel:open-task-queue", handleOpenQueue);
+    window.addEventListener("crosspanel:refresh-tasks", handleRefreshQueue);
+    return () => {
+      window.removeEventListener("crosspanel:open-task-queue", handleOpenQueue);
+      window.removeEventListener("crosspanel:refresh-tasks", handleRefreshQueue);
+    };
+  }, []);
 
   if (path === "/login") {
     return <main className="min-h-screen w-full">{children}</main>;
@@ -271,13 +292,29 @@ export function AppShell({ children }: { children: ReactNode }) {
                 </Link>
                 <button
                   onClick={() => { fetchTasks(); setQueueOpen(true); }}
-                  className="relative rounded-lg border border-border p-2 hover:bg-accent"
+                  className={cn(
+                    "relative inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors hover:bg-accent",
+                    runningCount > 0 ? "border-cyan/60 bg-cyan/10 text-cyan" : "border-border text-foreground"
+                  )}
                   aria-label="Notifications & Task Queue"
+                  title="Multi-Queue Tasks & Real-Time Logs"
                 >
-                  <Bell className="h-5 w-5" />
-                  {runningCount > 0 && (
-                    <span className="absolute -right-1 -top-1 grid h-4 w-4 place-items-center rounded-full bg-cyan text-[10px] font-bold text-primary-foreground">
-                      {runningCount}
+                  {runningCount > 0 ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-cyan" />
+                  ) : (
+                    <Activity className="h-4 w-4" />
+                  )}
+                  <span className="hidden sm:inline">Tasks</span>
+                  {(runningCount > 0 || totalCount > 0) && (
+                    <span
+                      className={cn(
+                        "grid min-w-[18px] place-items-center rounded-full px-1 text-[10px] font-bold",
+                        runningCount > 0
+                          ? "bg-cyan text-primary-foreground"
+                          : "bg-secondary text-muted-foreground"
+                      )}
+                    >
+                      {runningCount > 0 ? runningCount : totalCount}
                     </span>
                   )}
                 </button>
@@ -315,6 +352,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         onOpenChange={setQueueOpen}
         tasks={tasks}
         onRefresh={fetchTasks}
+        initialTaskId={queueFocusTaskId}
       />
     </div>
   );

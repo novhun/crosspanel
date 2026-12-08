@@ -38,3 +38,13 @@ export const tasksApi = {
       queue && queue !== "all" ? `/tasks/clear?queue=${encodeURIComponent(queue)}` : "/tasks/clear"
     ),
 };
+
+export function openTaskQueue(taskId?: string) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("crosspanel:open-task-queue", { detail: { taskId: taskId || null } }));
+}
+
+export function refreshTaskQueue() {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("crosspanel:refresh-tasks"));
+}

@@ -51,6 +51,7 @@ import {
   DockerComposeStack,
   DockerRepository,
 } from "@/api/docker.api";
+import { openTaskQueue, refreshTaskQueue } from "@/api/tasks.api";
 
 const tabs = [
   "Overview",
@@ -283,9 +284,13 @@ export function DockerWorkspace() {
     if (!pullInput.trim()) return;
     setIsPulling(true);
     toast.info(`Pulling image: ${pullInput}...`);
+    if (import.meta.env.MODE !== "test") {
+      openTaskQueue();
+    }
     try {
       const [imgName, tag = "latest"] = pullInput.split(":");
       const res = await dockerApi.pullImage(imgName, tag);
+      refreshTaskQueue();
       if (res.success) {
         toast.success(`Successfully pulled ${pullInput}`);
       } else {
@@ -332,7 +337,11 @@ export function DockerWorkspace() {
     const finalName = (opts?.name || tpl.name.toLowerCase().replace(/[^a-z0-9_-]/g, "_")).trim();
     const finalPort = opts?.port ?? tpl.port;
     setDeployingTemplate(tpl.name);
+    setConfigTpl(null);
     toast.info(`Deploying ${finalName} (${tpl.name}) on port ${finalPort}...`);
+    if (import.meta.env.MODE !== "test") {
+      openTaskQueue();
+    }
     try {
       const res = await dockerApi.deployTemplate({
         name: finalName,
@@ -345,9 +354,9 @@ export function DockerWorkspace() {
         ...(opts?.env && Object.keys(opts.env).length > 0 ? { env: opts.env } : {}),
         ...(opts?.envText ? { env_text: opts.envText } : {}),
       });
+      refreshTaskQueue();
       if (res.success) {
         toast.success(res.message || `${finalName} deployed successfully!`);
-        setConfigTpl(null);
         refreshAll();
       } else {
         toast.error(`Deploy error: ${res.message}`);
@@ -384,8 +393,12 @@ export function DockerWorkspace() {
     });
     if (!confirmed) return;
     toast.info(`Executing docker compose ${action} for "${projectName}"...`);
+    if (import.meta.env.MODE !== "test" && (action === "pull" || action === "start" || action === "restart")) {
+      openTaskQueue();
+    }
     try {
       const res = await dockerApi.composeAction(projectName, action);
+      refreshTaskQueue();
       if (res.success) {
         toast.success(`Compose stack "${projectName}" ${action} completed.`);
         refreshAll();
@@ -413,14 +426,18 @@ export function DockerWorkspace() {
       return;
     }
     toast.info(`Deploying compose stack: ${modalInput.stackName}...`);
+    setActiveModal(null);
+    if (import.meta.env.MODE !== "test") {
+      openTaskQueue();
+    }
     try {
       const res = await dockerApi.deployCompose({
         name: modalInput.stackName,
         compose_yaml: modalInput.stackYaml,
       });
+      refreshTaskQueue();
       if (res.success) {
         toast.success(res.message || "Stack deployed successfully");
-        setActiveModal(null);
         refreshAll();
       } else {
         toast.error(res.message);
@@ -673,6 +690,14 @@ export function DockerWorkspace() {
                 ? "○ Docker Stopped"
                 : "○ Docker Not Installed"}
             </Pill>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => openTaskQueue()}
+              title="Open Multi-Queue Tasks & Real-Time Logs"
+            >
+              <Activity className="mr-1.5 size-3.5 text-cyan" />Queue &amp; Logs
+            </Button>
             {!isDockerInstalled && (
               <Button
                 size="sm"
