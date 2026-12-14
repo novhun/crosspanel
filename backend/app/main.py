@@ -25,6 +25,7 @@ from app.controllers import (
     task_controller,
     website_controller,
     sub_account_controller,
+    sub_account_portal_controller,
     cloud_controller,
     dns_controller,
     waf_controller,
@@ -78,7 +79,13 @@ app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
     description="CrossPanel All-in-One DevOps Control Panel API (Multi-OS: Linux, macOS, Windows)",
-    lifespan=lifespan
+    openapi_tags=[
+        {
+            "name": "Sub Account API",
+            "description": "Dedicated Sub-Account-only endpoints (/api/sub-account/*) strictly scoped to active SubAccount users with per-account quota enforcement for Deployments, Websites & Domain DNS, Databases, Backups, and Sandboxed Files.",
+        },
+    ],
+    lifespan=lifespan,
 )
 
 # CORS Middleware
@@ -151,6 +158,7 @@ app.include_router(ftp_controller.router, prefix=settings.API_PREFIX, dependenci
 app.include_router(task_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(website_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
 app.include_router(sub_account_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(sub_account_portal_controller.router, prefix=settings.API_PREFIX)
 app.include_router(cloud_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(cloud_controller.public_cloud_router, prefix=settings.API_PREFIX)
 app.include_router(dns_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)

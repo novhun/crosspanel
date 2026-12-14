@@ -135,6 +135,33 @@ async def require_staff(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+async def require_sub_account(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    """Restrict routes exclusively to active SubAccount users."""
+    if (user.role or "").lower() != "subaccount":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This endpoint is exclusively for Sub-Account users.",
+        )
+    from app.models.settings import SubAccount
+
+    sub_q = await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    sub = sub_q.scalar_one_or_none()
+    if not sub:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sub-account profile not found for this user.",
+        )
+    if not sub.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This sub-account is currently suspended.",
+        )
+    return user
+
+
 async def _finalize_login_session(user: User, request: Request, db: AsyncSession) -> Dict[str, Any]:
     # Auto-sync SubAccount role if email belongs to a sub_accounts record
     from app.models.settings import SubAccount
