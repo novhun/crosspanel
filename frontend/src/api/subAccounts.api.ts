@@ -1,9 +1,11 @@
 import { apiClient } from "./client";
-import type { SubAccount } from "@/components/cp/sub-account-data";
+import type { SubAccount, SubAccountResource } from "@/components/cp/sub-account-data";
 
 export interface SubAccountsListResponse {
   accounts: SubAccount[];
-  available_resources: Array<{ name: string; type: "Website" | "Database" }>;
+  available_resources: SubAccountResource[];
+  max_sub_accounts?: number;
+  default_deployments?: number;
 }
 
 export type SubAccountPayload = Omit<SubAccount, "id"> & { password?: string };
@@ -12,7 +14,7 @@ export const subAccountsApi = {
   me: () =>
     apiClient.get<{
       account: SubAccount;
-      allocated_resources: Array<{ name: string; type: "Website" | "Database" }>;
+      allocated_resources: SubAccountResource[];
     }>("/sub-accounts/me"),
   list: () => apiClient.get<SubAccountsListResponse>("/sub-accounts"),
   create: (payload: SubAccountPayload) => apiClient.post<SubAccount>("/sub-accounts", payload),

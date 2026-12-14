@@ -33,6 +33,8 @@ class GeneralSettingsPayload(BaseModel):
     two_factor_auth: Optional[bool] = None
     auto_updates: Optional[bool] = None
     login_path: Optional[str] = None
+    sub_account_default_deployments: Optional[int] = None
+    sub_account_max_limit: Optional[int] = None
 from app.controllers.auth_controller import require_admin
 from app.models.user import User
 from app.services.os_manager.factory import os_manager_factory
@@ -102,6 +104,8 @@ async def get_general_settings(_admin: User = Depends(require_admin), db: AsyncS
         "two_factor_auth": setting_map.get("two_factor_auth", "false") == "true",
         "auto_updates": setting_map.get("auto_updates", "true") == "true",
         "login_path": setting_map.get("login_path", "/login"),
+        "sub_account_default_deployments": max(0, int(setting_map.get("sub_account_default_deployments", "2") or 2)),
+        "sub_account_max_limit": max(1, int(setting_map.get("sub_account_max_limit", "100") or 100)),
     }
 
 @router.post("/settings")

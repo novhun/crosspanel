@@ -24,6 +24,8 @@ import {
   Tag,
   Package,
   ExternalLink,
+  Users,
+  Rocket,
 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader, Pill, inputCls } from "@/components/cp/ui";
@@ -55,6 +57,8 @@ const defaultSettings: GeneralSettings = {
   two_factor_auth: false,
   auto_updates: true,
   login_path: "/login",
+  sub_account_default_deployments: 2,
+  sub_account_max_limit: 100,
 };
 
 const NAV_ITEMS: Array<{
@@ -115,7 +119,9 @@ function Page() {
       form.timezone !== savedForm.timezone ||
       form.terminal_enabled !== savedForm.terminal_enabled ||
       form.two_factor_auth !== savedForm.two_factor_auth ||
-      form.auto_updates !== savedForm.auto_updates,
+      form.auto_updates !== savedForm.auto_updates ||
+      (form.sub_account_default_deployments ?? 2) !== (savedForm.sub_account_default_deployments ?? 2) ||
+      (form.sub_account_max_limit ?? 100) !== (savedForm.sub_account_max_limit ?? 100),
     [form, savedForm]
   );
 
@@ -232,8 +238,9 @@ function Page() {
       setIsLoading(true);
       const res = await authApi.getGeneralSettings();
       if (res) {
-        setForm(res);
-        setSavedForm(res);
+        const merged = { ...defaultSettings, ...res };
+        setForm(merged);
+        setSavedForm(merged);
       }
     } catch {
       // Keep defaults
@@ -609,6 +616,70 @@ function Page() {
                       ))}
                     </select>
                   </label>
+                </div>
+
+                {/* Sub-Account Limits */}
+                <div className="rounded-xl border border-border/80 bg-secondary/20 p-4 space-y-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="grid size-8 place-items-center rounded-lg border border-cyan/30 bg-cyan/10 text-cyan">
+                      <Users className="size-4" />
+                    </div>
+                    <div>
+                      <div className="text-sm font-medium text-foreground">Sub-Account Limits</div>
+                      <p className="text-xs text-muted-foreground">
+                        Configure the maximum number of sub-accounts and default deployment project quota assigned to each sub-account.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">
+                      <span className="flex items-center gap-1.5 text-foreground">
+                        <Rocket className="size-3.5 text-cyan" /> Default Deployment Limit per Sub-Account
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={1000}
+                        step={1}
+                        aria-label="Default Deployment Limit per Sub-Account"
+                        className={cn(inputCls, "font-mono")}
+                        value={form.sub_account_default_deployments ?? 2}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            sub_account_default_deployments: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                      />
+                      <span className="block text-[11px] text-muted-foreground">
+                        Applied automatically to newly created sub-accounts (and existing accounts without an explicit override).
+                      </span>
+                    </label>
+
+                    <label className="block space-y-1.5 text-xs font-medium text-muted-foreground">
+                      <span className="flex items-center gap-1.5 text-foreground">
+                        <Users className="size-3.5 text-cyan" /> Max Sub-Accounts Limit
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10000}
+                        step={1}
+                        aria-label="Max Sub-Accounts Limit"
+                        className={cn(inputCls, "font-mono")}
+                        value={form.sub_account_max_limit ?? 100}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            sub_account_max_limit: Math.max(1, Number(e.target.value) || 1),
+                          })
+                        }
+                      />
+                      <span className="block text-[11px] text-muted-foreground">
+                        Maximum total number of sub-accounts that can be created on this CrossPanel instance.
+                      </span>
+                    </label>
+                  </div>
                 </div>
 
                 {/* Feature Toggle Rows */}

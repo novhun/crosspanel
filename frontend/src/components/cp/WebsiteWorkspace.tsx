@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
-import { Globe, Plus, Search, Settings2, Power, ShieldCheck, FolderOpen, Trash2, ArrowUpRight, Server, Lock, Code2, RotateCw, Network, FileCode2, Database, Cpu, Box, CheckCircle2, AlertTriangle, Copy, Download, Terminal, Sparkles, Scale, Radio } from "lucide-react";
+import { Globe, Plus, Search, Settings2, Power, ShieldCheck, FolderOpen, Trash2, ArrowUpRight, Server, Lock, Code2, RotateCw, Network, FileCode2, Database, Cpu, Box, CheckCircle2, AlertTriangle, Copy, Download, Terminal, Sparkles, Scale, Radio, Rocket, Link2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -20,8 +20,12 @@ import {
   type UpstreamBackend,
 } from "./website-server-config";
 import { emptyProjectSettings, WebsiteEnvironment, WebsiteDatabase, WebsiteFolderPreview, type WebsiteProjectSettings } from "./WebsiteProjectTools";
-import { websiteApi, type WordPressInfo } from "@/api/website.api";
+import { websiteApi, type DomainDnsInfo, type WordPressInfo } from "@/api/website.api";
+import { DomainDnsGuide } from "./DomainDnsGuide";
 import { databaseApi } from "@/api/database.api";
+import { deployApi } from "@/api/deploy.api";
+import { subAccountsApi } from "@/api/subAccounts.api";
+import type { DeployedApp } from "@/types/deploy.types";
 import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
 import { confirmAction } from "./ConfirmActionDialog";
 
@@ -92,12 +96,32 @@ export function WebsiteWorkspace() {
   const [wpPluginSlug, setWpPluginSlug] = useState("");
   const [wpBusy, setWpBusy] = useState(false);
   const [logsModal, setLogsModal] = useState<{ site: Website; text: string; sources: string[]; loading: boolean } | null>(null);
-  const [dnsInfo, setDnsInfo] = useState<{ matched: boolean; hint: string } | null>(null);
+  const [dnsInfo, setDnsInfo] = useState<DomainDnsInfo | null>(null);
+  const [serverPublicIp, setServerPublicIp] = useState<string>("");
+  const [dnsChecking, setDnsChecking] = useState(false);
+  const [domainModal, setDomainModal] = useState<{ site: Website; domain: string; info: DomainDnsInfo | null; busy: boolean; sslBusy: boolean } | null>(null);
   const [prodOpts, setProdOpts] = useState(defaultProductionOptions);
   const [configBusy, setConfigBusy] = useState<"test" | "apply" | null>(null);
   const [configResult, setConfigResult] = useState<ConfigActionResult | null>(null);
   const [error, setError] = useState("");
+  const [deploymentsList, setDeploymentsList] = useState<DeployedApp[]>([]);
+  const [subSiteQuota, setSubSiteQuota] = useState<{ used: number; limit: number; enabled: boolean } | null>(null);
   const preview = (action: string) => toast(action);
+
+  const isSubAccountUser = (() => {
+    if (isTestMode || typeof window === "undefined") return false;
+    try {
+      const raw = localStorage.getItem("cp_user");
+      const u = raw ? JSON.parse(raw) : null;
+      return String(u?.role || "").toLowerCase() === "subaccount";
+    } catch {
+      return false;
+    }
+  })();
+
+  const siteQuotaReached = Boolean(
+    isSubAccountUser && subSiteQuota && (!subSiteQuota.enabled || subSiteQuota.used >= subSiteQuota.limit)
+  );
 
   const buildSiteConfig = (siteForm: Website, opts: ProductionConfigOptions = prodOpts) =>
     serverConfigPreview(
@@ -254,13 +278,89 @@ export function WebsiteWorkspace() {
     }
   };
 
+  const openDomainModal = async (site: Website) => {
+    setDomainModal({ site, domain: site.domain, info: null, busy: true, sslBusy: false });
+    try {
+      const info = await websiteApi.getDnsInfo(site.domain);
+      if (info.server_ip) setServerPublicIp(info.server_ip);
+      setDomainModal((cur) => (cur ? { ...cur, info, busy: false } : null));
+    } catch {
+      setDomainModal((cur) => (cur ? { ...cur, busy: false } : null));
+    }
+  };
+
+  const handleDomainModalVerify = async () => {
+    if (!domainModal) return;
+    const cleanDom = domainModal.domain.trim().toLowerCase();
+    if (!cleanDom) {
+      toast.error("Enter a domain name first.");
+      return;
+    }
+    setDomainModal((cur) => (cur ? { ...cur, busy: true } : null));
+    try {
+      const res = await websiteApi.connectDomain(domainModal.site.id, cleanDom);
+      if (res.server_ip) setServerPublicIp(res.server_ip);
+      setSites((cur) => cur.map((s) => (s.id === domainModal.site.id ? (res.website as Website) : s)));
+      setDomainModal((cur) =>
+        cur
+          ? {
+              ...cur,
+              site: res.website as Website,
+              domain: res.domain,
+              info: res,
+              busy: false,
+            }
+          : null
+      );
+      broadcastSync("website", "domain_connected");
+      toast.success(res.dns_record_hint);
+    } catch (err: any) {
+      setDomainModal((cur) => (cur ? { ...cur, busy: false } : null));
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to verify domain");
+    }
+  };
+
+  const handleDomainModalIssueSsl = async () => {
+    if (!domainModal) return;
+    setDomainModal((cur) => (cur ? { ...cur, sslBusy: true } : null));
+    try {
+      const res = await websiteApi.issueSsl(domainModal.site.id);
+      setSites((cur) => cur.map((s) => (s.id === domainModal.site.id ? (res.website as Website) : s)));
+      setDomainModal((cur) => (cur ? { ...cur, site: res.website as Website, sslBusy: false } : null));
+      toast.success(res.message);
+    } catch (err: any) {
+      setDomainModal((cur) => (cur ? { ...cur, sslBusy: false } : null));
+      toast.error((err?.detail as any)?.detail || err?.message || "Failed to issue SSL");
+    }
+  };
+
   const loadSites = async (silent = false) => {
     if (isTestMode) return;
     if (!silent) setLoading(true);
     try {
-      const list = await websiteApi.list();
-      if (Array.isArray(list)) {
-        setSites(list as Website[]);
+      const [sitesRes, appsRes, meRes, dnsRes] = await Promise.allSettled([
+        websiteApi.list(),
+        deployApi.getApps(),
+        isSubAccountUser ? subAccountsApi.me() : Promise.resolve(null),
+        !serverPublicIp ? websiteApi.getDnsInfo("") : Promise.resolve(null),
+      ]);
+      let nextSiteCount = sites.length;
+      if (sitesRes.status === "fulfilled" && Array.isArray(sitesRes.value)) {
+        setSites(sitesRes.value as Website[]);
+        nextSiteCount = sitesRes.value.length;
+      }
+      if (appsRes.status === "fulfilled" && Array.isArray(appsRes.value)) {
+        setDeploymentsList(appsRes.value);
+      }
+      if (isSubAccountUser && meRes.status === "fulfilled" && meRes.value?.account) {
+        setSubSiteQuota({
+          used: nextSiteCount,
+          limit: meRes.value.account.sites ?? 2,
+          enabled: Boolean(meRes.value.account.enabled),
+        });
+      }
+      if (dnsRes.status === "fulfilled" && dnsRes.value?.server_ip) {
+        setServerPublicIp(dnsRes.value.server_ip);
       }
     } catch {
       // Keep current list if backend offline
@@ -279,11 +379,57 @@ export function WebsiteWorkspace() {
   });
 
   const visible = sites.filter((s) => `${s.domain} ${s.runtime} ${s.notes} ${s.target}`.toLowerCase().includes(query.trim().toLowerCase()) && (status === "All statuses" || (status === "Active") === s.active) && (runtime === "All runtimes" || runtime === (s.projectType === "Proxy Project" ? "Reverse Proxy" : s.runtime)) && (projectType === "All projects" || s.projectType === projectType) && (engineMode === "All engines" || (engineMode === "Native OS" ? s.mode !== "Docker" : s.mode === "Docker")));
+  function connectToDeployment(app?: DeployedApp) {
+    const targetApp = app ?? deploymentsList[0];
+    const nextForm: Website = {
+      ...emptySite,
+      projectType: "Proxy Project",
+      domain: "",
+      target: targetApp?.port ? `http://127.0.0.1:${targetApp.port}` : "http://127.0.0.1:3000",
+      proxyPath: "/",
+      websocket: true,
+      mode: targetApp?.mode === "docker" ? "Docker" : "Native",
+      runtime: targetApp?.runtime || "Node.js 22",
+      sourceApp: targetApp?.name ?? null,
+      notes: targetApp ? `Connected to deployment: ${targetApp.name}` : "Connected deployment domain",
+    };
+    setEditing(undefined);
+    setForm(nextForm);
+    setProdOpts(defaultProductionOptions);
+    setConfigResult(null);
+    setDnsInfo(null);
+    setError("");
+    setSection("General");
+    setOpen(true);
+  }
+  function handleDeploymentSelect(appName: string) {
+    if (!appName) {
+      setForm((prev) => ({ ...prev, sourceApp: null }));
+      return;
+    }
+    const app = deploymentsList.find((a) => a.name === appName);
+    if (!app) {
+      setForm((prev) => ({ ...prev, sourceApp: appName }));
+      return;
+    }
+    setForm((prev) => ({
+      ...prev,
+      sourceApp: app.name,
+      projectType: "Proxy Project",
+      target: app.port ? `http://127.0.0.1:${app.port}` : (prev.target || "http://127.0.0.1:3000"),
+      proxyPath: prev.proxyPath || "/",
+      websocket: true,
+      mode: app.mode === "docker" ? "Docker" : "Native",
+      runtime: app.runtime || prev.runtime,
+      notes: prev.notes && !prev.notes.startsWith("Connected to deployment:") ? prev.notes : `Connected to deployment: ${app.name}`,
+    }));
+  }
   function edit(site?: Website, type = "Website") {
     setEditing(site?.id);
     setForm(site ? { ...site } : { ...emptySite, projectType: type });
     setProdOpts(defaultProductionOptions);
     setConfigResult(null);
+    setDnsInfo(null);
     setError("");
     setSection("General");
     setOpen(true);
@@ -318,10 +464,11 @@ export function WebsiteWorkspace() {
         : await websiteApi.update(editing, syncPayload);
       setSites((current) => editing === undefined ? [saved as Website, ...current] : current.map((s) => s.id === editing ? (saved as Website) : s));
       setOpen(false);
+      if (isSubAccountUser) void loadSites(true);
       broadcastSync("website", editing === undefined ? "created" : "updated");
       toast.success(editing === undefined ? "Website created and saved" : "Website settings saved & synced");
     } catch (err: any) {
-      setError(err?.message || "Failed to save website");
+      setError((err?.detail as any)?.detail || err?.message || "Failed to save website");
     }
   }
   return <>
@@ -332,6 +479,11 @@ export function WebsiteWorkspace() {
         <div className="flex flex-wrap items-center gap-2">
           {!isTestMode && (
             <>
+              {isSubAccountUser && subSiteQuota && (
+                <Pill tone={subSiteQuota.used >= subSiteQuota.limit ? "warning" : "primary"}>
+                  Sites Quota: {subSiteQuota.used} / {subSiteQuota.limit}
+                </Pill>
+              )}
               <Pill tone="success">● Real-Time Sync</Pill>
               <Button variant="ghost" size="sm" onClick={() => loadSites(false)}>
                 <RotateCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
@@ -339,10 +491,19 @@ export function WebsiteWorkspace() {
               </Button>
             </>
           )}
-          <Button variant="outline" size="sm" onClick={() => openQuickPreset("load_balancer")}><Scale className="h-3.5 w-3.5" />Load Balancer</Button>
-          <Button variant="outline" size="sm" onClick={() => openQuickPreset("reverb")}><Radio className="h-3.5 w-3.5" />Reverb Proxy</Button>
-          <Button variant="outline" onClick={() => edit(undefined, "Proxy Project")}><Network />Add Proxy Project</Button>
-          <Button onClick={() => edit()}><Plus />Add Website</Button>
+          {!isTestMode && deploymentsList.length > 0 && (
+            <Button variant="outline" size="sm" disabled={siteQuotaReached} onClick={() => connectToDeployment()}>
+              <Rocket className="h-3.5 w-3.5 text-cyan" />Connect Deployment Domain
+            </Button>
+          )}
+          {!isSubAccountUser && (
+            <>
+              <Button variant="outline" size="sm" onClick={() => openQuickPreset("load_balancer")}><Scale className="h-3.5 w-3.5" />Load Balancer</Button>
+              <Button variant="outline" size="sm" onClick={() => openQuickPreset("reverb")}><Radio className="h-3.5 w-3.5" />Reverb Proxy</Button>
+            </>
+          )}
+          <Button variant="outline" disabled={siteQuotaReached} onClick={() => edit(undefined, "Proxy Project")}><Network />Add Proxy Project</Button>
+          <Button disabled={siteQuotaReached} onClick={() => edit()}><Plus />Add Website</Button>
         </div>
       }
     />
@@ -370,14 +531,88 @@ export function WebsiteWorkspace() {
           </Link>
         )}
       </div>
-      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button>{site.isWordPress && !isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openWordPressModal(site)}><Globe className="h-3.5 w-3.5" />WordPress</Button>}{!isTestMode && (site.isWordPress || (site.database && site.database !== "None")) && <Button variant="outline" size="sm" onClick={() => { const parts = (site.database || "").split(" · "); handleDbAutoLogin({ site_id: site.id, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }}><Database className="h-3.5 w-3.5" />DB Admin</Button>}<Button variant="ghost" size="sm" onClick={async () => { const confirmed = await confirmAction({ title: site.active ? `Stop Website "${site.domain}"?` : `Start Website "${site.domain}"?`, description: site.active ? `Confirm taking "${site.domain}" offline in ${site.engine}.` : `Confirm bringing "${site.domain}" online in ${site.engine}.`, target: `${site.domain} (${site.engine})`, category: "Website Control", impact: site.active ? "Incoming HTTP/HTTPS requests to this domain will stop being served until restarted." : "This domain's virtual host configuration will be enabled and served.", tone: site.active ? "danger" : "info", confirmLabel: site.active ? "Yes, Stop Website" : "Yes, Start Website" }); if (!confirmed) return; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "toggled"); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}.`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website."); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; const confirmed = await confirmAction({ title: `Switch "${site.domain}" to ${newMode} Mode?`, description: `Confirm switching execution mode for "${site.domain}" from ${site.mode || "Native"} to ${newMode}.`, target: `${site.domain} -> ${newMode}`, category: "Website Runtime Mode", impact: "Web server configuration and routing metadata will update to reflect the selected runtime mode.", tone: "warning", confirmLabel: `Yes, Switch to ${newMode}` }); if (!confirmed) return; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, envVars: payload.envVars ?? payload.envContent ?? "", mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "mode_switched"); toast.success(`${site.domain} switched to ${newMode} mode.`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode."); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button>{isTestMode ? <Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button> : <Button size="sm" variant="ghost" onClick={() => openLogsModal(site)}><FileCode2 />Logs</Button>}{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4"><Button variant="outline" size="sm" onClick={() => edit(site)}><Settings2 />Settings</Button>{!isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openDomainModal(site)}><Link2 className="h-3.5 w-3.5" />Connect Domain</Button>}{site.isWordPress && !isTestMode && <Button variant="outline" size="sm" className="border-cyan/40 text-cyan" onClick={() => openWordPressModal(site)}><Globe className="h-3.5 w-3.5" />WordPress</Button>}{!isTestMode && (site.isWordPress || (site.database && site.database !== "None")) && <Button variant="outline" size="sm" onClick={() => { const parts = (site.database || "").split(" · "); handleDbAutoLogin({ site_id: site.id, database: parts[0] && parts[0] !== "None" ? parts[0] : undefined, engine: parts[1] }); }}><Database className="h-3.5 w-3.5" />DB Admin</Button>}<Button variant="ghost" size="sm" onClick={async () => { const confirmed = await confirmAction({ title: site.active ? `Stop Website "${site.domain}"?` : `Start Website "${site.domain}"?`, description: site.active ? `Confirm taking "${site.domain}" offline in ${site.engine}.` : `Confirm bringing "${site.domain}" online in ${site.engine}.`, target: `${site.domain} (${site.engine})`, category: "Website Control", impact: site.active ? "Incoming HTTP/HTTPS requests to this domain will stop being served until restarted." : "This domain's virtual host configuration will be enabled and served.", tone: site.active ? "danger" : "info", confirmLabel: site.active ? "Yes, Stop Website" : "Yes, Start Website" }); if (!confirmed) return; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, active: !s.active } : s)); preview(`${site.active ? "stop" : "start"}: ${site.domain}`); return; } try { const updated = await websiteApi.toggle(site.id); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "toggled"); toast.success(`${updated.active ? "Started" : "Stopped"} ${site.domain}.`); } catch (err: any) { toast.error(err?.message || "Failed to toggle website."); } }}><Power />{site.active ? "Stop" : "Start"}</Button><Button variant="ghost" size="sm" onClick={async () => { const newMode = site.mode === "Docker" ? "Native" : "Docker"; const confirmed = await confirmAction({ title: `Switch "${site.domain}" to ${newMode} Mode?`, description: `Confirm switching execution mode for "${site.domain}" from ${site.mode || "Native"} to ${newMode}.`, target: `${site.domain} -> ${newMode}`, category: "Website Runtime Mode", impact: "Web server configuration and routing metadata will update to reflect the selected runtime mode.", tone: "warning", confirmLabel: `Yes, Switch to ${newMode}` }); if (!confirmed) return; if (isTestMode) { setSites((rows) => rows.map((s) => s.id === site.id ? { ...s, mode: newMode } : s)); toast.success(`${site.domain} switched to ${newMode} mode`); return; } try { const { id: _ignored, ...payload } = site; const updated = await websiteApi.update(site.id, { ...payload, envVars: payload.envVars ?? payload.envContent ?? "", mode: newMode }); setSites((rows) => rows.map((s) => s.id === site.id ? (updated as Website) : s)); broadcastSync("website", "mode_switched"); toast.success(`${site.domain} switched to ${newMode} mode.`); } catch (err: any) { toast.error(err?.message || "Failed to switch mode."); } }}>{site.mode === "Docker" ? <Cpu className="h-3.5 w-3.5" /> : <Box className="h-3.5 w-3.5" />}{site.mode === "Docker" ? "To Native" : "To Docker"}</Button>{isTestMode ? <Button asChild size="sm" variant="ghost"><Link to="/logs" search={{ category: "Website" }}><ArrowUpRight />Logs</Link></Button> : <Button size="sm" variant="ghost" onClick={() => openLogsModal(site)}><FileCode2 />Logs</Button>}{site.projectType === "Website" && <Button variant="ghost" size="sm" onClick={() => setFolder(site)}><FolderOpen />Project folder</Button>}<Button variant="ghost" size="icon" className="ml-auto text-destructive" title="Delete website preview" aria-label={`Delete ${site.domain}`} onClick={() => setRemoving(site)}><Trash2 /></Button></div>
     </article>)}</div>
     {visible.length === 0 && <div className="py-16 text-center"><Globe className="mx-auto mb-4 size-8 text-muted-foreground" /><h3 className="font-semibold">{loading ? "Loading websites..." : "No websites found"}</h3><Button variant="outline" className="mt-4" onClick={() => { setQuery(""); setStatus("All statuses"); setRuntime("All runtimes"); setProjectType("All projects"); setEngineMode("All engines"); }}>Clear filters</Button></div>}
 
     <Dialog open={open} onOpenChange={setOpen}><DialogContent className={cn("max-h-[90dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-lg transition-all", section === "Server Config" ? "max-w-3xl" : "max-w-xl")}><DialogHeader><DialogTitle>{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Website Settings"}</DialogTitle><DialogDescription>{isTestMode ? `${editing === undefined ? "New website preview" : form.domain} · Demo only` : `${editing === undefined ? "New website" : form.domain} · Persisted host configuration`}</DialogDescription></DialogHeader>
       <div className="grid grid-cols-2 gap-1 border-b border-border sm:grid-cols-3" role="tablist" aria-label="Website settings">{sections.map(({ name, icon: Icon }) => <Button key={name} type="button" role="tab" aria-selected={section === name} variant="ghost" className={cn("rounded-none border-b-2 border-transparent px-2 text-xs", section === name && "border-cyan text-cyan")} onClick={() => setSection(name)}><Icon />{name}</Button>)}</div>
       <form onSubmit={save} className="space-y-5" noValidate>
-        {section === "General" && <><label className="block space-y-2 text-sm"><span>Project type</span><select aria-label="Project type" className={inputCls} value={form.projectType} onChange={(e) => setForm({ ...form, projectType: e.target.value })}><option>Website</option><option>Proxy Project</option></select></label><label className="block space-y-2 text-sm"><span>Execution Mode</span><select aria-label="Execution mode" className={inputCls} value={form.mode || "Native"} onChange={(e) => setForm({ ...form, mode: e.target.value as any })}><option value="Native">Native OS (Direct host daemon)</option><option value="Docker">Docker Container</option></select></label><div className="space-y-2 text-sm"><span>Domain</span><div className="flex gap-2"><input aria-label="Domain" className={inputCls} placeholder="example.com" value={form.domain} onChange={(e) => { setDnsInfo(null); setForm({ ...form, domain: e.target.value }); }} />{!isTestMode && editing !== undefined && <Button type="button" variant="outline" onClick={async () => { try { const res = await websiteApi.connectDomain(editing, form.domain.trim()); setDnsInfo({ matched: res.dns_matched, hint: res.dns_record_hint }); setSites((cur) => cur.map((s) => s.id === editing ? (res.website as Website) : s)); toast.success(res.dns_record_hint); } catch (err: any) { toast.error(err?.message || "Domain check failed"); } }}>Connect</Button>}</div>{dnsInfo && <p className={cn("text-xs", dnsInfo.matched ? "text-success" : "text-warning")}>{dnsInfo.hint}</p>}</div><label className="block space-y-2 text-sm"><span>Notes</span><input aria-label="Notes" className={inputCls} placeholder="Production website" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></label>{form.projectType === "Website" && <label className="block space-y-2 text-sm"><span>Runtime</span><select aria-label="Runtime" className={inputCls} value={form.runtime} onChange={(e) => setForm({ ...form, runtime: e.target.value })}>{runtimes.map((r) => <option key={r}>{r}</option>)}</select></label>}</>}
+        {section === "General" && <>
+          {!isTestMode && deploymentsList.length > 0 && (
+            <label className="block space-y-2 rounded-lg border border-cyan/30 bg-cyan/5 p-3 text-sm">
+              <span className="flex items-center gap-1.5 font-medium text-foreground">
+                <Link2 className="size-3.5 text-cyan" /> Link to Deployment (optional — auto-fills reverse proxy port)
+              </span>
+              <select
+                aria-label="Linked deployment"
+                className={inputCls}
+                value={form.sourceApp || ""}
+                onChange={(e) => handleDeploymentSelect(e.target.value)}
+              >
+                <option value="">Standalone Website / Custom Proxy</option>
+                {deploymentsList.map((app) => (
+                  <option key={app.id} value={app.name}>
+                    {app.name} ({app.runtime || "App"}{app.port ? ` · :${app.port}` : ""}{app.domain ? ` · ${app.domain}` : ""})
+                  </option>
+                ))}
+              </select>
+              {form.sourceApp && (
+                <p className="text-[11px] text-muted-foreground">
+                  Traffic for your custom domain will proxy to <span className="font-mono text-cyan">{form.target || "http://127.0.0.1:3000"}</span> and stay synced with deployment <span className="font-mono text-foreground">{form.sourceApp}</span>.
+                </p>
+              )}
+            </label>
+          )}
+          <label className="block space-y-2 text-sm"><span>Project type</span><select aria-label="Project type" className={inputCls} value={form.projectType} onChange={(e) => setForm({ ...form, projectType: e.target.value })}><option>Website</option><option>Proxy Project</option></select></label>
+          <label className="block space-y-2 text-sm"><span>Execution Mode</span><select aria-label="Execution mode" className={inputCls} value={form.mode || "Native"} onChange={(e) => setForm({ ...form, mode: e.target.value as any })}><option value="Native">Native OS (Direct host daemon)</option><option value="Docker">Docker Container</option></select></label>
+          <div className="space-y-2 text-sm">
+            <span>Domain</span>
+            <div className="flex gap-2">
+              <input aria-label="Domain" className={inputCls} placeholder="example.com or app.example.com" value={form.domain} onChange={(e) => { setDnsInfo(null); setForm({ ...form, domain: e.target.value }); }} />
+              {!isTestMode && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={dnsChecking || !form.domain.trim()}
+                  onClick={async () => {
+                    setDnsChecking(true);
+                    try {
+                      if (editing !== undefined) {
+                        const res = await websiteApi.connectDomain(editing, form.domain.trim());
+                        if (res.server_ip) setServerPublicIp(res.server_ip);
+                        setDnsInfo(res);
+                        setSites((cur) => cur.map((s) => (s.id === editing ? (res.website as Website) : s)));
+                        toast.success(res.dns_record_hint);
+                      } else {
+                        const res = await websiteApi.getDnsInfo(form.domain.trim());
+                        if (res.server_ip) setServerPublicIp(res.server_ip);
+                        setDnsInfo(res);
+                        toast.success(res.dns_record_hint);
+                      }
+                    } catch (err: any) {
+                      toast.error((err?.detail as any)?.detail || err?.message || "Domain check failed");
+                    } finally {
+                      setDnsChecking(false);
+                    }
+                  }}
+                >
+                  {dnsChecking ? "Checking..." : editing !== undefined ? "Connect" : "Check DNS"}
+                </Button>
+              )}
+            </div>
+            {!isTestMode && (
+              <DomainDnsGuide
+                domain={form.domain}
+                dnsInfo={dnsInfo}
+                fallbackServerIp={serverPublicIp}
+                compact
+              />
+            )}
+          </div>
+          <label className="block space-y-2 text-sm"><span>Notes</span><input aria-label="Notes" className={inputCls} placeholder="Production website" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></label>
+          {form.projectType === "Website" && <label className="block space-y-2 text-sm"><span>Runtime</span><select aria-label="Runtime" className={inputCls} value={form.runtime} onChange={(e) => setForm({ ...form, runtime: e.target.value })}>{runtimes.map((r) => <option key={r}>{r}</option>)}</select></label>}
+        </>}
         {section === "Hosting" && <>{form.projectType === "Proxy Project" ? <><label className="block space-y-2 text-sm"><span>Target URL</span><input aria-label="Target URL" className={inputCls} placeholder="http://127.0.0.1:3000" value={form.target} onChange={(e) => setForm({ ...form, target: e.target.value })} /></label><div className="grid grid-cols-2 gap-3"><label className="block space-y-2 text-sm"><span>Proxy path</span><input aria-label="Proxy path" className={inputCls} value={form.proxyPath} onChange={(e) => setForm({ ...form, proxyPath: e.target.value })} /></label><label className="block space-y-2 text-sm"><span>Timeout (seconds)</span><input aria-label="Timeout (seconds)" type="number" min="1" max="600" className={inputCls} value={form.timeout} onChange={(e) => setForm({ ...form, timeout: e.target.value })} /></label></div><label className="block space-y-2 text-sm"><span>Host header</span><input aria-label="Host header" className={inputCls} placeholder="Use target hostname" value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} /></label><div className="flex items-center justify-between"><label htmlFor="proxy-websocket" className="text-sm">WebSocket support</label><Switch id="proxy-websocket" checked={form.websocket} onCheckedChange={(websocket) => setForm({ ...form, websocket })} /></div></> : <label className="block space-y-2 text-sm"><span>Document root</span><input aria-label="Document root" className={inputCls} value={form.root} onChange={(e) => setForm({ ...form, root: e.target.value })} /></label>}<label className="block space-y-2 text-sm"><span>Web server</span><select aria-label="Web server" className={inputCls} value={form.engine} onChange={(e) => setForm({ ...form, engine: e.target.value })}><option>Nginx</option><option>Apache</option></select></label>{form.projectType === "Website" && <label className="block space-y-2 text-sm"><span>Default document</span><input aria-label="Default document" className={inputCls} value={form.index} onChange={(e) => setForm({ ...form, index: e.target.value })} /></label>}</>}
         {section === "HTTPS" && <><div className="flex items-center justify-between gap-4 border-b border-border pb-4"><label htmlFor="website-ssl" className="text-sm">Enable HTTPS</label><Switch id="website-ssl" checked={form.ssl} onCheckedChange={(ssl) => setForm({ ...form, ssl, redirect: ssl && form.redirect })} /></div><div className="flex items-center justify-between gap-4"><label htmlFor="website-redirect" className="text-sm">Redirect HTTP to HTTPS</label><Switch id="website-redirect" disabled={!form.ssl} checked={form.redirect} onCheckedChange={(redirect) => setForm({ ...form, redirect })} /></div><div className="border-y border-border py-4 text-sm"><div className="flex items-center gap-2"><ShieldCheck className="size-4 text-cyan" />{isTestMode ? "Certificate preview" : "Free SSL Certificate"}</div><p className="mt-2 text-xs text-muted-foreground">{isTestMode ? (form.ssl ? "HTTPS selected · No certificate issued or verified" : "HTTPS disabled in preview") : (form.ssl ? "HTTPS enabled · Click below to issue or renew Let's Encrypt / local TLS certificate." : "Enable HTTPS or click Issue Free SSL to generate a certificate automatically.")}</p></div>{isTestMode ? <Button variant="outline" type="button" disabled={!form.ssl} onClick={() => preview("certificate renewal")}><RotateCw />Preview renewal</Button> : <Button variant="outline" type="button" disabled={editing === undefined} onClick={async () => { if (editing === undefined) return; try { const res = await websiteApi.issueSsl(editing); setForm((f) => ({ ...f, ssl: true, redirect: true, sslCertPath: res.cert_path, sslKeyPath: res.key_path })); setSites((cur) => cur.map((s) => s.id === editing ? (res.website as Website) : s)); toast.success(res.message); } catch (err: any) { toast.error(err?.message || "Failed to issue SSL"); } }}><ShieldCheck />{form.ssl ? "Renew Free SSL" : "Issue Free SSL"}</Button>}</>}
         {section === "Server Config" && (() => {
@@ -816,7 +1051,7 @@ export function WebsiteWorkspace() {
         <div className="flex justify-end gap-2 border-t border-border pt-4"><Button type="button" variant="outline" onClick={() => setOpen(false)}>Cancel</Button><Button type="submit">{editing === undefined ? (form.projectType === "Proxy Project" ? "Add Proxy Project" : "Add Website") : "Save Changes"}</Button></div>
       </form>
     </DialogContent></Dialog>
-    <Dialog open={removing !== null} onOpenChange={(value) => { if (!value) setRemoving(null); }}><DialogContent className="w-[calc(100%-2rem)] rounded-lg"><DialogHeader><DialogTitle>{isTestMode ? "Delete website preview?" : "Delete website?"}</DialogTitle><DialogDescription>{isTestMode ? `${removing?.domain} will be removed from this demo list only. No website files, domains or databases will be deleted.` : `Remove ${removing?.domain} from CrossPanel website configuration?`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); preview("website removed"); return; } try { await websiteApi.remove(removing.id); setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); broadcastSync("website", "deleted"); toast.success("Website removed"); } catch (err: any) { toast.error(err?.message || "Failed to remove website"); } }}><Trash2 />{isTestMode ? "Delete preview" : "Delete"}</Button></div></DialogContent></Dialog>
+    <Dialog open={removing !== null} onOpenChange={(value) => { if (!value) setRemoving(null); }}><DialogContent className="w-[calc(100%-2rem)] rounded-lg"><DialogHeader><DialogTitle>{isTestMode ? "Delete website preview?" : "Delete website?"}</DialogTitle><DialogDescription>{isTestMode ? `${removing?.domain} will be removed from this demo list only. No website files, domains or databases will be deleted.` : `Remove ${removing?.domain} from CrossPanel website configuration?`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(null)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); preview("website removed"); return; } try { await websiteApi.remove(removing.id); setSites((rows) => rows.filter((s) => s.id !== removing.id)); setRemoving(null); if (isSubAccountUser) void loadSites(true); broadcastSync("website", "deleted"); toast.success("Website removed"); } catch (err: any) { toast.error((err?.detail as any)?.detail || err?.message || "Failed to remove website"); } }}><Trash2 />{isTestMode ? "Delete preview" : "Delete"}</Button></div></DialogContent></Dialog>
     <Dialog open={folder !== null} onOpenChange={(value) => { if (!value) setFolder(null); }}><DialogContent className="max-h-[85dvh] w-[calc(100%-2rem)] overflow-y-auto rounded-lg"><DialogHeader><DialogTitle>Project folder</DialogTitle><DialogDescription>{folder?.domain} · {isTestMode ? "Sample files only, no server files accessed" : "Real project directory"}</DialogDescription></DialogHeader>{folder && <WebsiteFolderPreview root={folder.root} runtime={folder.runtime} envEnabled={folder.envEnabled} />}</DialogContent></Dialog>
 
     <Dialog open={wpModal !== null} onOpenChange={(value) => { if (!value) setWpModal(null); }}>
@@ -912,6 +1147,56 @@ export function WebsiteWorkspace() {
                 </div>
               </div>
             </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+
+    <Dialog open={domainModal !== null} onOpenChange={(value) => { if (!value) setDomainModal(null); }}>
+      <DialogContent className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-lg">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Link2 className="size-4 text-cyan" />
+            Connect Domain &amp; DNS Records
+          </DialogTitle>
+          <DialogDescription>
+            Point your custom domain from Cloudflare, Namecheap, GoDaddy, or any DNS provider using the A or CNAME record below.
+          </DialogDescription>
+        </DialogHeader>
+        {domainModal && (
+          <div className="space-y-4">
+            <div className="space-y-1.5 text-sm">
+              <label className="block text-xs font-medium text-muted-foreground" htmlFor="connect-domain-input">
+                Custom Domain {domainModal.site.sourceApp ? `(linked to deployment: ${domainModal.site.sourceApp})` : ""}
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  id="connect-domain-input"
+                  className={cn(inputCls, "min-w-0 flex-1 font-mono")}
+                  placeholder="example.com or app.example.com"
+                  value={domainModal.domain}
+                  onChange={(e) =>
+                    setDomainModal((cur) =>
+                      cur ? { ...cur, domain: e.target.value } : null
+                    )
+                  }
+                />
+                <Button type="button" disabled={domainModal.busy || !domainModal.domain.trim()} onClick={handleDomainModalVerify}>
+                  <Globe className="size-4" />
+                  {domainModal.busy ? "Verifying..." : "Save & Verify DNS"}
+                </Button>
+              </div>
+            </div>
+
+            <DomainDnsGuide
+              domain={domainModal.domain}
+              dnsInfo={domainModal.info}
+              fallbackServerIp={serverPublicIp}
+              verifying={domainModal.busy}
+              issuingSsl={domainModal.sslBusy}
+              onVerify={handleDomainModalVerify}
+              onIssueSsl={handleDomainModalIssueSsl}
+            />
           </div>
         )}
       </DialogContent>

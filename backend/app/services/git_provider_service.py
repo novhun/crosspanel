@@ -762,6 +762,7 @@ async def build_oauth_start_url(
     provider: str,
     redirect_origin: str,
     base_url: Optional[str] = None,
+    owner_email: str = "",
 ) -> Dict[str, str]:
     prov = normalize_provider(provider)
     cid, sec, saved_base = await get_oauth_credentials_raw(db, prov)
@@ -785,6 +786,7 @@ async def build_oauth_start_url(
         "web_url": web_url,
         "redirect_uri": redirect_uri,
         "origin": origin,
+        "owner_email": (owner_email or "").strip().lower(),
         "created_at": time.time(),
     }
 
@@ -859,6 +861,7 @@ async def complete_oauth_callback(
             base_url=web_url,
             auth_method="oauth",
             scopes=str(t_data.get("scope") or ""),
+            owner_email=str(entry.get("owner_email") or ""),
         )
     except HTTPException as exc:
         return {"success": False, "error": str(exc.detail), "origin": origin}
@@ -897,9 +900,11 @@ async def upsert_git_connection(
     base_url: Optional[str] = None,
     auth_method: str = "pat",
     scopes: str = "",
+    owner_email: str = "",
 ) -> GitConnection:
     prov = normalize_provider(provider)
     tok = normalize_token(token)
+    clean_owner = (owner_email or "").strip().lower()
     info = await verify_provider_token(prov, tok, base_url=base_url, auth_method=auth_method)
 
     existing = (
@@ -908,6 +913,7 @@ async def upsert_git_connection(
                 GitConnection.provider == prov,
                 GitConnection.account_login == info["account_login"],
                 GitConnection.base_url == info["api_url"],
+                GitConnection.owner_email == clean_owner,
             )
         )
     ).scalar_one_or_none()
@@ -921,9 +927,11 @@ async def upsert_git_connection(
         existing.scopes = scopes or info["scopes"]
         existing.status = "connected"
         existing.last_error = ""
+        existing.owner_email = clean_owner
         row = existing
     else:
         row = GitConnection(
+            owner_email=clean_owner,
             provider=prov,
             account_login=info["account_login"],
             display_name=info["display_name"],

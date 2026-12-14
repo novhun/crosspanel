@@ -1,14 +1,16 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
-import { Users, Plus, Pencil, Trash2, LayoutDashboard, HardDrive, Globe, Database, Search } from "lucide-react";
+import { Users, Plus, Pencil, Trash2, LayoutDashboard, HardDrive, Globe, Database, Search, Rocket, SlidersHorizontal, BookOpen, Link2 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader, Pill, inputCls } from "@/components/cp/ui";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { meta } from "@/components/cp/meta";
-import { accountResources, availableResources, canAddSubAccount, initialSubAccounts, PRO_SUB_ACCOUNT_LIMIT, quotaError, type SubAccount } from "@/components/cp/sub-account-data";
+import { accountResources, availableResources, canAddSubAccount, DEFAULT_SUB_ACCOUNT_DEPLOYMENTS, initialSubAccounts, PRO_SUB_ACCOUNT_LIMIT, quotaError, type SubAccount, type SubAccountResource } from "@/components/cp/sub-account-data";
 import { subAccountsApi } from "@/api/subAccounts.api";
+import { websiteApi, type DomainDnsInfo } from "@/api/website.api";
+import { DomainDnsGuide } from "@/components/cp/DomainDnsGuide";
 import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export const Route = createFileRoute("/sub-accounts")({
@@ -16,10 +18,22 @@ export const Route = createFileRoute("/sub-accounts")({
   component: SubAccountsPage,
 });
 const isTestMode = import.meta.env.MODE === "test";
-const blank: SubAccount = { id: 0, name: "", email: "", enabled: true, disk: 10, traffic: 50, sites: 2, databases: 2, usedDisk: 0, usedTraffic: 0, resources: [] };
+const blank: SubAccount = { id: 0, name: "", email: "", enabled: true, disk: 10, traffic: 50, sites: 2, databases: 2, deployments: DEFAULT_SUB_ACCOUNT_DEPLOYMENTS, usedDisk: 0, usedTraffic: 0, usedDeployments: 0, resources: [] };
+function resourceLink(type: SubAccountResource["type"]): "/website" | "/databases" | "/deployments" {
+  if (type === "Website") return "/website";
+  if (type === "Deployment") return "/deployments";
+  return "/databases";
+}
+function ResourceIcon({ type }: { type: SubAccountResource["type"] }) {
+  if (type === "Website") return <Globe className="h-4 w-4 shrink-0 text-cyan" />;
+  if (type === "Deployment") return <Rocket className="h-4 w-4 shrink-0 text-primary" />;
+  return <Database className="h-4 w-4 shrink-0 text-success" />;
+}
 function SubAccountsPage() {
   const [accounts, setAccounts] = useState<SubAccount[]>(isTestMode ? initialSubAccounts : []);
-  const [liveResources, setLiveResources] = useState<Array<{ name: string; type: "Website" | "Database" }>>(isTestMode ? [...availableResources] : []);
+  const [liveResources, setLiveResources] = useState<SubAccountResource[]>(isTestMode ? [...availableResources] : []);
+  const [maxSubAccounts, setMaxSubAccounts] = useState<number>(PRO_SUB_ACCOUNT_LIMIT);
+  const [defaultDeployments, setDefaultDeployments] = useState<number>(DEFAULT_SUB_ACCOUNT_DEPLOYMENTS);
   const [loading, setLoading] = useState(!isTestMode);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("All");
@@ -40,13 +54,16 @@ function SubAccountsPage() {
     }
   })();
   const [myAccount, setMyAccount] = useState<SubAccount | null>(null);
-  const [myResources, setMyResources] = useState<Array<{ name: string; type: "Website" | "Database" }>>([]);
+  const [myResources, setMyResources] = useState<SubAccountResource[]>([]);
+  const [docDomain, setDocDomain] = useState("");
+  const [docDnsInfo, setDocDnsInfo] = useState<DomainDnsInfo | null>(null);
+  const [docServerIp, setDocServerIp] = useState("");
+  const [docCheckingDns, setDocCheckingDns] = useState(false);
 
   const resourceCatalog = isTestMode ? availableResources : liveResources;
+  const effectiveMaxAccounts = isTestMode ? PRO_SUB_ACCOUNT_LIMIT : maxSubAccounts;
   const resolveResources = (account: SubAccount) =>
-    isTestMode
-      ? accountResources(account)
-      : liveResources.filter((r) => account.resources.includes(r.name));
+    accountResources(account, resourceCatalog);
 
   useEffect(() => {
     if (isTestMode) return;
@@ -54,16 +71,36 @@ function SubAccountsPage() {
     (async () => {
       try {
         if (isSubAccountUser) {
-          const res = await subAccountsApi.me();
+          const [meRes, dnsRes] = await Promise.allSettled([
+            subAccountsApi.me(),
+            websiteApi.getDnsInfo(""),
+          ]);
           if (!cancelled) {
-            setMyAccount(res.account);
-            setMyResources(Array.isArray(res.allocated_resources) ? res.allocated_resources : []);
+            if (meRes.status === "fulfilled" && meRes.value) {
+              setMyAccount(meRes.value.account);
+              const alloc = Array.isArray(meRes.value.allocated_resources) ? meRes.value.allocated_resources : [];
+              setMyResources(alloc);
+              const firstSite = alloc.find((r) => r.type === "Website");
+              if (firstSite && !firstSite.name.endsWith(".localhost")) {
+                setDocDomain(firstSite.name);
+              }
+            }
+            if (dnsRes.status === "fulfilled" && dnsRes.value) {
+              setDocDnsInfo(dnsRes.value);
+              if (dnsRes.value.server_ip) setDocServerIp(dnsRes.value.server_ip);
+            }
           }
         } else {
           const res = await subAccountsApi.list();
           if (!cancelled) {
             setAccounts(Array.isArray(res.accounts) ? res.accounts : []);
             setLiveResources(Array.isArray(res.available_resources) ? res.available_resources : []);
+            if (typeof res.max_sub_accounts === "number" && res.max_sub_accounts > 0) {
+              setMaxSubAccounts(res.max_sub_accounts);
+            }
+            if (typeof res.default_deployments === "number" && res.default_deployments >= 0) {
+              setDefaultDeployments(res.default_deployments);
+            }
           }
         }
       } catch {
@@ -79,8 +116,8 @@ function SubAccountsPage() {
   async function save(e: FormEvent) {
     e.preventDefault();
     if (!form) return;
-    if (!form.id && !canAddSubAccount(accounts.length)) { setError("Pro supports a maximum of 100 sub-accounts."); return; }
-    const validation = quotaError(form);
+    if (!form.id && !canAddSubAccount(accounts.length, effectiveMaxAccounts)) { setError(`Maximum limit of ${effectiveMaxAccounts} sub-accounts reached (configured in Settings).`); return; }
+    const validation = quotaError(form, resourceCatalog);
     if (validation) { setError(validation); return; }
     if (accounts.some(a => a.id !== form.id && a.email.toLowerCase() === form.email.trim().toLowerCase())) { setError("This email already has a sub-account."); return; }
     const saved = { ...form, name: form.name.trim(), email: form.email.trim() };
@@ -110,14 +147,31 @@ function SubAccountsPage() {
   }
   if (isSubAccountUser) {
     return <>
-      <PageHeader title="My Sub Account" desc="Your allocated resources, quotas & workspace" action={<Pill tone={myAccount?.enabled ? "success" : "muted"}>{myAccount?.enabled ? "Active" : "Suspended"}</Pill>} />
+      <PageHeader
+        title="My Sub Account"
+        desc="Your allocated resources, quotas & workspace"
+        action={
+          <Pill tone={loading ? "muted" : myAccount?.enabled ? "success" : "muted"}>
+            {loading ? "Loading..." : myAccount?.enabled ? "Active" : "Suspended"}
+          </Pill>
+        }
+      />
       {loading ? (
         <p className="py-12 text-center text-muted-foreground">Loading your workspace...</p>
       ) : !myAccount ? (
         <p className="py-12 text-center text-muted-foreground">No sub-account profile linked to this login.</p>
       ) : (
         <div className="space-y-6">
-          <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
+          <div className="grid grid-cols-2 gap-4 xl:grid-cols-5">
+            <article className="rounded-lg border border-border bg-card p-4">
+              <p className="text-xs text-muted-foreground">Deployments</p>
+              <p className="mt-2 font-mono text-xl font-semibold text-cyan">
+                {myAccount.usedDeployments ?? myResources.filter(r => r.type === "Deployment").length} / {myAccount.deployments ?? DEFAULT_SUB_ACCOUNT_DEPLOYMENTS}
+              </p>
+              <Link to="/deployments" className="mt-1 inline-flex items-center gap-1 text-[11px] text-cyan hover:underline">
+                <Rocket className="h-3 w-3" /> Open Deployments
+              </Link>
+            </article>
             <article className="rounded-lg border border-border bg-card p-4">
               <p className="text-xs text-muted-foreground">Disk Usage</p>
               <p className="mt-2 font-mono text-xl font-semibold text-cyan">{myAccount.usedDisk} / {myAccount.disk} GB</p>
@@ -129,10 +183,16 @@ function SubAccountsPage() {
             <article className="rounded-lg border border-border bg-card p-4">
               <p className="text-xs text-muted-foreground">Websites</p>
               <p className="mt-2 font-mono text-xl font-semibold text-cyan">{myResources.filter(r => r.type === "Website").length} / {myAccount.sites}</p>
+              <Link to="/website" className="mt-1 inline-flex items-center gap-1 text-[11px] text-cyan hover:underline">
+                <Globe className="h-3 w-3" /> Open Websites
+              </Link>
             </article>
             <article className="rounded-lg border border-border bg-card p-4">
               <p className="text-xs text-muted-foreground">Databases</p>
               <p className="mt-2 font-mono text-xl font-semibold text-cyan">{myResources.filter(r => r.type === "Database").length} / {myAccount.databases}</p>
+              <Link to="/databases" className="mt-1 inline-flex items-center gap-1 text-[11px] text-cyan hover:underline">
+                <Database className="h-3 w-3" /> Open Databases
+              </Link>
             </article>
           </div>
           <section className="rounded-lg border border-border bg-card p-5">
@@ -145,19 +205,115 @@ function SubAccountsPage() {
             </div>
             <div className="divide-y divide-border">
               {myResources.map(resource => (
-                <div key={resource.name} className="flex items-center gap-3 py-3">
-                  {resource.type === "Website" ? <Globe className="h-4 w-4 shrink-0 text-cyan" /> : <Database className="h-4 w-4 shrink-0 text-success" />}
+                <div key={`${resource.type}:${resource.name}`} className="flex items-center gap-3 py-3">
+                  <ResourceIcon type={resource.type} />
                   <div className="min-w-0 flex-1">
                     <p className="break-all text-sm font-medium">{resource.name}</p>
                     <p className="text-xs text-muted-foreground">{resource.type}</p>
                   </div>
                   <Button asChild size="sm" variant="outline">
-                    <Link to={resource.type === "Website" ? "/website" : "/databases"}>Manage</Link>
+                    <Link to={resourceLink(resource.type)}>Manage</Link>
                   </Button>
                 </div>
               ))}
-              {!myResources.length && <p className="py-6 text-center text-sm text-muted-foreground">No websites or databases allocated yet.</p>}
+              {!myResources.length && <p className="py-6 text-center text-sm text-muted-foreground">No deployments, websites, or databases allocated yet.</p>}
             </div>
+          </section>
+
+          <section className="rounded-lg border border-border bg-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="grid size-9 place-items-center rounded-lg border border-cyan/30 bg-cyan/10 text-cyan">
+                  <BookOpen className="h-4 w-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold">How to Connect a Custom Domain</h2>
+                  <p className="text-xs text-muted-foreground">
+                    Point your domain from Cloudflare, Namecheap, or any registrar to your website or deployment and copy your A / CNAME records.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button asChild size="sm" variant="outline">
+                  <Link to="/deployments"><Rocket className="h-3.5 w-3.5 text-cyan" /> Deployments</Link>
+                </Button>
+                <Button asChild size="sm">
+                  <Link to="/website"><Link2 className="h-3.5 w-3.5" /> Connect Domain in Website</Link>
+                </Button>
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {[
+                { step: "1", title: "Deploy or Add Website", desc: "Deploy your project in Deployments, or open Website and click Connect Deployment Domain." },
+                { step: "2", title: "Enter Custom Domain", desc: "Type your root domain (example.com) or subdomain (app.example.com) and save." },
+                { step: "3", title: "Add A or CNAME Record", desc: "Copy the A or CNAME record below into Cloudflare, Namecheap Advanced DNS, or your DNS host." },
+                { step: "4", title: "Verify DNS & Free SSL", desc: "Click Connect Domain → Save & Verify DNS on your Website card, then click Issue Free SSL." },
+              ].map((s) => (
+                <div key={s.step} className="rounded-lg border border-border/80 bg-secondary/20 p-3">
+                  <div className="flex items-center gap-2">
+                    <span className="grid size-5 shrink-0 place-items-center rounded-full bg-cyan/15 font-mono text-[11px] font-bold text-cyan">
+                      {s.step}
+                    </span>
+                    <span className="text-xs font-semibold text-foreground">{s.title}</span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">{s.desc}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="min-w-0 flex-1 space-y-1 text-xs">
+                <span className="text-muted-foreground">Preview &amp; test DNS records for your domain</span>
+                <input
+                  className={`${inputCls} font-mono`}
+                  placeholder="example.com or app.example.com"
+                  value={docDomain}
+                  onChange={(e) => setDocDomain(e.target.value)}
+                />
+              </label>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={docCheckingDns || !docDomain.trim()}
+                onClick={async () => {
+                  setDocCheckingDns(true);
+                  try {
+                    const res = await websiteApi.getDnsInfo(docDomain.trim());
+                    setDocDnsInfo(res);
+                    if (res.server_ip) setDocServerIp(res.server_ip);
+                    toast.success(res.dns_record_hint);
+                  } catch (err: any) {
+                    toast.error((err?.detail as any)?.detail || err?.message || "Failed to check DNS");
+                  } finally {
+                    setDocCheckingDns(false);
+                  }
+                }}
+              >
+                {docCheckingDns ? "Checking..." : "Check DNS"}
+              </Button>
+            </div>
+
+            <DomainDnsGuide
+              domain={docDomain}
+              dnsInfo={docDnsInfo}
+              fallbackServerIp={docServerIp}
+              verifying={docCheckingDns}
+              onVerify={async () => {
+                if (!docDomain.trim()) return;
+                setDocCheckingDns(true);
+                try {
+                  const res = await websiteApi.getDnsInfo(docDomain.trim());
+                  setDocDnsInfo(res);
+                  if (res.server_ip) setDocServerIp(res.server_ip);
+                  toast.success(res.dns_record_hint);
+                } catch (err: any) {
+                  toast.error((err?.detail as any)?.detail || err?.message || "Failed to check DNS");
+                } finally {
+                  setDocCheckingDns(false);
+                }
+              }}
+            />
           </section>
         </div>
       )}
@@ -165,14 +321,35 @@ function SubAccountsPage() {
   }
 
   return <>
-    <PageHeader title="Sub Accounts" desc="Multiple users · Resource quotas · Separate user areas" action={<Button disabled={!canAddSubAccount(accounts.length)} onClick={() => { setError(""); setFormPassword(""); setForm({ ...blank }); }}><Plus />Add Sub Account</Button>} />
-    <div className="mb-6 flex flex-wrap items-center gap-3 border-y border-border py-4"><span className="text-sm"><strong className="font-mono text-cyan">{accounts.length} / {PRO_SUB_ACCOUNT_LIMIT}</strong> sub-accounts</span><span className="text-xs text-muted-foreground">Each account manages its allocated resources independently.</span></div>
-    <div className="mb-6 grid grid-cols-2 gap-4 xl:grid-cols-4">{[{ label: "Available accounts", value: PRO_SUB_ACCOUNT_LIMIT - accounts.length }, { label: "Active accounts", value: accounts.filter(a => a.enabled).length }, { label: "Allocated disk", value: `${accounts.reduce((sum, a) => sum + a.disk, 0)} GB` }, { label: "Monthly traffic quota", value: `${accounts.reduce((sum, a) => sum + a.traffic, 0)} GB` }].map(item => <article key={item.label} className="rounded-lg border border-border bg-card p-4"><p className="text-xs text-muted-foreground">{item.label}</p><p className="mt-2 font-mono text-xl font-semibold text-cyan">{item.value}</p></article>)}</div>
+    <PageHeader
+      title="Sub Accounts"
+      desc="Multiple users · Deployment & resource quotas · Separate user areas"
+      action={
+        <div className="flex flex-wrap items-center gap-2">
+          {!isTestMode && (
+            <Button asChild variant="outline" size="sm">
+              <Link to="/settings"><SlidersHorizontal className="h-3.5 w-3.5" /> Default Limits</Link>
+            </Button>
+          )}
+          <Button disabled={!canAddSubAccount(accounts.length, effectiveMaxAccounts)} onClick={() => { setError(""); setFormPassword(""); setForm({ ...blank, deployments: defaultDeployments }); }}><Plus />Add Sub Account</Button>
+        </div>
+      }
+    />
+    <div className="mb-6 flex flex-wrap items-center gap-3 border-y border-border py-4">
+      <span className="text-sm"><strong className="font-mono text-cyan">{accounts.length} / {effectiveMaxAccounts}</strong> sub-accounts</span>
+      <span className="text-xs text-muted-foreground">Default deployment limit: <strong className="font-mono text-foreground">{defaultDeployments}</strong> per account · Each account manages its allocated deployments, websites &amp; databases independently.</span>
+    </div>
+    <div className="mb-6 grid grid-cols-2 gap-4 xl:grid-cols-4">{[{ label: "Available accounts", value: Math.max(0, effectiveMaxAccounts - accounts.length) }, { label: "Active accounts", value: accounts.filter(a => a.enabled).length }, { label: "Deployment quota total", value: accounts.reduce((sum, a) => sum + (a.deployments ?? defaultDeployments), 0) }, { label: "Allocated disk", value: `${accounts.reduce((sum, a) => sum + a.disk, 0)} GB` }].map(item => <article key={item.label} className="rounded-lg border border-border bg-card p-4"><p className="text-xs text-muted-foreground">{item.label}</p><p className="mt-2 font-mono text-xl font-semibold text-cyan">{item.value}</p></article>)}</div>
     <div className="mb-5 flex flex-wrap gap-3"><label className="relative w-full max-w-md"><Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" /><input className={`${inputCls} pl-9`} aria-label="Search sub accounts" placeholder="Search name or email..." value={query} onChange={e => setQuery(e.target.value)} /></label><select className={`${inputCls} w-auto`} aria-label="Sub account status" value={status} onChange={e => setStatus(e.target.value)}>{["All", "Active", "Suspended"].map(s => <option key={s}>{s}</option>)}</select></div>
     <div className="space-y-4">{visible.map(account => <article key={account.id} className="rounded-lg border border-border bg-card p-4 sm:p-5">
-      <div className="flex flex-wrap items-center gap-3"><Users className="h-5 w-5 text-cyan" /><div className="min-w-0 flex-1"><h2 className="break-words text-base font-semibold">{account.name}</h2><p className="break-all text-xs text-muted-foreground">{account.email}</p></div><Pill tone={account.enabled ? "success" : "muted"}>{account.enabled ? "Active" : "Suspended"}</Pill><Switch aria-label={`Enable ${account.name}`} checked={account.enabled} onCheckedChange={async value => { const confirmed = await confirmAction({ title: value ? `Activate Sub-Account "${account.name}"?` : `Suspend Sub-Account "${account.name}"?`, description: value ? `Confirm restoring CrossPanel login and workspace access for ${account.email}.` : `Confirm suspending ${account.email}. They will be unable to sign in or manage allocated resources while suspended.`, target: account.email, category: "Access Control", impact: value ? "The user will immediately regain access to their allocated websites and databases." : "Active access for this sub-account will be blocked until re-enabled by an administrator.", tone: value ? "info" : "warning", confirmLabel: value ? "Yes, Activate" : "Yes, Suspend" }); if (!confirmed) return; if (isTestMode) { setAccounts(current => current.map(a => a.id === account.id ? { ...a, enabled: value } : a)); return; } try { const updated = await subAccountsApi.toggle(account.id); setAccounts(current => current.map(a => a.id === account.id ? updated : a)); toast.success(`Sub-account "${account.name}" ${updated.enabled ? "activated" : "suspended"}.`); } catch (err: any) { toast.error(err?.message || "Failed to update sub-account status."); } }} /></div>
-      <div className="my-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[{ name: "Disk", used: account.usedDisk, quota: account.disk, icon: HardDrive }, { name: "Monthly traffic", used: account.usedTraffic, quota: account.traffic, icon: Globe }].map(metric => <div key={metric.name}><p className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground"><metric.icon className="h-3.5 w-3.5" />{metric.name}</p><p className="font-mono text-sm">{metric.used} / {metric.quota} GB</p><progress className="mt-2 h-1.5 w-full [&::-webkit-progress-bar]:bg-secondary [&::-webkit-progress-value]:bg-cyan [&::-moz-progress-bar]:bg-cyan" value={metric.used} max={metric.quota || 1} aria-label={`${account.name} ${metric.name} usage`} /></div>)}<div><p className="mb-2 text-xs text-muted-foreground">Websites</p><p className="font-mono text-sm">{resolveResources(account).filter(r => r.type === "Website").length} / {account.sites}</p></div><div><p className="mb-2 text-xs text-muted-foreground">Databases</p><p className="font-mono text-sm">{resolveResources(account).filter(r => r.type === "Database").length} / {account.databases}</p></div></div>
-      <div className="flex flex-wrap gap-2 border-t border-border pt-3"><Button size="sm" variant="outline" onClick={() => { setError(""); setFormPassword(""); setForm({ ...account }); }}><Pencil />Edit Quotas</Button><Button size="sm" variant="outline" disabled={!account.enabled} onClick={() => setArea(account)}><LayoutDashboard />{isTestMode ? "User Area Preview" : "User Area"}</Button><Button size="icon" variant="ghost" className="ml-auto text-destructive" aria-label={`Delete ${account.name}`} title="Delete sub-account" onClick={() => setRemoving(account)}><Trash2 /></Button></div>
+      <div className="flex flex-wrap items-center gap-3"><Users className="h-5 w-5 text-cyan" /><div className="min-w-0 flex-1"><h2 className="break-words text-base font-semibold">{account.name}</h2><p className="break-all text-xs text-muted-foreground">{account.email}</p></div><Pill tone={account.enabled ? "success" : "muted"}>{account.enabled ? "Active" : "Suspended"}</Pill><Switch aria-label={`Enable ${account.name}`} checked={account.enabled} onCheckedChange={async value => { const confirmed = await confirmAction({ title: value ? `Activate Sub-Account "${account.name}"?` : `Suspend Sub-Account "${account.name}"?`, description: value ? `Confirm restoring CrossPanel login and workspace access for ${account.email}.` : `Confirm suspending ${account.email}. They will be unable to sign in or manage allocated resources while suspended.`, target: account.email, category: "Access Control", impact: value ? "The user will immediately regain access to their allocated deployments, websites, and databases." : "Active access for this sub-account will be blocked until re-enabled by an administrator.", tone: value ? "info" : "warning", confirmLabel: value ? "Yes, Activate" : "Yes, Suspend" }); if (!confirmed) return; if (isTestMode) { setAccounts(current => current.map(a => a.id === account.id ? { ...a, enabled: value } : a)); return; } try { const updated = await subAccountsApi.toggle(account.id); setAccounts(current => current.map(a => a.id === account.id ? updated : a)); toast.success(`Sub-account "${account.name}" ${updated.enabled ? "activated" : "suspended"}.`); } catch (err: any) { toast.error(err?.message || "Failed to update sub-account status."); } }} /></div>
+      <div className="my-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+        {[{ name: "Disk", used: account.usedDisk, quota: account.disk, icon: HardDrive }, { name: "Monthly traffic", used: account.usedTraffic, quota: account.traffic, icon: Globe }].map(metric => <div key={metric.name}><p className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground"><metric.icon className="h-3.5 w-3.5" />{metric.name}</p><p className="font-mono text-sm">{metric.used} / {metric.quota} GB</p><progress className="mt-2 h-1.5 w-full [&::-webkit-progress-bar]:bg-secondary [&::-webkit-progress-value]:bg-cyan [&::-moz-progress-bar]:bg-cyan" value={metric.used} max={metric.quota || 1} aria-label={`${account.name} ${metric.name} usage`} /></div>)}
+        <div><p className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground"><Rocket className="h-3.5 w-3.5 text-cyan" />Deployments</p><p className="font-mono text-sm">{account.usedDeployments ?? resolveResources(account).filter(r => r.type === "Deployment").length} / {account.deployments ?? defaultDeployments}</p></div>
+        <div><p className="mb-2 text-xs text-muted-foreground">Websites</p><p className="font-mono text-sm">{resolveResources(account).filter(r => r.type === "Website").length} / {account.sites}</p></div>
+        <div><p className="mb-2 text-xs text-muted-foreground">Databases</p><p className="font-mono text-sm">{resolveResources(account).filter(r => r.type === "Database").length} / {account.databases}</p></div>
+      </div>
+      <div className="flex flex-wrap gap-2 border-t border-border pt-3"><Button size="sm" variant="outline" onClick={() => { setError(""); setFormPassword(""); setForm({ ...account, deployments: account.deployments ?? defaultDeployments }); }}><Pencil />Edit Quotas</Button><Button size="sm" variant="outline" disabled={!account.enabled} onClick={() => setArea(account)}><LayoutDashboard />{isTestMode ? "User Area Preview" : "User Area"}</Button><Button size="icon" variant="ghost" className="ml-auto text-destructive" aria-label={`Delete ${account.name}`} title="Delete sub-account" onClick={() => setRemoving(account)}><Trash2 /></Button></div>
     </article>)}</div>
     {!visible.length && <p className="py-12 text-center text-muted-foreground">{loading ? "Loading sub-accounts..." : "No matching sub-accounts."}</p>}
     <Dialog open={form !== undefined} onOpenChange={open => { if (!open) setForm(undefined); }}><DialogContent className="max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>{form?.id ? "Edit Sub Account" : "Add Sub Account"}</DialogTitle><DialogDescription>{isTestMode ? "Demo account and quotas · No real access granted" : "Configure sub-account quotas and allocated resources"}</DialogDescription></DialogHeader>{form && <form className="space-y-4" onSubmit={save}>
@@ -191,11 +368,11 @@ function SubAccountsPage() {
           />
         </label>
       )}
-      <div className="grid grid-cols-2 gap-3">{([{ key: "disk", label: "Disk quota (GB)" }, { key: "traffic", label: "Monthly traffic (GB)" }, { key: "sites", label: "Website quota" }, { key: "databases", label: "Database quota" }] as const).map(field => <label key={field.key} className="space-y-2 text-xs"><span>{field.label}</span><input className={inputCls} type="number" min="0" step="1" required value={form[field.key]} onChange={e => { setError(""); setForm({ ...form, [field.key]: Number(e.target.value) }); }} /></label>)}</div>
-      <fieldset className="space-y-2"><legend className="mb-2 text-sm font-semibold">Allocate Resources</legend>{resourceCatalog.map(resource => <label key={resource.name} className="flex items-start gap-2 text-xs"><input type="checkbox" className="mt-0.5 accent-primary" checked={form.resources.includes(resource.name)} onChange={e => { setError(""); setForm({ ...form, resources: e.target.checked ? [...form.resources, resource.name] : form.resources.filter(name => name !== resource.name) }); }} /><span className="break-all">{resource.name} <span className="text-muted-foreground">· {resource.type}</span></span></label>)}{!resourceCatalog.length && <p className="text-xs text-muted-foreground">No websites or databases created yet.</p>}</fieldset>
+      <div className="grid grid-cols-2 gap-3">{([{ key: "deployments", label: "Deployment quota" }, { key: "sites", label: "Website quota" }, { key: "databases", label: "Database quota" }, { key: "disk", label: "Disk quota (GB)" }, { key: "traffic", label: "Monthly traffic (GB)" }] as const).map(field => <label key={field.key} className="space-y-2 text-xs"><span>{field.label}</span><input className={inputCls} type="number" min="0" step="1" required value={form[field.key]} onChange={e => { setError(""); setForm({ ...form, [field.key]: Number(e.target.value) }); }} /></label>)}</div>
+      <fieldset className="space-y-2"><legend className="mb-2 text-sm font-semibold">Allocate Resources</legend>{resourceCatalog.map(resource => <label key={`${resource.type}:${resource.name}`} className="flex items-start gap-2 text-xs"><input type="checkbox" className="mt-0.5 accent-primary" checked={form.resources.includes(resource.name)} onChange={e => { setError(""); setForm({ ...form, resources: e.target.checked ? [...form.resources, resource.name] : form.resources.filter(name => name !== resource.name) }); }} /><span className="break-all">{resource.name} <span className="text-muted-foreground">· {resource.type}</span></span></label>)}{!resourceCatalog.length && <p className="text-xs text-muted-foreground">No deployments, websites, or databases created yet.</p>}</fieldset>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}<div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" onClick={() => setForm(undefined)}>Cancel</Button><Button type="submit">Save Sub Account</Button></div>
     </form>}</DialogContent></Dialog>
-    <Dialog open={area !== undefined} onOpenChange={open => { if (!open) setArea(undefined); }}><DialogContent className="max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>{area?.name} · User Area</DialogTitle><DialogDescription>{isTestMode ? "Separate user area preview · Not a signed-in session or enforced isolation" : `Sign in at /login using ${area?.email} and their sub-account password`}</DialogDescription></DialogHeader>{area && <><div className="flex flex-wrap gap-2"><Pill tone="muted">{isTestMode ? "Allocated resources only · Demo" : "Allocated resources"}</Pill></div><div className="grid grid-cols-2 gap-3 border-y border-border py-4 text-xs"><span>Disk: {area.usedDisk} / {area.disk} GB</span><span>Traffic: {area.usedTraffic} / {area.traffic} GB</span></div>{resolveResources(area).map(resource => <div key={resource.name} className="flex items-center gap-3 border-b border-border py-3">{resource.type === "Website" ? <Globe className="h-4 w-4 shrink-0 text-cyan" /> : <Database className="h-4 w-4 shrink-0 text-success" />}<div className="min-w-0 flex-1"><p className="break-all text-sm">{resource.name}</p><p className="text-xs text-muted-foreground">{resource.type}</p></div>{isTestMode ? <Button size="sm" variant="outline" onClick={() => toast("Resource management preview", { description: `${resource.name} · API not connected` })}>Manage</Button> : <Button asChild size="sm" variant="outline"><Link to={resource.type === "Website" ? "/website" : "/databases"}>Manage</Link></Button>}</div>)}{!area.resources.length && <p className="text-sm text-muted-foreground">No resources allocated.</p>}</>}</DialogContent></Dialog>
+    <Dialog open={area !== undefined} onOpenChange={open => { if (!open) setArea(undefined); }}><DialogContent className="max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>{area?.name} · User Area</DialogTitle><DialogDescription>{isTestMode ? "Separate user area preview · Not a signed-in session or enforced isolation" : `Sign in at /login using ${area?.email} and their sub-account password`}</DialogDescription></DialogHeader>{area && <><div className="flex flex-wrap gap-2"><Pill tone="muted">{isTestMode ? "Allocated resources only · Demo" : "Allocated resources"}</Pill></div><div className="grid grid-cols-3 gap-3 border-y border-border py-4 text-xs"><span>Deployments: {area.usedDeployments ?? resolveResources(area).filter(r => r.type === "Deployment").length} / {area.deployments ?? defaultDeployments}</span><span>Disk: {area.usedDisk} / {area.disk} GB</span><span>Traffic: {area.usedTraffic} / {area.traffic} GB</span></div>{resolveResources(area).map(resource => <div key={`${resource.type}:${resource.name}`} className="flex items-center gap-3 border-b border-border py-3"><ResourceIcon type={resource.type} /><div className="min-w-0 flex-1"><p className="break-all text-sm">{resource.name}</p><p className="text-xs text-muted-foreground">{resource.type}</p></div>{isTestMode ? <Button size="sm" variant="outline" onClick={() => toast("Resource management preview", { description: `${resource.name} · API not connected` })}>Manage</Button> : <Button asChild size="sm" variant="outline"><Link to={resourceLink(resource.type)}>Manage</Link></Button>}</div>)}{!area.resources.length && <p className="text-sm text-muted-foreground">No resources allocated.</p>}</>}</DialogContent></Dialog>
     <Dialog open={removing !== undefined} onOpenChange={open => { if (!open) setRemoving(undefined); }}><DialogContent><DialogHeader><DialogTitle>Delete Sub Account?</DialogTitle><DialogDescription>{isTestMode ? `Remove ${removing?.name} from the preview only. Real accounts and resources are unchanged.` : `Remove sub-account ${removing?.name}? Allocated websites and databases will remain intact.`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(undefined)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setAccounts(current => current.filter(a => a.id !== removing.id)); setRemoving(undefined); return; } try { await subAccountsApi.remove(removing.id); setAccounts(current => current.filter(a => a.id !== removing.id)); setRemoving(undefined); toast.success("Sub-account removed"); } catch (err: any) { toast.error(err?.message || "Failed to delete sub-account"); } }}>Delete Sub Account</Button></div></DialogContent></Dialog>
   </>;
 }

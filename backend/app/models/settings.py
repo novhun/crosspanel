@@ -372,6 +372,7 @@ class SubAccount(Base):
     traffic = Column(Integer, default=50)
     sites = Column(Integer, default=2)
     databases = Column(Integer, default=2)
+    deployments = Column(Integer, default=2)
     used_disk = Column(Integer, default=0)
     used_traffic = Column(Integer, default=0)
     resources = Column(Text, default="[]")  # JSON list of resource names
@@ -418,6 +419,7 @@ class GitConnection(Base):
     __tablename__ = "git_connections"
 
     id = Column(Integer, primary_key=True, index=True)
+    owner_email = Column(String(150), default="", index=True)
     provider = Column(String(30), nullable=False, default="github")  # github, gitlab
     account_login = Column(String(120), nullable=False, default="")
     display_name = Column(String(150), default="")

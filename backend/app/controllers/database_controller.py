@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import getpass
 import json
 import os
 import re
@@ -212,6 +213,14 @@ class UpdateUserPasswordRequest(BaseModel):
     port: Optional[int] = None
     admin_user: Optional[str] = None
     admin_password: Optional[str] = None
+
+
+class AdminCredentialsSaveRequest(BaseModel):
+    engine: str = "MariaDB"
+    username: str = "root"
+    password: str = ""
+    host: str = "127.0.0.1"
+    port: Optional[int] = None
 
 
 class AdminPasswordRequest(BaseModel):
@@ -692,6 +701,28 @@ def _detect_host_primary_ip() -> str:
         return "127.0.0.1"
 
 
+def _find_mariadb_unix_socket() -> str:
+    for cand in (
+        "/tmp/mysql.sock",
+        "/opt/homebrew/var/mysql/mysql.sock",
+        "/usr/local/var/mysql/mysql.sock",
+        "/var/run/mysqld/mysqld.sock",
+        "/run/mysqld/mysqld.sock",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return ""
+
+
+def _clean_mariadb_stderr(err: str) -> str:
+    lines = [
+        ln for ln in (err or "").splitlines()
+        if "warning: option --ssl-verify-server-cert is disabled" not in ln.lower()
+        and "using a password on the command line interface can be insecure" not in ln.lower()
+    ]
+    return "\n".join(lines).strip()
+
+
 async def _run_mariadb_sql(
     sql: str,
     host: str = "127.0.0.1",
@@ -706,12 +737,16 @@ async def _run_mariadb_sql(
 
     cli = _find_maria_bin(["mariadb", "mysql", "mariadb.exe", "mysql.exe"])
     is_local_host = host in ("127.0.0.1", "localhost", "::1", "")
+    is_unix = os.name != "nt"
     is_linux = get_os_type() == "linux"
+    unix_sock = _find_mariadb_unix_socket() if (is_unix and is_local_host) else ""
 
-    # On Linux (Ubuntu/Debian), native MariaDB/MySQL root@localhost commonly uses unix_socket/auth_socket
-    # which ONLY authenticates over the local Unix socket (without -h127.0.0.1).
-    if cli and is_linux and is_local_host and username == "root" and not password:
+    # On macOS (Homebrew MariaDB) and Linux (Ubuntu/Debian), native MariaDB/MySQL commonly uses
+    # unix_socket/auth_socket authentication which ONLY succeeds over the local Unix socket (without -h127.0.0.1).
+    if cli and is_unix and is_local_host and not password:
         sock_cmd = [cli, f"-u{username}", "--batch", "--raw"]
+        if unix_sock:
+            sock_cmd.append(f"--socket={unix_sock}")
         if database:
             sock_cmd.append(database)
         sock_res = await _exec_subprocess_capture(
@@ -722,8 +757,8 @@ async def _run_mariadb_sql(
             timeout_msg="MariaDB/MySQL Unix socket query timed out.",
         )
         if sock_res["success"]:
-            return {"success": True, "stdout": sock_res["stdout"], "stderr": sock_res["stderr"]}
-        if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+            return {"success": True, "stdout": sock_res["stdout"], "stderr": _clean_mariadb_stderr(sock_res["stderr"])}
+        if is_linux and username == "root" and hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
             sudo_res = await _exec_subprocess_capture(
                 ["sudo", "-n"] + sock_cmd,
                 stdin_bytes=sql.encode("utf-8"),
@@ -732,7 +767,7 @@ async def _run_mariadb_sql(
                 timeout_msg="MariaDB/MySQL sudo Unix socket query timed out.",
             )
             if sudo_res["success"]:
-                return {"success": True, "stdout": sudo_res["stdout"], "stderr": sudo_res["stderr"]}
+                return {"success": True, "stdout": sudo_res["stdout"], "stderr": _clean_mariadb_stderr(sudo_res["stderr"])}
 
     if cli and check_port(host, port, timeout=1.0):
         cmd = [cli, f"-h{host}", f"-P{port}", f"-u{username}", "--batch", "--raw"]
@@ -749,25 +784,30 @@ async def _run_mariadb_sql(
             timeout_msg="MariaDB/MySQL query timed out.",
         )
         if res["success"]:
-            return {"success": True, "stdout": res["stdout"], "stderr": res["stderr"]}
-        # If TCP auth failed for local root on Linux (e.g. auth_socket plugin ignores TCP password), try Unix socket
-        if is_linux and is_local_host and username == "root":
+            return {"success": True, "stdout": res["stdout"], "stderr": _clean_mariadb_stderr(res["stderr"])}
+        # If TCP auth failed on local Unix host (e.g. auth_socket ignores TCP password), try Unix socket
+        if is_unix and is_local_host:
             sock_cmd = [cli, f"-u{username}", "--batch", "--raw"]
+            if unix_sock:
+                sock_cmd.append(f"--socket={unix_sock}")
             if database:
                 sock_cmd.append(database)
+            sock_env = dict(os.environ)
+            if password:
+                sock_env["MYSQL_PWD"] = password
             sock_res = await _exec_subprocess_capture(
                 sock_cmd,
                 stdin_bytes=sql.encode("utf-8"),
-                env=dict(os.environ),
+                env=sock_env,
                 timeout=12.0,
                 timeout_msg="MariaDB/MySQL Unix socket query timed out.",
             )
             if sock_res["success"]:
-                return {"success": True, "stdout": sock_res["stdout"], "stderr": sock_res["stderr"]}
+                return {"success": True, "stdout": sock_res["stdout"], "stderr": _clean_mariadb_stderr(sock_res["stderr"])}
         return {
             "success": res["success"],
             "stdout": res["stdout"],
-            "stderr": res["stderr"],
+            "stderr": _clean_mariadb_stderr(res["stderr"]) or res["stderr"],
         }
 
     if container:
@@ -1629,37 +1669,64 @@ async def _run_mariadb_admin_sql(
     admin_user: str = "root",
     admin_password: str = "",
 ) -> Dict[str, Any]:
-    """Run administrative MariaDB/MySQL SQL automatically trying explicit, saved, Unix socket/empty, and default passwords."""
+    """Run administrative MariaDB/MySQL SQL trying explicit, saved, Homebrew/Linux Unix-socket OS user, and default creds."""
     user = admin_user or "root"
-    candidates: List[str] = []
+    attempts: List[tuple] = []
+
+    def _add(u: str, p: str) -> None:
+        pair = (u, p)
+        if u and pair not in attempts:
+            attempts.append(pair)
+
     if admin_password:
-        candidates.append(admin_password)
-    saved_pw = _get_saved_admin_password("mariadb")
-    if saved_pw and saved_pw not in candidates:
-        candidates.append(saved_pw)
-    if "" not in candidates:
-        candidates.append("")
+        _add(user, admin_password)
+
+    saved_entry = _load_db_admin_creds().get("mariadb") or {}
+    saved_user = str(saved_entry.get("username") or "").strip() or user
+    saved_pw = str(saved_entry.get("password") or "")
+    if saved_pw:
+        _add(saved_user, saved_pw)
+        if saved_user != user:
+            _add(user, saved_pw)
+
+    # Local passwordless / Unix socket auth (Linux root@localhost & macOS Homebrew <os_user>@localhost)
+    _add(user, "")
+    if host in ("127.0.0.1", "localhost", "::1", ""):
+        try:
+            os_user = (getpass.getuser() or os.environ.get("USER") or "").strip()
+        except Exception:
+            os_user = (os.environ.get("USER") or "").strip()
+        if os_user and os_user != user:
+            _add(os_user, "")
+
     if db is not None:
         try:
             q = await db.execute(select(ManagedDatabase).where(ManagedDatabase.user == user))
             for row in q.scalars().all():
-                if row.db_password and row.db_password not in candidates:
-                    candidates.append(row.db_password)
+                if row.db_password:
+                    _add(user, row.db_password)
         except Exception:
             pass
-    if "crosspanel" not in candidates:
-        candidates.append("crosspanel")
+
+    _add(user, "crosspanel")
 
     last_res: Dict[str, Any] = {"success": False, "stdout": "", "stderr": ""}
-    for pw in candidates:
-        res = await _run_mariadb_sql(sql, host=host, port=port, username=user, password=pw)
+    for cand_user, cand_pw in attempts:
+        res = await _run_mariadb_sql(sql, host=host, port=port, username=cand_user, password=cand_pw)
         if res["success"]:
             return res
         last_res = res
         err_low = (res.get("stderr") or "").lower()
-        if "access denied" not in err_low and "using password" not in err_low:
+        if "access denied" not in err_low and "using password" not in err_low and "socket" not in err_low:
             break
-    return last_res
+
+    clean_err = _clean_mariadb_stderr(last_res.get("stderr") or "")
+    if "access denied" in clean_err.lower():
+        clean_err = (
+            f"{clean_err} — Tip: If MariaDB root has a custom password, sign in once as 'root' via Login / SQL Console "
+            f"(or set it in Engines → MariaDB) so CrossPanel saves your admin credentials."
+        )
+    return {"success": False, "stdout": last_res.get("stdout", ""), "stderr": clean_err or last_res.get("stderr", "")}
 
 
 async def _run_postgres_admin_sql(
@@ -1704,12 +1771,110 @@ async def _run_postgres_admin_sql(
     return last_res
 
 
+def _is_sub_account_user(user: Optional[User]) -> bool:
+    return bool(user is not None and (getattr(user, "role", "") or "").lower() == "subaccount")
+
+
+def _parse_sub_resources(sub: Optional[SubAccount]) -> List[str]:
+    if not sub:
+        return []
+    try:
+        items = json.loads(sub.resources or "[]")
+        return [str(x) for x in items if str(x).strip()] if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+async def _get_sub_account_profile(db: AsyncSession, user: User) -> SubAccount:
+    acc = (
+        await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    ).scalar_one_or_none()
+    if not acc:
+        raise HTTPException(status_code=403, detail="Sub-account profile not found for this user.")
+    if not acc.enabled:
+        raise HTTPException(status_code=403, detail="This sub-account is currently suspended.")
+    return acc
+
+
+async def _check_sub_database_quota(db: AsyncSession, user: User, db_name: str) -> Optional[SubAccount]:
+    if not _is_sub_account_user(user):
+        return None
+    sub = await _get_sub_account_profile(db, user)
+    allowed = set(_parse_sub_resources(sub))
+    existing = (await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == db_name))).scalar_one_or_none()
+    if existing:
+        if existing.name not in allowed:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Database '{db_name}' is already owned by another account. Choose a different name.",
+            )
+        return sub
+    all_dbs = (await db.execute(select(ManagedDatabase))).scalars().all()
+    used = sum(1 for d in all_dbs if d.name in allowed)
+    limit = max(0, int(sub.databases if sub.databases is not None else 2))
+    if used >= limit:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Database quota limit reached ({used} / {limit}). Contact your administrator to increase your database quota.",
+        )
+    return sub
+
+
+async def _register_sub_database(db: AsyncSession, sub: Optional[SubAccount], db_name: str) -> None:
+    if sub is None or not db_name:
+        return
+    resources = _parse_sub_resources(sub)
+    if db_name not in resources:
+        resources.append(db_name)
+        sub.resources = json.dumps(resources)
+        await db.commit()
+
+
+async def _unregister_sub_database(db: AsyncSession, user: User, db_name: str) -> None:
+    if not _is_sub_account_user(user):
+        return
+    sub = (
+        await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    ).scalar_one_or_none()
+    if not sub:
+        return
+    resources = _parse_sub_resources(sub)
+    next_res = [r for r in resources if r != db_name]
+    if len(next_res) != len(resources):
+        sub.resources = json.dumps(next_res)
+        await db.commit()
+
+
+async def _ensure_sub_database_access(db: AsyncSession, user: User, db_name: str) -> None:
+    if not _is_sub_account_user(user):
+        return
+    sub = await _get_sub_account_profile(db, user)
+    allowed = set(_parse_sub_resources(sub))
+    if db_name not in allowed:
+        raise HTTPException(status_code=403, detail=f"You do not have access to database '{db_name}'.")
+
+
 @router.post("/create")
-async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+async def create_database(
+    req: CreateDatabaseRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    role_low = (current_user.role or "").lower()
+    if role_low not in ("superadmin", "administrator", "admin", "operator", "developer", "subaccount"):
+        raise HTTPException(status_code=403, detail="Insufficient permissions to create databases.")
+
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.name):
         raise HTTPException(status_code=400, detail="Invalid database name format (letters, numbers, underscores only).")
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", req.user):
         raise HTTPException(status_code=400, detail="Invalid database username format (letters, numbers, underscores only).")
+
+    sub_owner = await _check_sub_database_quota(db, current_user, req.name)
+    if sub_owner is not None and req.user.lower() in ("root", "postgres", "mariadb.sys"):
+        raise HTTPException(
+            status_code=400,
+            detail="Sub-accounts must specify a dedicated database username (cannot use 'root' or 'postgres').",
+        )
 
     engine_low = req.engine.lower()
     host = req.host or "127.0.0.1"
@@ -1745,7 +1910,15 @@ async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(req
             admin_password=req.admin_password or "",
         )
         if not res["success"]:
-            raise HTTPException(status_code=400, detail=f"MariaDB/MySQL error: {res['stderr'] or 'Unable to connect to MariaDB. Make sure MariaDB is installed and running.'}")
+            err_txt = res.get("stderr") or "Unable to connect to MariaDB. Make sure MariaDB is installed and running."
+            if sub_owner is not None and "access denied" in err_txt.lower():
+                raise HTTPException(
+                    status_code=400,
+                    detail="MariaDB server root credentials have not been connected by the administrator yet. Ask your administrator to save the MariaDB root password once in Databases (or select SQLite).",
+                )
+            raise HTTPException(status_code=400, detail=f"MariaDB/MySQL error: {err_txt}")
+        if sub_owner is None and req.admin_password:
+            _save_db_admin_cred("mariadb", req.admin_user or "root", req.admin_password)
     elif "postgres" in engine_low:
         stmts = []
         if req.user != "postgres":
@@ -1755,11 +1928,19 @@ async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(req
                 stmts.append(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{req.user}') THEN CREATE USER \"{req.user}\"; END IF; END $$;")
         res_u = await _run_postgres_admin_sql("\n".join(stmts) if stmts else "SELECT 1;", db=db, host=host, port=port, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
         if not res_u["success"]:
-            raise HTTPException(status_code=400, detail=f"PostgreSQL error: {res_u['stderr'] or 'Unable to connect to PostgreSQL server.'}")
+            err_txt = res_u.get("stderr") or "Unable to connect to PostgreSQL server."
+            if sub_owner is not None and ("password" in err_txt.lower() or "authentication" in err_txt.lower()):
+                raise HTTPException(
+                    status_code=400,
+                    detail="PostgreSQL server admin credentials have not been connected by the administrator yet. Ask your administrator to save the PostgreSQL admin password once in Databases (or select SQLite).",
+                )
+            raise HTTPException(status_code=400, detail=f"PostgreSQL error: {err_txt}")
         owner_clause = f' OWNER "{req.user}"' if req.user != "postgres" else ""
         res_db = await _run_postgres_admin_sql(f'CREATE DATABASE "{req.name}"{owner_clause};', db=db, host=host, port=port, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
         if not res_db["success"] and "already exists" not in res_db["stderr"].lower():
             raise HTTPException(status_code=400, detail=f"PostgreSQL CREATE DATABASE failed: {res_db['stderr']}")
+        if sub_owner is None and req.admin_password:
+            _save_db_admin_cred("postgresql", req.admin_user or "postgres", req.admin_password)
     elif "mongo" in engine_low:
         d_mo = await DockerService.get_service_container_info("mongodb")
         mongosh = PackageManagerService.find_binary(["mongosh", "mongo"])
@@ -1802,6 +1983,7 @@ async def create_database(req: CreateDatabaseRequest, _admin: User = Depends(req
         db.add(new_db)
     await db.commit()
     await db.refresh(new_db)
+    await _register_sub_database(db, sub_owner, new_db.name)
     return {
         "success": True,
         "message": f"Database '{req.name}' & user '{req.user}' created on {req.engine}.",
@@ -2083,6 +2265,31 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
     return {"success": True, "message": f"Password updated for '{req.username}' ({req.engine})."}
 
 
+@router.post("/admin-credentials")
+async def save_database_admin_credentials(
+    req: AdminCredentialsSaveRequest,
+    _admin: User = Depends(require_admin),
+):
+    """Verify and save existing host database superuser credentials (without changing them) so CrossPanel & sub-accounts can provision DBs."""
+    low = (req.engine or "MariaDB").lower()
+    host = req.host or "127.0.0.1"
+    if "maria" in low or "mysql" in low:
+        user = req.username or "root"
+        res = await _run_mariadb_sql("SELECT 1;", host=host, port=req.port or 3306, username=user, password=req.password or "")
+        if not res["success"]:
+            raise HTTPException(status_code=401, detail=res.get("stderr") or "MariaDB/MySQL admin authentication failed.")
+        _save_db_admin_cred("mariadb", user, req.password or "")
+        return {"success": True, "message": f"Verified and saved {req.engine} admin credentials for '{user}'."}
+    if "postgres" in low:
+        user = req.username or "postgres"
+        res = await _run_postgres_sql("SELECT 1;", host=host, port=req.port or 5432, username=user, password=req.password or "")
+        if not res["success"]:
+            raise HTTPException(status_code=401, detail=res.get("stderr") or "PostgreSQL admin authentication failed.")
+        _save_db_admin_cred("postgresql", user, req.password or "")
+        return {"success": True, "message": f"Verified and saved PostgreSQL admin credentials for '{user}'."}
+    raise HTTPException(status_code=400, detail=f"Saving admin credentials is not required for {req.engine}.")
+
+
 @router.post("/admin-password")
 async def change_database_admin_password(
     req: AdminPasswordRequest,
@@ -2148,6 +2355,8 @@ async def login_database_session(req: DbLoginRequest):
         res = await _run_mariadb_sql("SELECT VERSION();\nSHOW DATABASES;", host=req.host, port=port, username=req.username, password=req.password, database=req.database or "")
         if not res["success"]:
             raise HTTPException(status_code=401, detail=res["stderr"] or "Authentication failed.")
+        if req.host in ("127.0.0.1", "localhost", "::1", "") and req.username.lower() == "root" and req.password:
+            _save_db_admin_cred("mariadb", req.username, req.password)
         lines = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip()]
         version = lines[1] if len(lines) > 1 and not lines[1].startswith("Database") else "MariaDB/MySQL"
         db_list = [ln for ln in lines if ln not in ("VERSION()", "Database", version)]
@@ -2158,6 +2367,8 @@ async def login_database_session(req: DbLoginRequest):
         res = await _run_postgres_sql("SELECT datname FROM pg_database WHERE datistemplate = false;", host=req.host, port=port, username=req.username, password=req.password, database=req.database or "postgres", tuples_only=True)
         if not res["success"]:
             raise HTTPException(status_code=401, detail=res["stderr"] or "PostgreSQL authentication failed.")
+        if req.host in ("127.0.0.1", "localhost", "::1", "") and req.username.lower() == "postgres" and req.password:
+            _save_db_admin_cred("postgresql", req.username, req.password)
         db_list = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip() and not ln.strip().startswith("(")]
         return {"success": True, "databases": db_list, "version": "PostgreSQL", "message": f"Authenticated as '{req.username}' on PostgreSQL."}
 
@@ -2210,7 +2421,16 @@ async def execute_database_query(req: DbQueryRequest):
 
 
 @router.delete("/{db_name}")
-async def delete_database(db_name: str, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+async def delete_database(
+    db_name: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    role_low = (current_user.role or "").lower()
+    if role_low not in ("superadmin", "administrator", "admin", "operator", "developer", "subaccount"):
+        raise HTTPException(status_code=403, detail="Insufficient permissions to delete databases.")
+    await _ensure_sub_database_access(db, current_user, db_name)
+
     result = await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == db_name))
     target = result.scalar_one_or_none()
     if target:
@@ -2221,18 +2441,20 @@ async def delete_database(db_name: str, _admin: User = Depends(require_admin), d
                 os.remove(db_file)
         elif "maria" in eng or "mysql" in eng:
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", target.name):
-                await _run_mariadb_sql(f"DROP DATABASE IF EXISTS `{target.name}`;")
+                await _run_mariadb_admin_sql(f"DROP DATABASE IF EXISTS `{target.name}`;", db=db)
         elif "postgres" in eng:
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", target.name):
-                await _run_postgres_sql(f'DROP DATABASE IF EXISTS "{target.name}";')
+                await _run_postgres_admin_sql(f'DROP DATABASE IF EXISTS "{target.name}";', db=db)
         await db.delete(target)
         await db.commit()
+        await _unregister_sub_database(db, current_user, db_name)
         return {"success": True, "message": f"Database '{db_name}' deleted."}
 
     # Also handle live unmanaged DB deletion (SQLite file or engine DB)
     sqlite_file = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs", f"{db_name}.db")
     if os.path.exists(sqlite_file):
         os.remove(sqlite_file)
+        await _unregister_sub_database(db, current_user, db_name)
         return {"success": True, "message": f"SQLite database '{db_name}' deleted."}
 
     raise HTTPException(status_code=404, detail="Database not found")
@@ -2256,8 +2478,10 @@ async def create_database_backup(
     db_name: str,
     storage_connection_id: Optional[int] = Query(None),
     remote_path: str = Query(""),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    await _ensure_sub_database_access(db, current_user, db_name)
     from pathlib import Path
     from app.models.settings import CloudConnection
     from app.services.cloud_storage_service import CloudStorageService, is_storage_provider
@@ -2336,11 +2560,20 @@ async def create_database_backup(
 
 
 @router.get("/backups")
-async def list_backups(db: AsyncSession = Depends(get_db)):
+async def list_backups(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    allowed_dbs: Optional[set] = None
+    if _is_sub_account_user(current_user):
+        sub = await _get_sub_account_profile(db, current_user)
+        allowed_dbs = set(_parse_sub_resources(sub))
     result = await db.execute(select(DatabaseBackup).order_by(DatabaseBackup.created_at.desc()))
     rows = result.scalars().all()
     out = []
     for r in rows:
+        if allowed_dbs is not None and r.database_name not in allowed_dbs:
+            continue
         fpath = r.file_path or ""
         backup_path = os.path.join(settings.PROJECTS_DIR, "backups", os.path.basename(r.filename or ""))
         if not (os.path.isfile(fpath) or os.path.isfile(backup_path)):
@@ -2361,8 +2594,17 @@ async def list_backups(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/backups/{filename}/download")
-async def download_backup(filename: str, db: AsyncSession = Depends(get_db)):
+async def download_backup(
+    filename: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     safe_name = os.path.basename(filename)
+    if _is_sub_account_user(current_user):
+        rec = (await db.execute(select(DatabaseBackup).where(DatabaseBackup.filename == safe_name))).scalar_one_or_none()
+        if not rec:
+            raise HTTPException(status_code=404, detail="Backup file not found")
+        await _ensure_sub_database_access(db, current_user, rec.database_name)
     filepath = os.path.join(settings.PROJECTS_DIR, "backups", safe_name)
     if not os.path.isfile(filepath):
         raise HTTPException(status_code=404, detail="Backup file not found")
@@ -2487,6 +2729,8 @@ def _ensure_phpmyadmin_signon(tool_dir: str):
             "$cfg['Servers'][$i]['SignonSession'] = 'SignonSession';\n"
             "$cfg['Servers'][$i]['SignonURL'] = '/crosspanel_signon.php';\n"
             "$cfg['Servers'][$i]['host'] = '127.0.0.1';\n"
+            "$cfg['Servers'][$i]['port'] = '3306';\n"
+            "$cfg['Servers'][$i]['connect_type'] = 'tcp';\n"
             "$cfg['Servers'][$i]['AllowNoPassword'] = true;\n"
             "$cfg['AllowArbitraryServer'] = true;\n"
         )
@@ -2599,7 +2843,42 @@ async def auto_login_database_panel(
     if host == "localhost":
         host = "127.0.0.1"
     username = req.username or site_creds.get("username") or (db_row.user if db_row else ("postgres" if "postgres" in engine_raw else "root"))
-    resolved_password = req.password if req.password is not None else (site_creds.get("password") if "password" in site_creds else (db_row.db_password if db_row else ""))
+    resolved_password = ""
+    if req.password is not None and req.password != "":
+        resolved_password = req.password
+    elif site_creds.get("password"):
+        resolved_password = str(site_creds["password"])
+    elif db_row and db_row.db_password and (not req.username or req.username == db_row.user):
+        resolved_password = str(db_row.db_password)
+
+    # For staff/admin users (never sub-accounts), fall back to saved host engine admin credentials
+    # (from Login / SQL Console, Save Admin Credentials, or Create DB) when password is not otherwise set.
+    if not resolved_password and not _is_sub_account_user(current_user):
+        cred_key = "postgresql" if "postgres" in engine_raw else ("mariadb" if ("maria" in engine_raw or "mysql" in engine_raw) else "")
+        if cred_key:
+            saved_entry = _load_db_admin_creds().get(cred_key) or {}
+            saved_user = str(saved_entry.get("username") or "").strip()
+            saved_pw = str(saved_entry.get("password") or "")
+            if saved_pw and (
+                username.lower() in ("root", "postgres", "")
+                or (saved_user and username.lower() == saved_user.lower())
+            ):
+                if saved_user and username.lower() in ("root", "postgres", ""):
+                    username = saved_user
+                resolved_password = saved_pw
+
+    # Also check any ManagedDatabase row matching this exact username (for non-root users)
+    if not resolved_password and username and username.lower() not in ("root", "postgres"):
+        u_row = (
+            await db.execute(
+                select(ManagedDatabase)
+                .where(ManagedDatabase.user == username, ManagedDatabase.db_password != "")
+                .order_by(ManagedDatabase.created_at.desc())
+            )
+        ).scalars().first()
+        if u_row and u_row.db_password:
+            resolved_password = str(u_row.db_password)
+
     resolved_port = req.port or site_creds.get("port") or (db_row.port if db_row and db_row.port else None) or (5432 if "postgres" in engine_raw else 3306)
 
     if "mongo" in engine_raw:

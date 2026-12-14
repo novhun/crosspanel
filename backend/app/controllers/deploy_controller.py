@@ -22,8 +22,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
 from app.core.config import settings
+from app.controllers.auth_controller import get_current_user, require_staff
 from app.db.database import AsyncSessionLocal, get_db
-from app.models.settings import CloudConnection, DeployedApp, DeploymentRecord, GitConnection, Website
+from app.models.settings import CloudConnection, DeployedApp, DeploymentRecord, GitConnection, SubAccount, SystemSetting, Website
 from app.models.user import User
 from app.services.auth_service import AuthService
 from app.services.docker_service import DockerService
@@ -2293,20 +2294,158 @@ async def _resolve_git_connection(
     db: AsyncSession,
     git_connection_id: Optional[int],
     repo_url: Optional[str],
+    owner_email: Optional[str] = None,
 ) -> Optional[GitConnection]:
+    clean_owner = (owner_email or "").strip().lower() if owner_email is not None else None
     if git_connection_id:
         conn = await db.get(GitConnection, git_connection_id)
         if conn:
+            if clean_owner is not None and (conn.owner_email or "").strip().lower() != clean_owner:
+                raise HTTPException(status_code=403, detail="You do not have access to this Git connection.")
             return conn
     clean_url = (repo_url or "").strip().lower()
     if clean_url and "://" in clean_url:
         target_host = urlparse(clean_url).netloc.lower()
-        conns = (await db.execute(select(GitConnection).where(GitConnection.status == "connected"))).scalars().all()
+        q = select(GitConnection).where(GitConnection.status == "connected")
+        if clean_owner is not None:
+            q = q.where(GitConnection.owner_email == clean_owner)
+        conns = (await db.execute(q)).scalars().all()
         for c in conns:
             c_host = urlparse(c.base_url or "").netloc.lower()
             if (c.provider == "github" and target_host == "github.com") or (c.provider == "gitlab" and (target_host in c_host or target_host == "gitlab.com")):
                 return c
     return None
+
+
+def _is_sub_account_user(user: Optional[User]) -> bool:
+    return bool(user is not None and (getattr(user, "role", "") or "").lower() == "subaccount")
+
+
+def _parse_sub_resources(sub: Optional[SubAccount]) -> List[str]:
+    if not sub:
+        return []
+    try:
+        items = json.loads(sub.resources or "[]")
+        return [str(x) for x in items if str(x).strip()] if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+def _is_deployment_project_row(app: DeployedApp) -> bool:
+    tpl = (app.template_name or "").lower()
+    if tpl in ("git-repo", "zip-upload", "custom", "custom-compose"):
+        return True
+    if app.source_url and ("://" in app.source_url or app.source_url.startswith("zip:")):
+        return True
+    return False
+
+
+async def _get_sub_account_profile(db: AsyncSession, user: User) -> SubAccount:
+    acc = (
+        await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    ).scalar_one_or_none()
+    if not acc:
+        raise HTTPException(status_code=403, detail="Sub-account profile not found for this user.")
+    if not acc.enabled:
+        raise HTTPException(status_code=403, detail="This sub-account is currently suspended.")
+    return acc
+
+
+async def _get_sub_deployment_limit(db: AsyncSession, sub: SubAccount) -> int:
+    if sub.deployments is not None:
+        return max(0, int(sub.deployments))
+    s_row = (
+        await db.execute(select(SystemSetting).where(SystemSetting.key == "sub_account_default_deployments"))
+    ).scalar_one_or_none()
+    try:
+        return max(0, int(s_row.value)) if s_row and s_row.value is not None else 2
+    except (TypeError, ValueError):
+        return 2
+
+
+async def _count_sub_deployments(db: AsyncSession, sub: SubAccount) -> int:
+    allowed = set(_parse_sub_resources(sub))
+    if not allowed:
+        return 0
+    apps = (await db.execute(select(DeployedApp))).scalars().all()
+    return sum(1 for a in apps if _is_deployment_project_row(a) and a.name in allowed)
+
+
+async def _ensure_deploy_app_access(db: AsyncSession, user: Optional[User], app_row: DeployedApp) -> None:
+    if not _is_sub_account_user(user):
+        return
+    assert user is not None
+    sub = await _get_sub_account_profile(db, user)
+    allowed = set(_parse_sub_resources(sub))
+    dom = (app_row.domain or "").strip().lower()
+    allowed_lower = {r.lower() for r in allowed}
+    if app_row.name not in allowed and (not dom or dom not in allowed_lower):
+        raise HTTPException(status_code=403, detail="You do not have access to this deployment project.")
+
+
+def _ensure_git_conn_access(user: Optional[User], conn: GitConnection) -> None:
+    if not _is_sub_account_user(user):
+        return
+    assert user is not None
+    if (conn.owner_email or "").strip().lower() != user.email.lower():
+        raise HTTPException(status_code=403, detail="You do not have access to this Git connection.")
+
+
+async def _check_sub_deployment_quota(db: AsyncSession, user: Optional[User], clean_name: str) -> Optional[SubAccount]:
+    if not _is_sub_account_user(user):
+        return None
+    assert user is not None
+    sub = await _get_sub_account_profile(db, user)
+    allowed = set(_parse_sub_resources(sub))
+    existing = (await db.execute(select(DeployedApp).where(DeployedApp.name == clean_name))).scalar_one_or_none()
+    if existing:
+        if existing.name not in allowed:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Project name '{clean_name}' is already owned by another account. Choose a different name.",
+            )
+        return sub
+    limit = await _get_sub_deployment_limit(db, sub)
+    used = await _count_sub_deployments(db, sub)
+    if used >= limit:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Deployment quota limit reached ({used} / {limit}). Contact your administrator to increase your deployment limit.",
+        )
+    return sub
+
+
+async def _register_sub_deployment(db: AsyncSession, sub: Optional[SubAccount], app_row: DeployedApp) -> None:
+    if sub is None:
+        return
+    resources = _parse_sub_resources(sub)
+    changed = False
+    if app_row.name and app_row.name not in resources:
+        resources.append(app_row.name)
+        changed = True
+    dom = (app_row.domain or "").strip()
+    if dom and dom not in resources:
+        resources.append(dom)
+        changed = True
+    if changed:
+        sub.resources = json.dumps(resources)
+        await db.commit()
+
+
+async def _unregister_sub_deployment(db: AsyncSession, user: Optional[User], deleted_name: str, deleted_domain: str) -> None:
+    if not _is_sub_account_user(user):
+        return
+    assert user is not None
+    sub = (
+        await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    ).scalar_one_or_none()
+    if not sub:
+        return
+    resources = _parse_sub_resources(sub)
+    next_res = [r for r in resources if r != deleted_name and (not deleted_domain or r.lower() != deleted_domain.lower())]
+    if len(next_res) != len(resources):
+        sub.resources = json.dumps(next_res)
+        await db.commit()
 
 
 async def _sync_website_entry(
@@ -3708,7 +3847,7 @@ async def _install_native_app(
 
 
 @router.get("/templates")
-async def get_templates():
+async def get_templates(_staff: User = Depends(require_staff)):
     return [
         {
             "name": key,
@@ -4089,7 +4228,7 @@ async def list_deploy_runtimes(installed_only: bool = Query(True)):
 
 
 @router.get("/catalog")
-async def get_catalog_status(db: AsyncSession = Depends(get_db)):
+async def get_catalog_status(_staff: User = Depends(require_staff), db: AsyncSession = Depends(get_db)):
     import asyncio
     docker_available = await DockerService.is_docker_running()
     containers = await DockerService.list_containers() if docker_available else []
@@ -4110,9 +4249,23 @@ async def get_catalog_status(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/apps")
-async def list_deployed_apps(db: AsyncSession = Depends(get_db)):
+async def list_deployed_apps(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     result = await db.execute(select(DeployedApp).order_by(DeployedApp.created_at.desc()))
     apps = result.scalars().all()
+    if _is_sub_account_user(current_user):
+        sub = (
+            await db.execute(select(SubAccount).where(SubAccount.email == current_user.email.lower()))
+        ).scalar_one_or_none()
+        allowed = set(_parse_sub_resources(sub))
+        allowed_lower = {r.lower() for r in allowed}
+        apps = [
+            a for a in apps
+            if _is_deployment_project_row(a)
+            and (a.name in allowed or ((a.domain or "").strip().lower() in allowed_lower))
+        ]
     websites = (await db.execute(select(Website))).scalars().all()
     website_by_app: Dict[str, Website] = {w.source_app: w for w in websites if w.source_app}
     website_by_dom: Dict[str, Website] = {w.domain.lower(): w for w in websites if w.domain}
@@ -4125,9 +4278,29 @@ async def list_deployed_apps(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/history")
-async def list_deployment_history(app_id: Optional[int] = None, limit: int = 50, db: AsyncSession = Depends(get_db)):
+async def list_deployment_history(
+    app_id: Optional[int] = None,
+    limit: int = 50,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     q = select(DeploymentRecord)
-    if app_id is not None:
+    if _is_sub_account_user(current_user):
+        sub = (
+            await db.execute(select(SubAccount).where(SubAccount.email == current_user.email.lower()))
+        ).scalar_one_or_none()
+        allowed = set(_parse_sub_resources(sub))
+        all_apps = (await db.execute(select(DeployedApp))).scalars().all()
+        allowed_ids = [a.id for a in all_apps if a.name in allowed]
+        if not allowed_ids:
+            return []
+        if app_id is not None:
+            if app_id not in allowed_ids:
+                raise HTTPException(status_code=403, detail="You do not have access to this deployment history.")
+            q = q.where(DeploymentRecord.app_id == app_id)
+        else:
+            q = q.where(DeploymentRecord.app_id.in_(allowed_ids))
+    elif app_id is not None:
         q = q.where(DeploymentRecord.app_id == app_id)
     q = q.order_by(DeploymentRecord.id.desc()).limit(min(limit, 200))
     rows = (await db.execute(q)).scalars().all()
@@ -4135,10 +4308,15 @@ async def list_deployment_history(app_id: Optional[int] = None, limit: int = 50,
 
 
 @router.get("/apps/{app_id}")
-async def get_deployed_app(app_id: int, db: AsyncSession = Depends(get_db)):
+async def get_deployed_app(
+    app_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="Deployment project not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
     is_docker = await DockerService.is_docker_running()
     hist_rows = (
         await db.execute(
@@ -4153,7 +4331,11 @@ async def get_deployed_app(app_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/install")
-async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Depends(get_db)):
+async def install_catalog_app(
+    req: CatalogInstallRequest,
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
     spec = _resolve_spec(req.app_name)
     mode = req.mode.lower()
     if mode not in ("native", "docker"):
@@ -4366,7 +4548,10 @@ async def install_catalog_app(req: CatalogInstallRequest, db: AsyncSession = Dep
 
 
 @router.post("/programs/default-version")
-async def set_program_default_version(req: SetDefaultVersionRequest):
+async def set_program_default_version(
+    req: SetDefaultVersionRequest,
+    _staff: User = Depends(require_staff),
+):
     spec = _resolve_spec(req.app_name)
     if spec.get("native_kind") != "os_package" or not spec.get("pkg_key"):
         raise HTTPException(status_code=400, detail=f"{spec['name']} does not use a native multi-version runtime.")
@@ -4377,7 +4562,11 @@ async def set_program_default_version(req: SetDefaultVersionRequest):
 
 
 @router.post("/uninstall")
-async def uninstall_catalog_app(req: CatalogUninstallRequest, db: AsyncSession = Depends(get_db)):
+async def uninstall_catalog_app(
+    req: CatalogUninstallRequest,
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
     spec = _resolve_spec(req.app_name)
     slug = spec["slug"]
     mode = (req.mode or "native").lower()
@@ -4451,7 +4640,11 @@ async def uninstall_catalog_app(req: CatalogUninstallRequest, db: AsyncSession =
 
 
 @router.post("/one-click")
-async def deploy_one_click(req: OneClickDeployRequest, db: AsyncSession = Depends(get_db)):
+async def deploy_one_click(
+    req: OneClickDeployRequest,
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
     clean_name = _sanitize_project_name(req.name)
     spec = _resolve_spec(req.template_name)
     mode = req.mode.lower()
@@ -4538,7 +4731,11 @@ def _extract_zip_bytes_to_dir(raw_bytes: bytes, app_dir: str) -> None:
 
 
 @router.post("/custom-compose")
-async def deploy_custom_compose(req: CustomComposeRequest, db: AsyncSession = Depends(get_db)):
+async def deploy_custom_compose(
+    req: CustomComposeRequest,
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
     clean_name = _sanitize_project_name(req.name)
     if not (req.compose_yaml or "").strip():
         raise HTTPException(status_code=400, detail="Compose YAML configuration cannot be empty.")
@@ -4711,8 +4908,13 @@ def _spawn_background_build(
 
 
 @router.post("/git")
-async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_db)):
+async def deploy_from_git(
+    req: GitDeployRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     clean_name = _sanitize_project_name(req.name)
+    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name)
     mode = (req.mode or "native").lower()
     runtime = _infer_runtime("git-repo", mode, req.runtime)
     method = (req.deploy_method or "Git push").strip() or "Git push"
@@ -4721,7 +4923,8 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
     task_id = TaskQueueManager.create_task(f"Deploy {clean_name} ({method})", category="deploy")
     TaskQueueManager.append_log(task_id, f"Deploying '{clean_name}' via {method} ({runtime}, mode={mode})...")
 
-    git_conn = await _resolve_git_connection(db, req.git_connection_id, req.repo_url)
+    git_owner_email = current_user.email.lower() if _is_sub_account_user(current_user) else None
+    git_conn = await _resolve_git_connection(db, req.git_connection_id, req.repo_url, owner_email=git_owner_email)
 
     if req.async_mode:
         if req.repo_url and req.repo_url.strip():
@@ -4843,6 +5046,8 @@ async def deploy_from_git(req: GitDeployRequest, db: AsyncSession = Depends(get_
             _apply_production_env(app_row, merged_env)
         await db.commit()
 
+    await _register_sub_deployment(db, sub_owner, app_row)
+
     if req.async_mode:
         _spawn_background_build(
             app_id=app_row.id,
@@ -4891,9 +5096,11 @@ async def deploy_from_zip(
     output_directory: str = Form(""),
     env_vars: str = Form("{}"),
     async_mode: bool = Form(False),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     clean_name = _sanitize_project_name(name)
+    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name)
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded ZIP file is empty.")
@@ -4976,6 +5183,8 @@ async def deploy_from_zip(
             _apply_production_env(app_row, merged_env)
         await db.commit()
 
+    await _register_sub_deployment(db, sub_owner, app_row)
+
     if async_mode:
         _spawn_background_build(
             app_id=app_row.id,
@@ -5008,7 +5217,11 @@ async def deploy_from_zip(
 
 
 @router.post("/zip-url")
-async def deploy_from_zip_url(req: ZipUrlDeployRequest, db: AsyncSession = Depends(get_db)):
+async def deploy_from_zip_url(
+    req: ZipUrlDeployRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     import httpx
 
     zip_url = (req.zip_url or "").strip()
@@ -5017,6 +5230,7 @@ async def deploy_from_zip_url(req: ZipUrlDeployRequest, db: AsyncSession = Depen
         raise HTTPException(status_code=400, detail="Enter a valid http:// or https:// ZIP archive URL.")
 
     clean_name = _sanitize_project_name(req.name)
+    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name)
     app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
 
     try:
@@ -5080,6 +5294,8 @@ async def deploy_from_zip_url(req: ZipUrlDeployRequest, db: AsyncSession = Depen
         if req.domain and req.domain.strip():
             app_row.domain = req.domain.strip()
         await db.commit()
+
+    await _register_sub_deployment(db, sub_owner, app_row)
 
     if req.async_mode:
         _spawn_background_build(
@@ -5146,10 +5362,16 @@ async def _redeploy_app_internal(db: AsyncSession, app_row: DeployedApp, trigger
 
 
 @router.post("/apps/{app_id}/redeploy")
-async def redeploy_app(app_id: int, async_mode: bool = Query(False), db: AsyncSession = Depends(get_db)):
+async def redeploy_app(
+    app_id: int,
+    async_mode: bool = Query(False),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="App not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
     if async_mode:
         trigger_method = app_row.deploy_method or "Git push"
         task_id = TaskQueueManager.create_task(f"Redeploy {app_row.name} ({trigger_method})", category="deploy")
@@ -5179,10 +5401,15 @@ async def redeploy_app(app_id: int, async_mode: bool = Query(False), db: AsyncSe
 
 
 @router.post("/apps/{app_id}/rotate-webhook")
-async def rotate_deploy_webhook(app_id: int, db: AsyncSession = Depends(get_db)):
+async def rotate_deploy_webhook(
+    app_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="App not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
     app_row.webhook_token = f"cpdep_{secrets.token_hex(12)}"
     await db.commit()
     await db.refresh(app_row)
@@ -5198,12 +5425,19 @@ async def trigger_deploy_webhook(webhook_token: str, db: AsyncSession = Depends(
 
 
 @router.put("/apps/{app_id}/settings")
-async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db: AsyncSession = Depends(get_db)):
+async def update_app_settings(
+    app_id: int,
+    req: ProjectSettingsUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="Project not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
 
     old_name = app_row.name
+    old_domain = (app_row.domain or "").strip()
     old_port = int(app_row.port or 0)
     mode = "native" if app_row.source_url == "native" or (app_row.container_id or "").startswith("native:") else "docker"
 
@@ -5316,6 +5550,24 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
 
     _sync_env_file(app_dir, work_dir, _parse_env_dict(app_row))
     site_row = await _sync_website_entry(db, app_row, app_dir, previous_name=old_name)
+    if _is_sub_account_user(current_user):
+        sub_profile = await _get_sub_account_profile(db, current_user)
+        res_list = _parse_sub_resources(sub_profile)
+        updated_res = False
+        if old_name != app_row.name:
+            res_list = [app_row.name if r == old_name else r for r in res_list]
+            if app_row.name not in res_list:
+                res_list.append(app_row.name)
+            updated_res = True
+        new_dom = (app_row.domain or "").strip()
+        if new_dom and new_dom.lower() != old_domain.lower():
+            if old_domain:
+                res_list = [r for r in res_list if r.lower() != old_domain.lower()]
+            if new_dom not in res_list:
+                res_list.append(new_dom)
+            updated_res = True
+        if updated_res:
+            sub_profile.resources = json.dumps(res_list)
     await db.commit()
     await db.refresh(app_row)
     if site_row:
@@ -5323,7 +5575,7 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
 
     if mode == "native" and (port_changed or bool(req.restartNow)) and app_row.status == "running":
         try:
-            await control_app(app_id, "restart", db)
+            await control_app(app_id, "restart", current_user=current_user, db=db)
             await db.refresh(app_row)
         except HTTPException:
             raise
@@ -5342,10 +5594,16 @@ async def update_app_settings(app_id: int, req: ProjectSettingsUpdateRequest, db
 
 
 @router.put("/apps/{app_id}/env")
-async def update_app_env(app_id: int, req: ProjectEnvUpdateRequest, db: AsyncSession = Depends(get_db)):
+async def update_app_env(
+    app_id: int,
+    req: ProjectEnvUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="Project not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
 
     extra = _parse_settings_json(app_row)
     if req.rawEnv is not None:
@@ -5386,7 +5644,7 @@ async def update_app_env(app_id: int, req: ProjectEnvUpdateRequest, db: AsyncSes
     await db.refresh(app_row)
 
     if req.restart and app_row.status == "running":
-        await control_app(app_id, "restart", db)
+        await control_app(app_id, "restart", current_user=current_user, db=db)
         await db.refresh(app_row)
 
     emit_sync_event("deployment", "env_updated", project_name=app_row.name, domain=app_row.domain or "")
@@ -5400,12 +5658,18 @@ async def update_app_env(app_id: int, req: ProjectEnvUpdateRequest, db: AsyncSes
 
 
 @router.post("/apps/{app_id}/{action}")
-async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_db)):
+async def control_app(
+    app_id: int,
+    action: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     if action not in ("start", "stop", "restart"):
         raise HTTPException(status_code=400, detail="Unsupported action")
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="App not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
 
     mode = "native" if app_row.source_url == "native" or (app_row.container_id or "").startswith("native:") else "docker"
     app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
@@ -5592,10 +5856,15 @@ async def control_app(app_id: int, action: str, db: AsyncSession = Depends(get_d
 
 
 @router.delete("/apps/{app_id}")
-async def delete_app(app_id: int, db: AsyncSession = Depends(get_db)):
+async def delete_app(
+    app_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="App not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
 
     mode = "native" if app_row.source_url == "native" or (app_row.container_id or "").startswith("native:") else "docker"
     app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
@@ -5616,15 +5885,22 @@ async def delete_app(app_id: int, db: AsyncSession = Depends(get_db)):
     deleted_domain = app_row.domain or ""
     await db.delete(app_row)
     await db.commit()
+    await _unregister_sub_deployment(db, current_user, deleted_name, deleted_domain)
     emit_sync_event("deployment", "deleted", project_name=deleted_name, domain=deleted_domain)
     return {"success": True, "message": f"Application '{deleted_name}' removed cleanly."}
 
 
 @router.get("/apps/{app_id}/logs")
-async def get_app_logs(app_id: int, lines: int = 120, db: AsyncSession = Depends(get_db)):
+async def get_app_logs(
+    app_id: int,
+    lines: int = 120,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     app_row = await db.get(DeployedApp, app_id)
     if not app_row:
         raise HTTPException(status_code=404, detail="App not found")
+    await _ensure_deploy_app_access(db, current_user, app_row)
 
     chunks: List[str] = []
     build_log = os.path.join(settings.PROJECTS_DIR, app_row.name, "build.log")
@@ -5647,8 +5923,33 @@ async def get_app_logs(app_id: int, lines: int = 120, db: AsyncSession = Depends
 # ─────────────────────────────────────────────────────────────────────────────
 
 @router.get("/git-providers")
-async def list_git_providers(db: AsyncSession = Depends(get_db)):
-    conns = (await db.execute(select(GitConnection).order_by(GitConnection.updated_at.desc()))).scalars().all()
+async def list_git_providers(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if _is_sub_account_user(current_user):
+        conns = (
+            await db.execute(
+                select(GitConnection)
+                .where(GitConnection.owner_email == current_user.email.lower())
+                .order_by(GitConnection.updated_at.desc())
+            )
+        ).scalars().all()
+        gh_oauth = await get_oauth_config(db, "github")
+        gl_oauth = await get_oauth_config(db, "gitlab")
+        return {
+            "connections": [serialize_git_connection(c) for c in conns],
+            "oauth": {"github": gh_oauth, "gitlab": gl_oauth},
+            "cloud_importable": 0,
+        }
+
+    conns = (
+        await db.execute(
+            select(GitConnection)
+            .where((GitConnection.owner_email == "") | (GitConnection.owner_email.is_(None)))
+            .order_by(GitConnection.updated_at.desc())
+        )
+    ).scalars().all()
     gh_oauth = await get_oauth_config(db, "github")
     gl_oauth = await get_oauth_config(db, "gitlab")
     cloud_git_rows = (
@@ -5667,13 +5968,19 @@ async def list_git_providers(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/git-providers/connect")
-async def connect_git_provider(req: GitProviderConnectRequest, db: AsyncSession = Depends(get_db)):
+async def connect_git_provider(
+    req: GitProviderConnectRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    owner_email = current_user.email.lower() if _is_sub_account_user(current_user) else ""
     conn = await upsert_git_connection(
         db,
         provider=req.provider,
         token=req.token,
         base_url=req.base_url,
         auth_method="pat",
+        owner_email=owner_email,
     )
     return {
         "success": True,
@@ -5683,7 +5990,10 @@ async def connect_git_provider(req: GitProviderConnectRequest, db: AsyncSession 
 
 
 @router.post("/git-providers/import-cloud")
-async def import_git_from_cloud(db: AsyncSession = Depends(get_db)):
+async def import_git_from_cloud(
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
     cloud_rows = (
         await db.execute(
             select(CloudConnection).where(
@@ -5722,7 +6032,10 @@ async def import_git_from_cloud(db: AsyncSession = Depends(get_db)):
 
 
 @router.get("/git-providers/oauth/config")
-async def get_git_oauth_config(db: AsyncSession = Depends(get_db)):
+async def get_git_oauth_config(
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
     return {
         "github": await get_oauth_config(db, "github"),
         "gitlab": await get_oauth_config(db, "gitlab"),
@@ -5730,7 +6043,11 @@ async def get_git_oauth_config(db: AsyncSession = Depends(get_db)):
 
 
 @router.put("/git-providers/oauth/config")
-async def update_git_oauth_config(req: GitOAuthConfigRequest, db: AsyncSession = Depends(get_db)):
+async def update_git_oauth_config(
+    req: GitOAuthConfigRequest,
+    _staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+):
     if not req.client_id.strip():
         raise HTTPException(status_code=400, detail="OAuth Client ID is required.")
     cfg = await save_oauth_config(db, req.provider, req.client_id, req.client_secret, req.base_url)
@@ -5738,8 +6055,13 @@ async def update_git_oauth_config(req: GitOAuthConfigRequest, db: AsyncSession =
 
 
 @router.post("/git-providers/oauth/start")
-async def start_git_oauth(req: GitOAuthStartRequest, db: AsyncSession = Depends(get_db)):
-    return await build_oauth_start_url(db, req.provider, req.redirect_origin, req.base_url)
+async def start_git_oauth(
+    req: GitOAuthStartRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    owner_email = current_user.email.lower() if _is_sub_account_user(current_user) else ""
+    return await build_oauth_start_url(db, req.provider, req.redirect_origin, req.base_url, owner_email=owner_email)
 
 
 @public_deploy_router.get("/git-providers/oauth/callback/{provider}", response_class=HTMLResponse)
@@ -5762,10 +6084,15 @@ async def git_oauth_callback(
 
 
 @router.post("/git-providers/{conn_id}/verify")
-async def verify_git_provider_connection(conn_id: int, db: AsyncSession = Depends(get_db)):
+async def verify_git_provider_connection(
+    conn_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     conn = await db.get(GitConnection, conn_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Git account connection not found")
+    _ensure_git_conn_access(current_user, conn)
     try:
         info = await verify_provider_token(
             conn.provider,
@@ -5791,10 +6118,15 @@ async def verify_git_provider_connection(conn_id: int, db: AsyncSession = Depend
 
 
 @router.delete("/git-providers/{conn_id}")
-async def disconnect_git_provider(conn_id: int, db: AsyncSession = Depends(get_db)):
+async def disconnect_git_provider(
+    conn_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     conn = await db.get(GitConnection, conn_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Git account connection not found")
+    _ensure_git_conn_access(current_user, conn)
     apps = (await db.execute(select(DeployedApp).where(DeployedApp.git_connection_id == conn_id))).scalars().all()
     for a in apps:
         a.git_connection_id = None
@@ -5805,18 +6137,30 @@ async def disconnect_git_provider(conn_id: int, db: AsyncSession = Depends(get_d
 
 
 @router.get("/git-providers/{conn_id}/repos")
-async def get_git_provider_repos(conn_id: int, search: str = "", db: AsyncSession = Depends(get_db)):
+async def get_git_provider_repos(
+    conn_id: int,
+    search: str = "",
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     conn = await db.get(GitConnection, conn_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Git account connection not found")
+    _ensure_git_conn_access(current_user, conn)
     return await list_provider_repos(conn, search=search)
 
 
 @router.get("/git-providers/{conn_id}/branches")
-async def get_git_repo_branches(conn_id: int, repo: str, db: AsyncSession = Depends(get_db)):
+async def get_git_repo_branches(
+    conn_id: int,
+    repo: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     conn = await db.get(GitConnection, conn_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Git account connection not found")
+    _ensure_git_conn_access(current_user, conn)
     return await list_repo_branches(conn, repo)
 
 
@@ -5825,11 +6169,13 @@ async def inspect_git_provider_repo(
     conn_id: int,
     repo: str,
     branch: str = "",
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     conn = await db.get(GitConnection, conn_id)
     if not conn:
         raise HTTPException(status_code=404, detail="Git account connection not found")
+    _ensure_git_conn_access(current_user, conn)
     return await inspect_repo_stack(conn, repo, branch=branch)
 
 
@@ -5838,9 +6184,11 @@ async def inspect_any_repo(
     repo: str,
     branch: str = "",
     git_connection_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    conn = await _resolve_git_connection(db, git_connection_id, repo)
+    owner_email = current_user.email.lower() if _is_sub_account_user(current_user) else None
+    conn = await _resolve_git_connection(db, git_connection_id, repo, owner_email=owner_email)
     return await inspect_repo_stack(conn, repo, branch=branch)
 
 

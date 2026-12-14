@@ -36,6 +36,7 @@ import { XTermTerminal } from "./XTermTerminal";
 import { confirmAction } from "./ConfirmActionDialog";
 import { DemoEditor, type DemoRow } from "./DemoEditor";
 import { PageHeader, Pill, inputCls } from "./ui";
+import { SkillIcon } from "./SkillIcon";
 import { databaseEngineDefaults, databaseRows, validateDatabaseEngine, validateDatabaseRecord, type DatabaseEngine } from "./database-data";
 import { serviceApi } from "@/api/service.api";
 import {
@@ -45,12 +46,22 @@ import {
   type LiveDatabaseEngine,
   type ManagedDatabaseRecord,
 } from "@/api/database.api";
+import { subAccountsApi } from "@/api/subAccounts.api";
 
 type Snapshot = { id: number; name: string; database_name?: string | undefined; engine: string; time: string; size: string };
 const isTestMode = import.meta.env.MODE === "test";
 const sampleSizes: Record<string, number> = { wp_production: 248, api_core: 86, analytics: 412, shop_db: 124 };
 const sampleCounts: Record<string, number> = { wp_production: 12, api_core: 24, analytics: 8, shop_db: 32 };
 const preview = (message: string) => toast(message, { description: "Demo only — no database connection or server change." });
+
+function engineSkillKey(name: string): string {
+  const low = (name || "").toLowerCase();
+  if (low.includes("postgres")) return "postgresql";
+  if (low.includes("mongo")) return "mongodb";
+  if (low.includes("redis")) return "redis";
+  if (low.includes("sqlite")) return "sqlite";
+  return "mariadb";
+}
 
 function maskConnStr(conn: string, pw?: string): string {
   if (!pw) return conn;
@@ -69,6 +80,7 @@ export function DatabasesWorkspace() {
   const [rows, setRows] = useState<DemoRow[]>(isTestMode ? databaseRows : []);
   const [tab, setTab] = useState("configuration");
   const [searchDb, setSearchDb] = useState("");
+  const [engineFilter, setEngineFilter] = useState("All");
   const [draft, setDraft] = useState<DatabaseEngine>();
   const [draftConfigPath, setDraftConfigPath] = useState("");
   const [draftOriginalConfig, setDraftOriginalConfig] = useState("");
@@ -119,6 +131,7 @@ export function DatabasesWorkspace() {
     engine: "MariaDB",
     user: "",
     password: "",
+    adminPassword: "",
   });
   const [isCreatingDb, setIsCreatingDb] = useState(false);
 
@@ -137,15 +150,37 @@ export function DatabasesWorkspace() {
   const [changePwForm, setChangePwForm] = useState({ newPassword: "" });
   const [isUpdatingPw, setIsUpdatingPw] = useState(false);
 
+  const [subDbQuota, setSubDbQuota] = useState<{ used: number; limit: number; enabled: boolean } | null>(null);
+
+  const isSubAccountUser = (() => {
+    if (import.meta.env.MODE === "test" || typeof window === "undefined") return false;
+    try {
+      const raw = localStorage.getItem("cp_user");
+      const u = raw ? JSON.parse(raw) : null;
+      return String(u?.role || "").toLowerCase() === "subaccount";
+    } catch {
+      return false;
+    }
+  })();
+
   const loadLiveDatabaseData = async () => {
     try {
-      const [enginesRes, listRes, backupsRes, toolsRes, invRes] = await Promise.allSettled([
+      const [enginesRes, listRes, backupsRes, toolsRes, invRes, meRes] = await Promise.allSettled([
         databaseApi.getEngines(),
         databaseApi.list(),
         databaseApi.getBackups(),
         databaseApi.getTools(),
-        databaseApi.getLiveInventory(),
+        isSubAccountUser ? Promise.resolve(null) : databaseApi.getLiveInventory(),
+        isSubAccountUser ? subAccountsApi.me() : Promise.resolve(null),
       ]);
+      if (isSubAccountUser && meRes.status === "fulfilled" && meRes.value?.account) {
+        const dbListCount = listRes.status === "fulfilled" && Array.isArray(listRes.value) ? listRes.value.length : liveDbs.length;
+        setSubDbQuota({
+          used: dbListCount,
+          limit: meRes.value.account.databases ?? 2,
+          enabled: Boolean(meRes.value.account.enabled),
+        });
+      }
 
       if (enginesRes.status === "fulfilled" && Array.isArray(enginesRes.value)) {
         setIsLive(true);
@@ -450,6 +485,7 @@ export function DatabasesWorkspace() {
           : "SHOW TABLES;"
       );
       toast.success(res.message);
+      await loadLiveDatabaseData();
     } catch (err: any) {
       setSessionConnected(false);
       const detail = (err?.detail as any)?.detail || err?.message || "Login failed";
@@ -480,19 +516,72 @@ export function DatabasesWorkspace() {
     }
   }
 
+  const CREATABLE_DB_ENGINES = new Set(["MariaDB", "PostgreSQL", "SQLite", "MongoDB"]);
+  const USER_CAPABLE_ENGINES = new Set(["MariaDB", "PostgreSQL"]);
+  const SQL_CONSOLE_ENGINES = new Set(["MariaDB", "PostgreSQL", "SQLite"]);
+
+  const installedCreatableEngines = engines.filter(
+    (e) => e.installed && CREATABLE_DB_ENGINES.has(e.name)
+  );
+  const installedUserEngines = engines.filter(
+    (e) => e.installed && USER_CAPABLE_ENGINES.has(e.name)
+  );
+  const installedSqlEngines = engines.filter(
+    (e) => e.installed && SQL_CONSOLE_ENGINES.has(e.name)
+  );
+
+  useEffect(() => {
+    const first = installedCreatableEngines[0];
+    if (first && !installedCreatableEngines.some((e) => e.name === createDbForm.engine)) {
+      setCreateDbForm((prev) => ({ ...prev, engine: first.name }));
+    }
+  }, [engines, createDbForm.engine]);
+
+  useEffect(() => {
+    const first = installedUserEngines[0];
+    if (first && !installedUserEngines.some((e) => e.name === createUserForm.engine)) {
+      setCreateUserForm((prev) => ({ ...prev, engine: first.name }));
+    }
+  }, [engines, createUserForm.engine]);
+
+  useEffect(() => {
+    const first = installedSqlEngines[0];
+    if (first && !installedSqlEngines.some((e) => e.name === loginForm.engine)) {
+      setLoginForm((prev) => ({
+        ...prev,
+        engine: first.name,
+        port: first.name === "PostgreSQL" ? "5432" : first.name === "SQLite" ? "0" : "3306",
+        username: first.name === "PostgreSQL" ? "postgres" : first.name === "SQLite" ? "local" : "root",
+      }));
+    }
+  }, [engines, loginForm.engine]);
+
   async function handleCreateDbSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (!installedCreatableEngines.some((eng) => eng.name === createDbForm.engine)) {
+      toast.error("Selected database engine is not installed on this host.");
+      return;
+    }
+    const cleanName = createDbForm.name.trim();
+    const fallbackUser = isSubAccountUser
+      ? `${cleanName.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 50) || "sub"}_user`
+      : createDbForm.engine === "PostgreSQL"
+      ? "postgres"
+      : "root";
     setIsCreatingDb(true);
     try {
       const res = await databaseApi.createDatabase({
-        name: createDbForm.name.trim(),
+        name: cleanName,
         engine: createDbForm.engine,
-        user: createDbForm.user.trim() || (createDbForm.engine === "PostgreSQL" ? "postgres" : "root"),
+        user: createDbForm.user.trim() || fallbackUser,
         password: createDbForm.password,
+        ...(!isSubAccountUser && createDbForm.adminPassword
+          ? { admin_password: createDbForm.adminPassword }
+          : {}),
       });
       toast.success(res.message);
       setCreateDbOpen(false);
-      setCreateDbForm({ ...createDbForm, name: "", user: "", password: "" });
+      setCreateDbForm({ ...createDbForm, name: "", user: "", password: "", adminPassword: "" });
       await loadLiveDatabaseData();
       if (res.database) setLiveDetails(res.database);
     } catch (err: any) {
@@ -639,46 +728,55 @@ export function DatabasesWorkspace() {
   const firstOs = Object.values(liveMeta)[0]?.os_type;
   const osBadge = firstOs ? ` · ${firstOs.toUpperCase()}` : "";
 
-  const isSubAccountUser = (() => {
-    if (isTestMode || typeof window === "undefined") return false;
-    try {
-      const raw = localStorage.getItem("cp_user");
-      const u = raw ? JSON.parse(raw) : null;
-      return String(u?.role || "").toLowerCase() === "subaccount";
-    } catch {
-      return false;
-    }
-  })();
-
   const totalDbCount = isTestMode ? rows.length : liveDbs.length;
   const totalStorageMb = isTestMode
     ? rows.reduce((sum, row) => sum + (sampleSizes[row.values['name'] ?? ""] ?? 16), 0)
     : Number(liveDbs.reduce((sum, db) => sum + (db.size_mb || 0), 0).toFixed(2));
 
-  const filteredLiveDbs = liveDbs.filter((d) =>
-    `${d.name} ${d.engine} ${d.user}`.toLowerCase().includes(searchDb.trim().toLowerCase())
-  );
+  const filteredLiveDbs = liveDbs.filter((d) => {
+    const matchesQuery = `${d.name} ${d.engine} ${d.user}`.toLowerCase().includes(searchDb.trim().toLowerCase());
+    const matchesEngine = engineFilter === "All" || d.engine.toLowerCase() === engineFilter.toLowerCase();
+    return matchesQuery && matchesEngine;
+  });
+  const liveEngineNames = Array.from(new Set(liveDbs.map((d) => d.engine))).sort();
+  const runningEngineCount = engines.filter((e) => e.installed && e.auto).length;
+  const installedEngineCount = engines.filter((e) => e.installed).length;
 
   return (
     <>
       <PageHeader
-        title="Databases"
-        desc="Native & Docker engines, web admin UIs (phpMyAdmin / pgAdmin / Adminer), DB passwords & connection strings"
+        title="Database Manager"
+        desc={
+          isSubAccountUser
+            ? "Manage your allocated databases, credentials, SQL console, and backup snapshots"
+            : "Manage database servers, accounts, web consoles, credentials, and automated backups"
+        }
         action={
           <div className="flex flex-wrap items-center gap-2">
+            {isSubAccountUser && subDbQuota && (
+              <Pill tone={subDbQuota.used >= subDbQuota.limit ? "warning" : "primary"}>
+                Quota: {subDbQuota.used} / {subDbQuota.limit}
+              </Pill>
+            )}
             <Pill tone={isLive ? "success" : "muted"}>
-              {isLive ? `● Connected (Live OS${osBadge})` : isTestMode ? "Demo · Not connected" : "● Connecting..."}
+              {isLive ? `● Live Host${osBadge}` : isTestMode ? "Preview Mode" : "● Connecting..."}
             </Pill>
-            {!isTestMode && !isSubAccountUser && (
+            {!isTestMode && (
               <>
-                <Button size="sm" onClick={() => setCreateDbOpen(true)}>
-                  <Plus />Create DB &amp; User
+                <Button
+                  size="sm"
+                  disabled={Boolean(isSubAccountUser && subDbQuota && (!subDbQuota.enabled || subDbQuota.used >= subDbQuota.limit))}
+                  onClick={() => setCreateDbOpen(true)}
+                >
+                  <Plus />New Database
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => setCreateUserOpen(true)}>
-                  <UserPlus />Create User
-                </Button>
+                {!isSubAccountUser && (
+                  <Button size="sm" variant="outline" onClick={() => setCreateUserOpen(true)}>
+                    <UserPlus />New User
+                  </Button>
+                )}
                 <Button size="sm" variant="outline" onClick={() => setLoginModalOpen(true)}>
-                  <KeyRound />Login / SQL Console
+                  <Terminal />SQL Console
                 </Button>
               </>
             )}
@@ -686,38 +784,73 @@ export function DatabasesWorkspace() {
               variant="outline"
               size="sm"
               onClick={async () => {
+                if (isSubAccountUser) {
+                  await loadLiveDatabaseData();
+                  toast.success("Databases refreshed");
+                  return;
+                }
                 try {
                   const scan = await databaseApi.scanHostDatabases(true);
                   await loadLiveDatabaseData();
                   const activeEngines = (scan.engines || []).filter((e) => e.installed).length;
                   toast.success(
-                    `Scanned host (${scan.host_ip}): ${activeEngines} engine(s), ${scan.databases.length} database(s), ${scan.users.length} user(s)`
+                    `Synced host (${scan.host_ip}): ${activeEngines} engine(s), ${scan.databases.length} database(s), ${scan.users.length} user(s)`
                   );
                 } catch {
                   await loadLiveDatabaseData();
-                  toast.success("Host database inventory refreshed");
+                  toast.success("Database inventory refreshed");
                 }
               }}
             >
-              <RefreshCw />Scan Host DBs
+              <RefreshCw />{isSubAccountUser ? "Refresh" : "Sync Host"}
             </Button>
           </div>
         }
       />
-      <div className="mb-6 grid grid-cols-2 gap-x-4 gap-y-5 border-y border-border py-5 lg:grid-cols-4">
+      <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
         {[
-          { label: "Databases", value: totalDbCount, icon: Database, tone: "text-cyan", detail: isTestMode ? "Sample records" : "Real host & container DBs" },
-          { label: "Installed engines", value: `${engines.filter((engine) => engine.installed).length} / ${engines.length}`, icon: Box, tone: "text-success", detail: "SQL & NoSQL" },
-          { label: "Storage", value: `${totalStorageMb} MB`, icon: HardDrive, tone: "text-warning", detail: isTestMode ? "Sample usage" : "Real data footprint" },
-          { label: "Backups", value: snapshots.length, icon: Archive, tone: "text-cyan", detail: isTestMode ? "Preview snapshots" : "Real dump files" }
+          {
+            label: isSubAccountUser ? "My Databases" : "Managed Databases",
+            value: isSubAccountUser && subDbQuota ? `${totalDbCount} / ${subDbQuota.limit}` : totalDbCount,
+            icon: Database,
+            tone: "text-cyan",
+            badgeBg: "border-cyan/30 bg-cyan/10",
+            detail: isTestMode ? "Preview records" : isSubAccountUser ? "Allocated quota usage" : "Active host & container DBs",
+          },
+          {
+            label: "Database Engines",
+            value: `${installedEngineCount} / ${engines.length}`,
+            icon: Box,
+            tone: "text-success",
+            badgeBg: "border-success/30 bg-success/10",
+            detail: `${runningEngineCount} running · SQL & NoSQL`,
+          },
+          {
+            label: "Storage Footprint",
+            value: `${totalStorageMb} MB`,
+            icon: HardDrive,
+            tone: "text-warning",
+            badgeBg: "border-warning/30 bg-warning/10",
+            detail: isTestMode ? "Sample allocation" : "Combined database size",
+          },
+          {
+            label: "Backup Snapshots",
+            value: snapshots.length,
+            icon: Archive,
+            tone: "text-primary",
+            badgeBg: "border-primary/30 bg-primary/10",
+            detail: isTestMode ? "Preview archives" : "Restorable SQL dumps",
+          },
         ].map((stat) => (
-          <div key={stat.label} className="min-w-0">
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <stat.icon className={`size-4 ${stat.tone}`} />
-              {stat.label}
+          <div key={stat.label} className="flex items-start gap-3.5 rounded-2xl border border-border bg-card/80 p-4 backdrop-blur-sm">
+            <div className={`grid size-10 shrink-0 place-items-center rounded-xl border ${stat.badgeBg} ${stat.tone}`}>
+              <stat.icon className="size-5" />
             </div>
-            <p className="mt-2 font-display text-2xl font-semibold">{stat.value}</p>
-            <p className="mt-1 text-xs text-muted-foreground">{stat.detail}</p>
+            <div className="min-w-0">
+              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">{stat.label}</p>
+              <p className="mt-0.5 font-display text-xl font-bold text-foreground">{stat.value}</p>
+              <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{stat.detail}</p>
+            </div>
           </div>
         ))}
       </div>
@@ -741,9 +874,12 @@ export function DatabasesWorkspace() {
           {!isSubAccountUser && (
             <>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <h2 className="font-semibold">Database engines</h2>
-            <Button size="sm" variant="ghost" onClick={() => setTab("installation")}>
-              <Plus />Install engine
+            <div>
+              <h2 className="font-display text-base font-semibold text-foreground">Database Engines</h2>
+              <p className="text-xs text-muted-foreground">Installed SQL, NoSQL, and in-memory database servers across Native OS and Docker.</p>
+            </div>
+            <Button size="sm" variant="outline" onClick={() => setTab("installation")}>
+              <Plus />Install Engine
             </Button>
           </div>
           <div className="mb-8 grid gap-4 xl:grid-cols-3">
@@ -754,14 +890,14 @@ export function DatabasesWorkspace() {
               const isEmbedded = meta?.canonical_name === "sqlite";
 
               return (
-                <article key={engine.name} aria-label={`${engine.name} engine`} className="min-w-0 rounded-lg border border-border bg-card p-4">
+                <article key={engine.name} aria-label={`${engine.name} engine`} className="min-w-0 rounded-xl border border-border bg-card/90 p-4 transition-colors hover:border-cyan/40">
                   <div className="flex items-start gap-3">
-                    <div className={`grid size-10 shrink-0 place-items-center rounded-lg ${engine.name === "MariaDB" ? "bg-warning/10 text-warning" : engine.name === "MongoDB" ? "bg-success/10 text-success" : "bg-primary/15 text-cyan"}`}>
-                      <Database className="size-5" />
+                    <div className="grid size-10 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/40">
+                      <SkillIcon name={engineSkillKey(engine.name)} size={24} />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-semibold">{engine.name}</h3>
-                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                      <h3 className="text-sm font-semibold text-foreground">{engine.name}</h3>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                         {engine.version && <span className="font-mono text-xs text-muted-foreground">v{engine.version.split("-")[0]}</span>}
                         <Pill tone={mode === "docker" ? "primary" : "success"}>
                           {mode === "docker" ? "Docker" : "Native"}
@@ -772,11 +908,11 @@ export function DatabasesWorkspace() {
                       {engine.installed ? (isRunning ? "Running" : "Stopped") : "Not Installed"}
                     </Pill>
                   </div>
-                  <p className="my-4 break-all font-mono text-xs text-muted-foreground">
+                  <p className="my-4 break-all rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
                     {engine.installed
                       ? (Number(engine.port) > 0
-                          ? `Host: ${meta?.host || engine.bind}:${engine.port} (bind ${engine.bind})`
-                          : "Embedded local engine")
+                          ? `${meta?.host || engine.bind}:${engine.port} · bind ${engine.bind}`
+                          : "Embedded local engine · file-backed")
                       : "Not installed on host or Docker"}
                   </p>
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
@@ -878,8 +1014,8 @@ export function DatabasesWorkspace() {
             <div className="mb-8">
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="font-semibold">Database Web Admin Managers (phpMyAdmin, pgAdmin 4, Adminer, Mongo Express)</h2>
-                  <p className="text-xs text-muted-foreground">Install, uninstall, start, stop, or open web administration UIs in Native OS or Docker mode.</p>
+                  <h2 className="font-display text-base font-semibold text-foreground">Web Administration Consoles</h2>
+                  <p className="text-xs text-muted-foreground">One-click browser interfaces for phpMyAdmin, pgAdmin 4, Adminer, and Mongo Express.</p>
                 </div>
               </div>
               <div className="grid gap-4 md:grid-cols-2">
@@ -888,7 +1024,7 @@ export function DatabasesWorkspace() {
                   const modeInstalled = selectedMode === "docker" ? tool.docker_installed : tool.native_installed;
                   const modeRunning = selectedMode === "docker" ? tool.docker_running : tool.native_running;
                   return (
-                    <article key={tool.id} className="min-w-0 rounded-lg border border-border bg-card p-4">
+                    <article key={tool.id} className="min-w-0 rounded-xl border border-border bg-card/90 p-4 transition-colors hover:border-cyan/40">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <h3 className="text-sm font-semibold">{tool.name}</h3>
@@ -940,7 +1076,26 @@ export function DatabasesWorkspace() {
                               {modeRunning ? "Stop" : "Start"}
                             </Button>
                             {tool.running && (
-                              <Button size="sm" variant="secondary" onClick={() => window.open(tool.url, "_blank")}>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={async () => {
+                                  if (tool.id === "phpmyadmin" && !isSubAccountUser) {
+                                    const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
+                                    try {
+                                      const res = await databaseApi.autoLogin({ engine: "MariaDB" });
+                                      if (popup) popup.location.href = res.url;
+                                      else window.open(res.url, "_blank");
+                                      return;
+                                    } catch {
+                                      if (popup) popup.location.href = tool.url;
+                                      else window.open(tool.url, "_blank");
+                                      return;
+                                    }
+                                  }
+                                  window.open(tool.url, "_blank");
+                                }}
+                              >
                                 <ExternalLink className="size-3.5 mr-1" />Open UI
                               </Button>
                             )}
@@ -963,11 +1118,14 @@ export function DatabasesWorkspace() {
           )}
 
           {isLive && (
-            <div className="mb-8 rounded-lg border border-border bg-card p-4">
+            <div className="mb-8 rounded-xl border border-border bg-card/90 p-4">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold">Live Database User Accounts ({dbUsers.length})</h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-display text-sm font-semibold text-foreground">Database Users &amp; Roles</h3>
+                  <Pill tone="muted">{dbUsers.length}</Pill>
+                </div>
                 <Button size="sm" variant="outline" onClick={() => setCreateUserOpen(true)}>
-                  <UserPlus className="size-3.5 mr-1" />Create User
+                  <UserPlus className="size-3.5 mr-1" />New User
                 </Button>
               </div>
               {dbUsers.length === 0 ? (
@@ -1068,19 +1226,43 @@ export function DatabasesWorkspace() {
             <section>
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-lg font-semibold">All Databases ({filteredLiveDbs.length})</h2>
-                  <p className="text-xs text-muted-foreground">Real databases with per-DB credentials, passwords &amp; copyable connection strings.</p>
+                  <h2 className="font-display text-lg font-semibold text-foreground">
+                    {isSubAccountUser ? "My Databases" : "Managed Databases"}{" "}
+                    <span className="ml-1 text-sm font-normal text-muted-foreground">({filteredLiveDbs.length})</span>
+                  </h2>
+                  <p className="text-xs text-muted-foreground">Per-database credentials, one-click web console sign-in, and copyable connection URIs.</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {liveEngineNames.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-secondary/30 p-0.5">
+                      {["All", ...liveEngineNames].map((eng) => (
+                        <button
+                          key={eng}
+                          type="button"
+                          onClick={() => setEngineFilter(eng)}
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                            engineFilter === eng
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {eng}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <input
                     aria-label="Search databases"
                     placeholder="Search databases, engine, user..."
-                    className={`${inputCls} w-60`}
+                    className={`${inputCls} w-56`}
                     value={searchDb}
                     onChange={(e) => setSearchDb(e.target.value)}
                   />
-                  <Button onClick={() => setCreateDbOpen(true)}>
-                    <Plus />Create Database
+                  <Button
+                    disabled={Boolean(isSubAccountUser && subDbQuota && (!subDbQuota.enabled || subDbQuota.used >= subDbQuota.limit))}
+                    onClick={() => setCreateDbOpen(true)}
+                  >
+                    <Plus />New Database
                   </Button>
                 </div>
               </div>
@@ -1118,13 +1300,13 @@ export function DatabasesWorkspace() {
                   const revealed = Boolean(revealedDbs[key]);
                   const connStr = db.connection_string || "";
                   return (
-                    <article key={key} className="min-w-0 rounded-lg border border-border bg-card p-4 sm:p-5">
+                    <article key={key} className="min-w-0 rounded-xl border border-border bg-card/90 p-4 transition-colors hover:border-cyan/40 sm:p-5">
                       <div className="flex flex-wrap items-center gap-3">
-                        <div className="grid size-10 shrink-0 place-items-center rounded-lg bg-primary/15 text-cyan">
-                          <Database className="size-5" />
+                        <div className="grid size-10 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/40">
+                          <SkillIcon name={engineSkillKey(db.engine)} size={22} />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <h3 className="break-all font-mono text-sm font-semibold">{db.name}</h3>
+                          <h3 className="break-all font-mono text-sm font-semibold text-foreground">{db.name}</h3>
                           <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                             <span>User: <span className="font-mono text-foreground">{db.user}</span></span>
                             <span>
@@ -1172,9 +1354,6 @@ export function DatabasesWorkspace() {
                       )}
 
                       <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-3">
-                        <Button size="sm" variant="outline" onClick={() => setLiveDetails(db)}>
-                          <Cable className="size-3.5 mr-1" />Credentials / URI
-                        </Button>
                         <Button
                           size="sm"
                           variant="default"
@@ -1201,7 +1380,10 @@ export function DatabasesWorkspace() {
                             }
                           }}
                         >
-                          <ExternalLink className="size-3.5 mr-1" />1-Click Web Admin
+                          <ExternalLink className="size-3.5 mr-1" />Open Web Admin
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => setLiveDetails(db)}>
+                          <Cable className="size-3.5 mr-1" />Credentials
                         </Button>
                         <Button
                           size="sm"
@@ -1218,7 +1400,7 @@ export function DatabasesWorkspace() {
                             setLoginModalOpen(true);
                           }}
                         >
-                          <Terminal className="size-3.5 mr-1" />SQL / Login
+                          <Terminal className="size-3.5 mr-1" />SQL Console
                         </Button>
                         {db.engine !== "SQLite" && (
                           <Button
@@ -1229,7 +1411,7 @@ export function DatabasesWorkspace() {
                               setChangePwForm({ newPassword: "" });
                             }}
                           >
-                            <KeyRound className="size-3.5 mr-1" />Change Password
+                            <KeyRound className="size-3.5 mr-1" />Password
                           </Button>
                         )}
                         <Button size="sm" variant="ghost" disabled={isBackingUp} onClick={() => backupLive(db.name)}>
@@ -1240,6 +1422,7 @@ export function DatabasesWorkspace() {
                           size="sm"
                           variant="ghost"
                           className="ml-auto text-destructive hover:bg-destructive/10"
+                          title={`Delete ${db.name}`}
                           onClick={() => setDeleteTarget(db)}
                         >
                           <Trash2 className="size-3.5" />
@@ -1249,31 +1432,34 @@ export function DatabasesWorkspace() {
                   );
                 })}
                 {filteredLiveDbs.length === 0 && (
-                  <div className="rounded-lg border border-dashed border-border py-12 text-center text-sm text-muted-foreground">
-                    No real databases found yet. Click <strong>Create DB &amp; User</strong> to create a database with password and connection string.
+                  <div className="rounded-xl border border-dashed border-border py-12 text-center text-sm text-muted-foreground">
+                    No databases found yet. Click <strong>New Database</strong> to provision a database with credentials and connection URI.
                   </div>
                 )}
               </div>
             </section>
           )}
 
+          {!isSubAccountUser && (
           <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-border pt-5">
-            <span className="text-xs text-muted-foreground">Quick Launch:</span>
+            <span className="text-xs font-medium text-muted-foreground">Quick Launch:</span>
             <Button
               variant="default"
               size="sm"
               onClick={async () => {
+                const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
                 try {
-                  const res = await databaseApi.launchPhpMyAdmin();
-                  toast.success(res.message);
-                  window.open(res.url, "_blank");
-                  loadLiveDatabaseData();
+                  const res = await databaseApi.autoLogin({ engine: "MariaDB" });
+                  toast.success(res.message || "Opening phpMyAdmin...");
+                  if (popup) popup.location.href = res.url;
+                  else window.open(res.url, "_blank");
                 } catch (e: any) {
-                  toast.error(e?.message || "Failed to launch phpMyAdmin.");
+                  popup?.close();
+                  toast.error((e?.detail as any)?.detail || e?.message || "Failed to launch phpMyAdmin.");
                 }
               }}
             >
-              <Cable className="mr-1 size-4" />Launch phpMyAdmin
+              <ExternalLink className="mr-1 size-4" />Open phpMyAdmin
             </Button>
             {tools.find((t) => t.id === "pgadmin") && (
               <Button
@@ -1301,19 +1487,27 @@ export function DatabasesWorkspace() {
               Test PostgreSQL (:5432)
             </Button>
           </div>
+          )}
         </TabsContent>
         <TabsContent value="installation">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-semibold">Engine library</h2>
+            <div>
+              <h2 className="font-display text-base font-semibold text-foreground">Engine Catalog</h2>
+              <p className="text-xs text-muted-foreground">Install or manage SQL, NoSQL, and cache engines in Native OS or Docker mode.</p>
+            </div>
             <Pill tone="muted">Native OS &amp; Docker releases</Pill>
           </div>
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {engines.map((engine) => {
               const meta = liveMeta[engine.name.toLowerCase()];
               return (
-                <article key={engine.name} className="flex min-w-0 flex-col rounded-lg border border-border bg-card p-5">
-                  <Database className="mb-4 size-7 text-cyan" />
-                  <h2 className="font-semibold">{engine.name}</h2>
+                <article key={engine.name} className="flex min-w-0 flex-col rounded-xl border border-border bg-card/90 p-5 transition-colors hover:border-cyan/40">
+                  <div className="mb-4 flex items-center gap-3">
+                    <div className="grid size-11 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/40">
+                      <SkillIcon name={engineSkillKey(engine.name)} size={26} />
+                    </div>
+                    <h2 className="font-display text-base font-semibold text-foreground">{engine.name}</h2>
+                  </div>
                   <p className="mb-4 mt-2 text-xs text-muted-foreground">{engine.description}</p>
                   <div className="mb-5 flex flex-wrap gap-1.5">
                     <Pill tone={engine.installed ? "success" : "muted"}>
@@ -1618,21 +1812,23 @@ export function DatabasesWorkspace() {
         </DialogContent>
       </Dialog>
 
-      {/* Real Create Database + User Modal */}
+      {/* Create Database Modal */}
       <Dialog open={createDbOpen} onOpenChange={setCreateDbOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>Create Real Database &amp; User</DialogTitle>
+            <DialogTitle>Create Database</DialogTitle>
             <DialogDescription>
-              Provisions a real database + user + password + connection URI on your selected engine.
+              Provision a new database, dedicated user credentials, and a ready-to-use connection URI.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateDbSubmit} className="space-y-4">
             <label className="block space-y-1.5 text-sm">
-              <span>Database Engine</span>
+              <span>Database Engine (installed on host)</span>
               <select
+                aria-label="Database Engine"
                 className={inputCls}
-                value={createDbForm.engine}
+                value={installedCreatableEngines.some((e) => e.name === createDbForm.engine) ? createDbForm.engine : ""}
+                disabled={installedCreatableEngines.length === 0}
                 onChange={(e) => {
                   setCreateDbForm({
                     ...createDbForm,
@@ -1640,10 +1836,27 @@ export function DatabasesWorkspace() {
                   });
                 }}
               >
-                {["MariaDB", "PostgreSQL", "SQLite", "MongoDB"].map((eng) => (
-                  <option key={eng} value={eng}>{eng}</option>
-                ))}
+                {installedCreatableEngines.length === 0 ? (
+                  <option value="">No installed database engine detected</option>
+                ) : (
+                  installedCreatableEngines.map((eng) => {
+                    const meta = liveMeta[eng.name.toLowerCase()];
+                    const statusLabel = meta?.status === "running" || eng.name === "SQLite" ? "Running" : "Stopped";
+                    return (
+                      <option key={eng.name} value={eng.name}>
+                        {eng.name}{eng.version ? ` (${eng.version})` : ""} · {statusLabel}
+                      </option>
+                    );
+                  })
+                )}
               </select>
+              {installedCreatableEngines.length === 0 && (
+                <p className="text-xs text-warning">
+                  {isSubAccountUser
+                    ? "No database engine is installed on this host yet. Contact your administrator."
+                    : "No database engine is installed yet. Install MariaDB, PostgreSQL, or MongoDB in the Engines tab first."}
+                </p>
+              )}
             </label>
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5 text-sm">
@@ -1677,9 +1890,30 @@ export function DatabasesWorkspace() {
                 onChange={(e) => setCreateDbForm({ ...createDbForm, password: e.target.value })}
               />
             </label>
+            {(createDbForm.engine === "MariaDB" || createDbForm.engine === "PostgreSQL") &&
+              !liveMeta[createDbForm.engine.toLowerCase()]?.has_saved_admin_password && (
+                isSubAccountUser ? (
+                  <p className="rounded-lg border border-warning/40 bg-warning/10 p-2.5 text-xs text-warning">
+                    Note: If {createDbForm.engine} requires a root/admin password on this host, your administrator must connect it once via <strong>Databases → Login / SQL Console</strong> (or <strong>Create DB &amp; User</strong>). <strong>SQLite</strong> works immediately without root credentials.
+                  </p>
+                ) : (
+                  <label className="block space-y-1.5 rounded-lg border border-warning/30 bg-warning/5 p-3 text-sm">
+                    <span className="text-xs font-medium text-warning">
+                      {createDbForm.engine} Server Root Password (optional — saved once for all accounts &amp; sub-accounts)
+                    </span>
+                    <input
+                      type="password"
+                      className={inputCls}
+                      placeholder={createDbForm.engine === "PostgreSQL" ? "Enter postgres superuser password (if set)" : "Enter existing MariaDB root password (if set)"}
+                      value={createDbForm.adminPassword}
+                      onChange={(e) => setCreateDbForm({ ...createDbForm, adminPassword: e.target.value })}
+                    />
+                  </label>
+                )
+              )}
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" onClick={() => setCreateDbOpen(false)}>Cancel</Button>
-              <Button type="submit" disabled={isCreatingDb}>
+              <Button type="submit" disabled={isCreatingDb || installedCreatableEngines.length === 0}>
                 {isCreatingDb ? <Loader2 className="size-4 animate-spin mr-1" /> : <Plus className="size-4 mr-1" />}
                 Create Database &amp; User
               </Button>
@@ -1688,20 +1922,21 @@ export function DatabasesWorkspace() {
         </DialogContent>
       </Dialog>
 
-      {/* Real Create Database User Modal */}
+      {/* Create Database User Modal */}
       <Dialog open={createUserOpen} onOpenChange={setCreateUserOpen}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>Create Database User Account</DialogTitle>
-            <DialogDescription>Provision a real DB user + password and optionally grant access to a database.</DialogDescription>
+            <DialogTitle>Create Database User</DialogTitle>
+            <DialogDescription>Provision a database user account and optionally grant privileges to a specific database.</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateUserSubmit} className="space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5 text-sm">
-                <span>Engine</span>
+                <span>Engine (installed)</span>
                 <select
                   className={inputCls}
-                  value={createUserForm.engine}
+                  value={installedUserEngines.some((e) => e.name === createUserForm.engine) ? createUserForm.engine : ""}
+                  disabled={installedUserEngines.length === 0}
                   onChange={(e) =>
                     setCreateUserForm({
                       ...createUserForm,
@@ -1709,8 +1944,15 @@ export function DatabasesWorkspace() {
                     })
                   }
                 >
-                  <option value="MariaDB">MariaDB</option>
-                  <option value="PostgreSQL">PostgreSQL</option>
+                  {installedUserEngines.length === 0 ? (
+                    <option value="">No SQL engine installed</option>
+                  ) : (
+                    installedUserEngines.map((eng) => (
+                      <option key={eng.name} value={eng.name}>
+                        {eng.name}{eng.version ? ` (${eng.version})` : ""}
+                      </option>
+                    ))
+                  )}
                 </select>
               </label>
               <label className="block space-y-1.5 text-sm">
@@ -1747,7 +1989,7 @@ export function DatabasesWorkspace() {
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" onClick={() => setCreateUserOpen(false)}>Cancel</Button>
-              <Button type="submit" disabled={isCreatingUser}>
+              <Button type="submit" disabled={isCreatingUser || installedUserEngines.length === 0}>
                 {isCreatingUser ? <Loader2 className="size-4 animate-spin mr-1" /> : <UserPlus className="size-4 mr-1" />}
                 Create User
               </Button>
@@ -1818,7 +2060,8 @@ export function DatabasesWorkspace() {
           <form onSubmit={handleLiveLogin} className="grid grid-cols-2 gap-3 sm:grid-cols-6">
             <select
               className={`${inputCls} col-span-2`}
-              value={loginForm.engine}
+              value={installedSqlEngines.some((e) => e.name === loginForm.engine) ? loginForm.engine : ""}
+              disabled={installedSqlEngines.length === 0}
               onChange={(e) => {
                 const eng = e.target.value;
                 setLoginForm({
@@ -1830,9 +2073,15 @@ export function DatabasesWorkspace() {
                 setSessionConnected(false);
               }}
             >
-              <option value="MariaDB">MariaDB / MySQL</option>
-              <option value="PostgreSQL">PostgreSQL</option>
-              <option value="SQLite">SQLite</option>
+              {installedSqlEngines.length === 0 ? (
+                <option value="">No SQL engine installed</option>
+              ) : (
+                installedSqlEngines.map((eng) => (
+                  <option key={eng.name} value={eng.name}>
+                    {eng.name === "MariaDB" ? "MariaDB / MySQL" : eng.name}
+                  </option>
+                ))
+              )}
             </select>
             <input
               className={`${inputCls} col-span-1 sm:col-span-2`}

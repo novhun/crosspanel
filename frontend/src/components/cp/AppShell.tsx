@@ -9,6 +9,7 @@ import { MobileNav } from "./MobileNav";
 import { UserMenu } from "./UserMenu";
 import { TaskQueueModal } from "./TaskQueueModal";
 import { tasksApi, type QueueTask } from "@/api/tasks.api";
+import { apiClient } from "@/api/client";
 
 function NavItem({
   item,
@@ -98,19 +99,21 @@ export function AppShell({ children }: { children: ReactNode }) {
   const isAdminUser = ["superadmin", "administrator", "admin"].includes(userRole);
   const hasToken = import.meta.env.MODE === "test" || (typeof window !== "undefined" && Boolean(localStorage.getItem("cp_token")));
 
-  const subAccountAllowedPaths = ["/sub-accounts", "/website", "/databases", "/files", "/account", "/login"];
+  const subAccountAllowedPaths = ["/sub-accounts", "/deployments", "/website", "/databases", "/files", "/account", "/login"];
   const adminOnlyPaths = ["/users", "/settings", "/server", "/security", "/waf", "/sub-accounts"];
 
   const isRouteAllowed = (() => {
     if (import.meta.env.MODE === "test" || path === "/login") return true;
     if (!hasToken) return false;
-    if (isSubAccountUser) return subAccountAllowedPaths.includes(path);
+    if (isSubAccountUser) {
+      return subAccountAllowedPaths.includes(path) || path.startsWith("/deployments/");
+    }
     if (!isAdminUser && adminOnlyPaths.includes(path)) return false;
     return true;
   })();
 
   const visibleMainNav = isSubAccountUser
-    ? mainNav.filter((i) => ["/website", "/databases", "/files"].includes(i.url))
+    ? mainNav.filter((i) => ["/deployments", "/website", "/databases", "/files"].includes(i.url))
     : isAdminUser
     ? mainNav
     : mainNav.filter((i) => !adminOnlyPaths.includes(i.url));
@@ -146,6 +149,16 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
   };
 
+  const checkApiHealth = async () => {
+    if (import.meta.env.MODE === "test") return;
+    try {
+      await apiClient.get("/info");
+      setApiStatus("online");
+    } catch {
+      setApiStatus("offline");
+    }
+  };
+
   useEffect(() => {
     if (import.meta.env.MODE === "test") return;
     if (path !== "/login" && !hasToken) {
@@ -156,7 +169,13 @@ export function AppShell({ children }: { children: ReactNode }) {
       window.location.href = isSubAccountUser ? "/sub-accounts" : "/";
       return;
     }
-    if (isSubAccountUser) return;
+    if (isSubAccountUser) {
+      void checkApiHealth();
+      const healthTimer = setInterval(() => {
+        void checkApiHealth();
+      }, 10000);
+      return () => clearInterval(healthTimer);
+    }
     fetchTasks();
     const intervalMs = queueOpen || runningCount > 0 ? 1200 : 3000;
     const timer = setInterval(fetchTasks, intervalMs);
@@ -212,14 +231,14 @@ export function AppShell({ children }: { children: ReactNode }) {
           )}
         </div>
         <nav className="flex-1 space-y-1 overflow-y-auto px-3">
-          {visibleMainNav.map((i) => <NavItem key={i.url} item={i} collapsed={collapsed} active={path === i.url} />)}
+          {visibleMainNav.map((i) => <NavItem key={i.url} item={i} collapsed={collapsed} active={i.url === "/" ? path === "/" : path === i.url || path.startsWith(`${i.url}/`)} />)}
           <div className={cn("pt-5 pb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground", collapsed ? "text-center" : "px-3")}>{collapsed ? "•" : (isSubAccountUser ? "Account" : "Management")}</div>
           {visibleMgmtNav.map((i) => (
             <NavItem
               key={i.url}
               item={i}
               collapsed={collapsed}
-              active={path === i.url}
+              active={path === i.url || path.startsWith(`${i.url}/`)}
               queueRunningCount={i.url === "/logs" ? runningCount : undefined}
               queueTotalCount={i.url === "/logs" ? totalCount : undefined}
               onOpenQueue={i.url === "/logs" ? () => { fetchTasks(); setQueueOpen(true); } : undefined}

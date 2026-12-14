@@ -71,6 +71,32 @@ export interface WordPressInfo {
   admin_url: string;
 }
 
+export interface DnsSetupRecord {
+  type: "A" | "CNAME" | "AAAA" | "TXT" | string;
+  host: string;
+  fqdn: string;
+  value: string;
+  ttl: string;
+  recommended: boolean;
+  note: string;
+}
+
+export interface DomainDnsInfo {
+  domain: string;
+  apex_domain: string;
+  host_label: string;
+  is_subdomain: boolean;
+  is_local: boolean;
+  public_ip: string;
+  host_ip: string;
+  server_ip: string;
+  resolved_ips: string[];
+  resolved_cnames: string[];
+  dns_matched: boolean;
+  dns_record_hint: string;
+  records: DnsSetupRecord[];
+}
+
 export type WebsitePayload = Omit<WebsiteItem, "id">;
 
 export const websiteApi = {
@@ -86,8 +112,10 @@ export const websiteApi = {
   getWordPress: (id: number) => apiClient.get<WordPressInfo>(`/websites/${id}/wordpress`),
   wordPressAction: (id: number, payload: Record<string, unknown>) =>
     apiClient.post<{ success: boolean; message: string; maintenance?: boolean; wp_debug?: boolean }>(`/websites/${id}/wordpress/action`, payload),
+  getDnsInfo: (domain = "") =>
+    apiClient.get<DomainDnsInfo>(`/websites/dns-info?domain=${encodeURIComponent(domain)}`),
   connectDomain: (id: number, domain: string) =>
-    apiClient.post<{ success: boolean; domain: string; resolved_ips: string[]; host_ip: string; dns_matched: boolean; dns_record_hint: string; website: WebsiteItem }>(`/websites/${id}/connect-domain`, { domain }),
+    apiClient.post<DomainDnsInfo & { success: boolean; website: WebsiteItem }>(`/websites/${id}/connect-domain`, { domain }),
   issueSsl: (id: number) =>
     apiClient.post<{ success: boolean; domain: string; issuer: string; cert_path: string; key_path: string; valid_until: string; message: string; website: WebsiteItem }>(`/websites/${id}/issue-ssl`),
   getLogs: (id: number, lines = 150) =>

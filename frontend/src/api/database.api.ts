@@ -132,6 +132,14 @@ export const databaseApi = {
       auth_warnings: Array<{ engine: string; port: number; message: string }>;
     }>(`/database/scan?include_system=${includeSystem ? "true" : "false"}`),
 
+  saveAdminCredentials: (payload: {
+    engine: string;
+    username?: string | undefined;
+    password: string;
+    host?: string | undefined;
+    port?: number | undefined;
+  }) => apiClient.post<{ success: boolean; message: string }>("/database/admin-credentials", payload),
+
   changeAdminPassword: (payload: {
     engine: string;
     new_password: string;

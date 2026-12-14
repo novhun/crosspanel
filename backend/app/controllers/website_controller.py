@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import urllib.request
 import zipfile
 from datetime import datetime, timedelta
@@ -333,44 +334,166 @@ async def list_websites(
 
     res = await db.execute(select(Website).order_by(Website.id.desc()))
     sites = res.scalars().all()
-    if (current_user.role or "").lower() == "subaccount":
+    if _is_sub_account_user(current_user):
         sub_q = await db.execute(select(SubAccount).where(SubAccount.email == current_user.email.lower()))
         sub = sub_q.scalar_one_or_none()
-        allowed = set(json.loads(sub.resources or "[]")) if sub else set()
-        sites = [s for s in sites if s.domain in allowed]
+        allowed = _parse_sub_resources(sub)
+        allowed_set = set(allowed)
+        allowed_lower = {r.lower() for r in allowed}
+        sites = [
+            s for s in sites
+            if (s.domain or "").strip().lower() in allowed_lower
+            or (s.source_app and s.source_app in allowed_set)
+        ]
     return [_serialize_website(r) for r in sites]
 
 
+def _is_sub_account_user(user: Optional[User]) -> bool:
+    return bool(user is not None and (getattr(user, "role", "") or "").lower() == "subaccount")
+
+
+def _parse_sub_resources(sub: Optional[SubAccount]) -> List[str]:
+    if not sub:
+        return []
+    try:
+        items = json.loads(sub.resources or "[]")
+        return [str(x) for x in items if str(x).strip()] if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+async def _get_sub_account_profile(db: AsyncSession, user: User) -> SubAccount:
+    acc = (
+        await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    ).scalar_one_or_none()
+    if not acc:
+        raise HTTPException(status_code=403, detail="Sub-account profile not found for this user.")
+    if not acc.enabled:
+        raise HTTPException(status_code=403, detail="This sub-account is currently suspended.")
+    return acc
+
+
 async def _ensure_site_access(db: AsyncSession, user: User, domain: str):
-    if (user.role or "").lower() == "subaccount":
-        sub_q = await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
-        sub = sub_q.scalar_one_or_none()
-        allowed = set(json.loads(sub.resources or "[]")) if sub else set()
-        if domain not in allowed:
+    if _is_sub_account_user(user):
+        sub = await _get_sub_account_profile(db, user)
+        allowed_lower = {r.lower() for r in _parse_sub_resources(sub)}
+        if (domain or "").strip().lower() not in allowed_lower:
             raise HTTPException(status_code=403, detail="You do not have access to this website.")
+
+
+async def _check_sub_website_quota(
+    db: AsyncSession,
+    user: User,
+    source_app: Optional[str] = None,
+) -> Optional[SubAccount]:
+    if not _is_sub_account_user(user):
+        return None
+    sub = await _get_sub_account_profile(db, user)
+    allowed = _parse_sub_resources(sub)
+    allowed_set = set(allowed)
+    allowed_lower = {r.lower() for r in allowed}
+    if source_app and source_app not in allowed_set:
+        raise HTTPException(
+            status_code=403,
+            detail=f"You do not have access to deployment '{source_app}'.",
+        )
+    all_sites = (await db.execute(select(Website))).scalars().all()
+    used = sum(1 for s in all_sites if (s.domain or "").strip().lower() in allowed_lower)
+    limit = max(0, int(sub.sites if sub.sites is not None else 2))
+    if used >= limit:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Website quota limit reached ({used} / {limit}). Contact your administrator to increase your website quota.",
+        )
+    return sub
+
+
+async def _register_sub_website(db: AsyncSession, sub: Optional[SubAccount], domain: str) -> None:
+    if sub is None or not domain:
+        return
+    resources = _parse_sub_resources(sub)
+    if domain.lower() not in {r.lower() for r in resources}:
+        resources.append(domain)
+        sub.resources = json.dumps(resources)
+        await db.commit()
+
+
+async def _rename_sub_website(db: AsyncSession, user: User, old_domain: str, new_domain: str) -> None:
+    if not _is_sub_account_user(user) or not new_domain or old_domain.lower() == new_domain.lower():
+        return
+    sub = (
+        await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    ).scalar_one_or_none()
+    if not sub:
+        return
+    resources = _parse_sub_resources(sub)
+    next_res = [r for r in resources if r.lower() != old_domain.lower()]
+    if new_domain.lower() not in {r.lower() for r in next_res}:
+        next_res.append(new_domain)
+    sub.resources = json.dumps(next_res)
+    await db.commit()
+
+
+async def _unregister_sub_website(db: AsyncSession, user: User, domain: str) -> None:
+    if not _is_sub_account_user(user) or not domain:
+        return
+    sub = (
+        await db.execute(select(SubAccount).where(SubAccount.email == user.email.lower()))
+    ).scalar_one_or_none()
+    if not sub:
+        return
+    resources = _parse_sub_resources(sub)
+    next_res = [r for r in resources if r.lower() != domain.lower()]
+    if len(next_res) != len(resources):
+        sub.resources = json.dumps(next_res)
+        await db.commit()
 
 
 @router.post("")
 async def create_website(
     payload: WebsitePayload,
-    _admin: User = Depends(require_admin),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    role_low = (current_user.role or "").lower()
+    if role_low not in ("superadmin", "administrator", "admin", "operator", "developer", "subaccount"):
+        raise HTTPException(status_code=403, detail="Insufficient permissions to create websites.")
+
     domain = payload.domain.strip().lower()
+    if not domain:
+        raise HTTPException(status_code=400, detail="Domain cannot be empty.")
     existing = await db.execute(select(Website).where(Website.domain == domain))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="This domain already exists.")
 
+    source_app = (payload.sourceApp or "").strip() or None
+    sub_owner = await _check_sub_website_quota(db, current_user, source_app=source_app)
+
+    resolved_project_type = payload.projectType
+    resolved_target = payload.target.strip()
+    resolved_root = payload.root.strip()
+    resolved_mode = payload.mode
+    if source_app:
+        app_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == source_app))).scalar_one_or_none()
+        if app_row:
+            if not resolved_target and app_row.port:
+                resolved_target = f"http://127.0.0.1:{app_row.port}"
+                resolved_project_type = "Proxy Project"
+            if not resolved_root or resolved_root == "/var/www/":
+                resolved_root = os.path.join(settings.PROJECTS_DIR, app_row.name)
+            if not resolved_mode:
+                resolved_mode = "Docker" if (app_row.source_url or "").lower() == "docker" else "Native"
+
     env_text = payload.envContent if payload.envContent or not payload.envVars else payload.envVars
     row = Website(
         domain=domain,
-        project_type=payload.projectType,
-        root=payload.root.strip(),
+        project_type=resolved_project_type,
+        root=resolved_root,
         runtime=payload.runtime,
         engine=payload.engine,
-        mode=payload.mode,
+        mode=resolved_mode,
         port=str(payload.port),
-        target=payload.target.strip(),
+        target=resolved_target,
         proxy_path=payload.proxyPath,
         host=payload.host.strip(),
         websocket=payload.websocket,
@@ -384,13 +507,14 @@ async def create_website(
         env_vars=env_text,
         database=payload.database,
         server_configs=json.dumps(payload.serverConfigs or {}),
-        source_app=payload.sourceApp,
+        source_app=source_app,
     )
     db.add(row)
     _write_env_file(row.root or "", bool(payload.envEnabled), env_text)
     await sync_website_to_deployed_app(db, row, env_text, bool(payload.envEnabled))
     await db.commit()
     await db.refresh(row)
+    await _register_sub_website(db, sub_owner, row.domain)
     emit_sync_event("website", "created", project_name=row.source_app or "", domain=row.domain)
     return _serialize_website(row)
 
@@ -408,10 +532,19 @@ async def update_website(
         raise HTTPException(status_code=404, detail="Website not found")
     await _ensure_site_access(db, current_user, row.domain)
 
+    old_domain = row.domain
     domain = payload.domain.strip().lower()
     dup = await db.execute(select(Website).where(Website.domain == domain, Website.id != site_id))
     if dup.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="This domain already exists.")
+
+    if payload.sourceApp is not None:
+        next_source = payload.sourceApp.strip() or None
+        if _is_sub_account_user(current_user) and next_source:
+            sub = await _get_sub_account_profile(db, current_user)
+            if next_source not in set(_parse_sub_resources(sub)):
+                raise HTTPException(status_code=403, detail=f"You do not have access to deployment '{next_source}'.")
+        row.source_app = next_source
 
     row.domain = domain
     row.project_type = payload.projectType
@@ -439,6 +572,7 @@ async def update_website(
     await sync_website_to_deployed_app(db, row, env_text, bool(payload.envEnabled))
     await db.commit()
     await db.refresh(row)
+    await _rename_sub_website(db, current_user, old_domain, row.domain)
     emit_sync_event("website", "updated", project_name=row.source_app or "", domain=row.domain)
     return _serialize_website(row)
 
@@ -1086,6 +1220,194 @@ async def wordpress_action(
     raise HTTPException(status_code=400, detail=f"Unsupported WordPress action: {action}")
 
 
+_PUBLIC_IP_CACHE: Dict[str, Any] = {"ip": "", "ts": 0.0}
+_MULTI_PART_TLDS = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "net.au", "org.au",
+    "com.kh", "org.kh", "edu.kh", "gov.kh",
+    "com.sg", "com.my", "com.vn", "com.br", "com.mx", "com.cn", "com.tw", "com.hk",
+    "co.jp", "co.kr", "co.in", "co.nz", "co.id", "co.za", "co.th",
+}
+
+
+def _detect_local_ip() -> str:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+        finally:
+            s.close()
+    except Exception:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip:
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def _detect_public_ip_sync() -> str:
+    now = time.time()
+    if _PUBLIC_IP_CACHE["ip"] and (now - float(_PUBLIC_IP_CACHE["ts"])) < 120.0:
+        return str(_PUBLIC_IP_CACHE["ip"])
+    for url in ("https://api.ipify.org", "https://ipv4.icanhazip.com", "https://ifconfig.me/ip"):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "CrossPanel/1.0"})
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                cand = resp.read().decode("utf-8", errors="ignore").strip()
+                if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", cand):
+                    _PUBLIC_IP_CACHE["ip"] = cand
+                    _PUBLIC_IP_CACHE["ts"] = now
+                    return cand
+        except Exception:
+            continue
+    return ""
+
+
+def _split_domain_parts(domain: str) -> Tuple[str, str, bool]:
+    clean = (domain or "").strip().lower().rstrip(".")
+    if not clean or "." not in clean:
+        return clean or "example.com", "@", False
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) <= 2:
+        return clean, "@", False
+    last_two = ".".join(parts[-2:])
+    if last_two in _MULTI_PART_TLDS:
+        if len(parts) == 3:
+            return clean, "@", False
+        apex = ".".join(parts[-3:])
+        host_label = ".".join(parts[:-3])
+        return apex, host_label, True
+    apex = ".".join(parts[-2:])
+    host_label = ".".join(parts[:-2])
+    return apex, host_label, True
+
+
+def _resolve_cname_sync(domain: str) -> List[str]:
+    if not domain or domain.endswith(".localhost") or domain == "localhost":
+        return []
+    dig = shutil.which("dig")
+    if dig:
+        try:
+            proc = subprocess.run([dig, "+short", "CNAME", domain], capture_output=True, text=True, timeout=3)
+            if proc.returncode == 0 and proc.stdout.strip():
+                return [ln.strip().rstrip(".") for ln in proc.stdout.splitlines() if ln.strip()]
+        except Exception:
+            pass
+    return []
+
+
+async def _build_dns_setup_info(domain: str) -> Dict[str, Any]:
+    import asyncio
+
+    clean_domain = (domain or "").strip().lower().rstrip(".")
+    host_ip = _detect_local_ip()
+    public_ip = await asyncio.to_thread(_detect_public_ip_sync)
+    server_ip = public_ip or host_ip
+    apex_domain, host_label, is_subdomain = _split_domain_parts(clean_domain)
+
+    resolved_ips: List[str] = []
+    if clean_domain:
+        def _lookup() -> List[str]:
+            try:
+                infos = socket.getaddrinfo(clean_domain, None)
+                return sorted({info[4][0] for info in infos if info and info[4]})
+            except Exception:
+                return []
+        resolved_ips = await asyncio.to_thread(_lookup)
+
+    resolved_cnames = await asyncio.to_thread(_resolve_cname_sync, clean_domain)
+    is_local = clean_domain.endswith(".localhost") or clean_domain == "localhost" or not clean_domain
+    dns_matched = bool(
+        is_local
+        or (server_ip and server_ip in resolved_ips)
+        or (host_ip and host_ip in resolved_ips)
+        or ("127.0.0.1" in resolved_ips)
+    )
+
+    records: List[Dict[str, Any]] = []
+    if is_subdomain:
+        records.append({
+            "type": "A",
+            "host": host_label,
+            "fqdn": clean_domain,
+            "value": server_ip,
+            "ttl": "Auto",
+            "recommended": True,
+            "note": f"Points {clean_domain} directly to this server's IPv4 address.",
+        })
+        records.append({
+            "type": "CNAME",
+            "host": host_label,
+            "fqdn": clean_domain,
+            "value": apex_domain,
+            "ttl": "Auto",
+            "recommended": False,
+            "note": f"Alternative to A record: aliases {host_label} to {apex_domain} (ensure {apex_domain} A record points to {server_ip}).",
+        })
+    else:
+        target_domain = clean_domain or "yourdomain.com"
+        records.append({
+            "type": "A",
+            "host": "@",
+            "fqdn": target_domain,
+            "value": server_ip,
+            "ttl": "Auto",
+            "recommended": True,
+            "note": f"Points root domain {target_domain} directly to this server's IPv4 address.",
+        })
+        records.append({
+            "type": "CNAME",
+            "host": "www",
+            "fqdn": f"www.{target_domain}",
+            "value": target_domain,
+            "ttl": "Auto",
+            "recommended": True,
+            "note": f"Points www.{target_domain} to your root domain {target_domain}.",
+        })
+
+    if not clean_domain:
+        hint = f"Point your domain's A record (@) to {server_ip}."
+    elif is_local:
+        hint = f"{clean_domain} is a local development domain (resolves locally)."
+    elif dns_matched:
+        hint = f"{clean_domain} resolves to this server ({', '.join(resolved_ips)})."
+    elif resolved_ips:
+        hint = f"{clean_domain} currently resolves to {', '.join(resolved_ips)} (expected {server_ip}). If using Cloudflare Proxy (orange cloud), HTTPS traffic is proxied through Cloudflare."
+    else:
+        hint = f"Add an A record for '{host_label}' → {server_ip} in Cloudflare, Namecheap, or your DNS provider."
+
+    return {
+        "domain": clean_domain,
+        "apex_domain": apex_domain,
+        "host_label": host_label,
+        "is_subdomain": is_subdomain,
+        "is_local": is_local,
+        "public_ip": public_ip,
+        "host_ip": host_ip,
+        "server_ip": server_ip,
+        "resolved_ips": resolved_ips,
+        "resolved_cnames": resolved_cnames,
+        "dns_matched": dns_matched,
+        "dns_record_hint": hint,
+        "records": records,
+    }
+
+
+@router.get("/dns-info")
+async def get_domain_dns_setup_info(
+    domain: str = "",
+    _user: User = Depends(get_current_user),
+):
+    return await _build_dns_setup_info(domain)
+
+
 @router.post("/{site_id}/connect-domain")
 async def connect_domain(
     site_id: int,
@@ -1107,32 +1429,18 @@ async def connect_domain(
         dup = await db.execute(select(Website).where(Website.domain == domain, Website.id != site_id))
         if dup.scalar_one_or_none():
             raise HTTPException(status_code=400, detail="This domain is already connected to another website.")
+        old_domain = row.domain
         row.domain = domain
+        await sync_website_to_deployed_app(db, row, row.env_vars or "", bool(row.env_enabled))
         await db.commit()
         await db.refresh(row)
+        await _rename_sub_website(db, current_user, old_domain, row.domain)
+        emit_sync_event("website", "domain_connected", project_name=row.source_app or "", domain=row.domain)
 
-    resolved_ips: List[str] = []
-    try:
-        infos = socket.getaddrinfo(domain, None)
-        resolved_ips = sorted({info[4][0] for info in infos if info and info[4]})
-    except Exception:
-        resolved_ips = []
-
-    try:
-        host_ip = socket.gethostbyname(socket.gethostname())
-    except Exception:
-        host_ip = "127.0.0.1"
-
-    is_local = domain.endswith(".localhost") or domain == "localhost"
-    dns_matched = is_local or (host_ip in resolved_ips) or ("127.0.0.1" in resolved_ips)
-
+    dns_info = await _build_dns_setup_info(domain)
     return {
         "success": True,
-        "domain": domain,
-        "resolved_ips": resolved_ips,
-        "host_ip": host_ip,
-        "dns_matched": dns_matched,
-        "dns_record_hint": f"Add an A record for {domain} → {host_ip}" if not dns_matched else f"{domain} resolves to this server.",
+        **dns_info,
         "website": _serialize_website(row),
     }
 
@@ -1319,16 +1627,21 @@ async def toggle_website(
 @router.delete("/{site_id}")
 async def delete_website(
     site_id: int,
-    _admin: User = Depends(require_admin),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    role_low = (current_user.role or "").lower()
+    if role_low not in ("superadmin", "administrator", "admin", "operator", "developer", "subaccount"):
+        raise HTTPException(status_code=403, detail="Insufficient permissions to delete websites.")
     res = await db.execute(select(Website).where(Website.id == site_id))
     row = res.scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail="Website not found")
+    await _ensure_site_access(db, current_user, row.domain)
     dom = row.domain
     src = row.source_app or ""
     await db.delete(row)
     await db.commit()
+    await _unregister_sub_website(db, current_user, dom)
     emit_sync_event("website", "deleted", project_name=src, domain=dom)
     return {"success": True, "id": site_id}

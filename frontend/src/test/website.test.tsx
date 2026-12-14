@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebsiteWorkspace } from "@/components/cp/WebsiteWorkspace";
+import { DomainDnsGuide } from "@/components/cp/DomainDnsGuide";
 
-vi.mock("sonner", () => ({ toast: vi.fn() }));
+vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }) }));
 vi.mock("@tanstack/react-router", () => ({ Link: ({ children }: { children: React.ReactNode }) => <span>{children}</span> }));
 vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
 afterEach(cleanup);
@@ -136,5 +137,28 @@ describe("Website preview settings", () => {
     const redirect = screen.getByRole("switch", { name: "Redirect HTTP to HTTPS" });
     expect(redirect).toBeDisabled();
     expect(redirect).toHaveAttribute("aria-checked", "false");
+  });
+  it("renders copyable A and CNAME records for Cloudflare, Namecheap, and other DNS providers", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    render(<DomainDnsGuide domain="myshop.com" dnsInfo={null} fallbackServerIp="203.0.113.42" />);
+    expect(screen.getByText("Server IP: 203.0.113.42")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy A" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy CNAME" })).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy A" }));
+    });
+    expect(writeText).toHaveBeenCalledWith("A\t@\t203.0.113.42\tTTL Auto");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy CNAME" }));
+    });
+    expect(writeText).toHaveBeenCalledWith("CNAME\twww\tmyshop.com\tTTL Auto");
+    fireEvent.click(screen.getByRole("tab", { name: "Namecheap" }));
+    expect(screen.getByText(/Advanced DNS/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "GoDaddy / Other DNS" }));
+    expect(screen.getByText(/DNS Zone Editor/i)).toBeInTheDocument();
   });
 });

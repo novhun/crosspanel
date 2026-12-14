@@ -70,6 +70,8 @@ export interface GeneralSettings {
   two_factor_auth: boolean;
   auto_updates: boolean;
   login_path: string;
+  sub_account_default_deployments?: number;
+  sub_account_max_limit?: number;
 }
 
 export const authApi = {

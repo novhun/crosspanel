@@ -1,6 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  AlertTriangle,
   Boxes,
   CircleCheck,
   CircleX,
@@ -55,6 +56,7 @@ import { cn } from "@/lib/utils";
 import { broadcastSync, useCrossPanelSync } from "@/lib/sync";
 import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 import { deployApi } from "@/api/deploy.api";
+import { subAccountsApi } from "@/api/subAccounts.api";
 import type {
   DeployedApp,
   DeploymentHistoryRecord,
@@ -435,19 +437,34 @@ function Page() {
   const [envTabAppId, setEnvTabAppId] = useState<number | null>(null);
   const [liveBuild, setLiveBuild] = useState<{ taskId: string; projectName: string } | null>(null);
   const [loading, setLoading] = useState(false);
+  const [subQuota, setSubQuota] = useState<{ used: number; limit: number; enabled: boolean } | null>(null);
+
+  const isSubAccountUser = (() => {
+    if (isTestMode || typeof window === "undefined") return false;
+    try {
+      const raw = localStorage.getItem("cp_user");
+      const u = raw ? JSON.parse(raw) : null;
+      return String(u?.role || "").toLowerCase() === "subaccount";
+    } catch {
+      return false;
+    }
+  })();
 
   const loadAll = async () => {
     if (isTestMode) return;
     setLoading(true);
     try {
-      const [appsRes, histRes, gitRes, runtimesRes] = await Promise.allSettled([
+      const [appsRes, histRes, gitRes, runtimesRes, meRes] = await Promise.allSettled([
         deployApi.getApps(),
         deployApi.getHistory(),
         deployApi.getGitProviders(),
         deployApi.getRuntimes(true),
+        isSubAccountUser ? subAccountsApi.me() : Promise.resolve(null),
       ]);
+      let nextAppsCount = liveApps.length;
       if (appsRes.status === "fulfilled" && Array.isArray(appsRes.value)) {
         setLiveApps(appsRes.value);
+        nextAppsCount = appsRes.value.length;
       }
       if (histRes.status === "fulfilled" && Array.isArray(histRes.value)) {
         setHistoryRecords(histRes.value);
@@ -460,6 +477,14 @@ function Page() {
       }
       if (runtimesRes.status === "fulfilled" && runtimesRes.value && Array.isArray(runtimesRes.value.runtimes)) {
         setHostRuntimes(runtimesRes.value);
+      }
+      if (isSubAccountUser && meRes.status === "fulfilled" && meRes.value?.account) {
+        const acc = meRes.value.account;
+        setSubQuota({
+          used: Math.max(acc.usedDeployments ?? 0, nextAppsCount),
+          limit: acc.deployments ?? 2,
+          enabled: Boolean(acc.enabled),
+        });
       }
     } finally {
       setLoading(false);
@@ -484,6 +509,11 @@ function Page() {
         desc="Host and deploy projects from GitHub, GitLab, ZIP upload, or webhook — synced in real time to CrossPanel processes, .env files, and Website."
         action={
           <div className="flex flex-wrap items-center gap-2">
+            {isSubAccountUser && subQuota && (
+              <Pill tone={subQuota.used >= subQuota.limit ? "warning" : "primary"}>
+                Quota: {subQuota.used} / {subQuota.limit}
+              </Pill>
+            )}
             {!isTestMode && <Pill tone="success">● Real-Time Sync</Pill>}
             <Btn variant="ghost" onClick={loadAll} disabled={loading}>
               <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} />
@@ -512,7 +542,12 @@ function Page() {
 
       <div className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
         {[
-          { label: "Projects", value: stats.total, icon: Boxes, cls: "text-cyan" },
+          {
+            label: isSubAccountUser && subQuota ? "Projects (Quota)" : "Projects",
+            value: isSubAccountUser && subQuota ? `${stats.total} / ${subQuota.limit}` : stats.total,
+            icon: Boxes,
+            cls: "text-cyan",
+          },
           { label: "Ready", value: stats.ready, icon: CircleCheck, cls: "text-success" },
           { label: "Stopped / Building", value: stats.building, icon: Loader2, cls: "text-warning" },
           { label: "Failed", value: stats.failed, icon: CircleX, cls: "text-destructive" },
@@ -563,6 +598,9 @@ function Page() {
           gitData={gitData}
           hostRuntimes={hostRuntimes}
           preferredConnId={preferredConnId}
+          isSubAccountUser={isSubAccountUser}
+          subQuota={subQuota}
+          existingProjectNames={liveApps.map((a) => a.name.toLowerCase())}
           onOpenGitAccounts={() => setTab("Git Accounts")}
           onRefreshGit={loadAll}
           onCreated={(liveTask) => {
@@ -1044,6 +1082,9 @@ function NewDeploymentTab({
   gitData,
   hostRuntimes,
   preferredConnId,
+  isSubAccountUser = false,
+  subQuota = null,
+  existingProjectNames = [],
   onOpenGitAccounts,
   onRefreshGit,
   onCreated,
@@ -1051,6 +1092,9 @@ function NewDeploymentTab({
   gitData: GitProvidersResponse;
   hostRuntimes: DeployRuntimesResponse | null;
   preferredConnId: number | null;
+  isSubAccountUser?: boolean;
+  subQuota?: { used: number; limit: number; enabled: boolean } | null;
+  existingProjectNames?: string[];
   onOpenGitAccounts: () => void;
   onRefreshGit: () => void;
   onCreated: (liveTask?: { taskId: string; projectName: string }) => void;
@@ -1283,6 +1327,14 @@ function NewDeploymentTab({
       toast("Deployment project created");
       return;
     }
+    if (accountSuspended) {
+      toast.error("This sub-account is currently suspended.");
+      return;
+    }
+    if (quotaReached && subQuota) {
+      toast.error(`Deployment quota limit reached (${subQuota.used} / ${subQuota.limit}).`);
+      return;
+    }
     setSubmitting(true);
     try {
       if (method === "Upload ZIP") {
@@ -1365,6 +1417,19 @@ function NewDeploymentTab({
     }
   }
 
+  const sanitizedInputName = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  const isUpdatingOwnedProject = Boolean(
+    sanitizedInputName && existingProjectNames.includes(sanitizedInputName)
+  );
+  const quotaReached = Boolean(
+    subQuota && subQuota.used >= subQuota.limit && !isUpdatingOwnedProject
+  );
+  const accountSuspended = Boolean(subQuota && !subQuota.enabled);
+
   const filteredRepos = repos.filter((r) => {
     const q = repoSearch.trim().toLowerCase();
     if (!q) return true;
@@ -1375,6 +1440,49 @@ function NewDeploymentTab({
     <div className="grid gap-5 lg:grid-cols-3">
       <Panel title="Create Real Deployment" icon={Rocket} className="lg:col-span-2">
         <form onSubmit={submit} className="grid gap-4 sm:grid-cols-2">
+          {subQuota && (
+            <div
+              className={cn(
+                "sm:col-span-2 rounded-xl border p-3.5 text-xs",
+                accountSuspended || quotaReached
+                  ? "border-warning/50 bg-warning/10 text-warning"
+                  : "border-cyan/30 bg-cyan/5 text-foreground"
+              )}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-semibold">
+                  {(accountSuspended || quotaReached) ? (
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <Rocket className="h-4 w-4 shrink-0 text-cyan" />
+                  )}
+                  {accountSuspended
+                    ? "Sub-Account Suspended"
+                    : quotaReached
+                    ? `Deployment Quota Reached (${subQuota.used} / ${subQuota.limit})`
+                    : `Sub-Account Deployment Quota (${subQuota.used} / ${subQuota.limit} used)`}
+                </span>
+                <span className="font-mono text-[11px]">
+                  {Math.max(0, subQuota.limit - subQuota.used)} remaining
+                </span>
+              </div>
+              <progress
+                className="mt-2 h-1.5 w-full [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-secondary [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-cyan [&::-moz-progress-bar]:bg-cyan"
+                value={Math.min(subQuota.used, Math.max(subQuota.limit, 1))}
+                max={Math.max(subQuota.limit, 1)}
+                aria-label="Sub-account deployment quota usage"
+              />
+              {accountSuspended ? (
+                <p className="mt-1.5 text-[11px]">
+                  Your sub-account is currently suspended. Contact your administrator to re-enable deployment access.
+                </p>
+              ) : quotaReached ? (
+                <p className="mt-1.5 text-[11px]">
+                  You have reached your maximum of {subQuota.limit} deployment(s). Delete an existing project, redeploy an existing project name, or ask your administrator to increase your limit.
+                </p>
+              ) : null}
+            </div>
+          )}
           <div className="space-y-1.5 sm:col-span-2">
             <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               Deployment Target
@@ -1779,10 +1887,17 @@ function NewDeploymentTab({
                       {engineMode === "native" &&
                         !availableRuntimes.some((r) => r.name === detectedRepo.runtime) && (
                           <p className="mt-0.5 text-[11px] text-warning">
-                            {detectedRepo.runtime} is not installed on this host yet — install it in{" "}
-                            <Link to="/applications" className="underline">
-                              Applications
-                            </Link>{" "}
+                            {detectedRepo.runtime} is not installed on this host yet —{" "}
+                            {isSubAccountUser ? (
+                              "contact your administrator to install it"
+                            ) : (
+                              <>
+                                install it in{" "}
+                                <Link to="/applications" className="underline">
+                                  Applications
+                                </Link>
+                              </>
+                            )}{" "}
                             or switch to Docker Container.
                           </p>
                         )}
@@ -1940,9 +2055,15 @@ function NewDeploymentTab({
             />
           </label>
 
-          <Btn className="sm:col-span-2" type="submit" disabled={submitting}>
+          <Btn className="sm:col-span-2" type="submit" disabled={submitting || quotaReached || accountSuspended}>
             {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-            {submitting ? "Building & Deploying..." : `Deploy via ${method}`}
+            {submitting
+              ? "Building & Deploying..."
+              : accountSuspended
+              ? "Account Suspended"
+              : quotaReached
+              ? `Deployment Limit Reached (${subQuota?.used ?? 0} / ${subQuota?.limit ?? 0})`
+              : `Deploy via ${method}`}
           </Btn>
         </form>
       </Panel>
