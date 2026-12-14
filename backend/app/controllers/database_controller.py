@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
-from app.controllers.auth_controller import get_current_user, require_admin
+from app.controllers.auth_controller import get_current_user, require_admin, require_staff
 from app.core.config import settings
 from app.db.database import get_db
 from app.models.settings import DatabaseBackup, ManagedDatabase, SubAccount
@@ -27,6 +27,7 @@ from app.models.user import User
 from app.services.docker_service import DockerService
 from app.services.os_manager.factory import os_manager_factory
 from app.services.package_manager import PackageManagerService, get_os_type
+from app.services.sub_account_guard import check_new_database, ensure_names_available, is_admin_db_user
 
 router = APIRouter(prefix="/database", tags=["Database Management"])
 
@@ -1656,7 +1657,11 @@ async def list_databases(
         sub_q = await db.execute(select(SubAccount).where(SubAccount.email == current_user.email.lower()))
         sub = sub_q.scalar_one_or_none()
         allowed = set(json.loads(sub.resources or "[]")) if sub else set()
-        items = [it for it in items if it.get("name") in allowed]
+        managed = {d.name for d in dbs}
+        items = [it for it in items if it.get("name") in allowed and it.get("name") in managed]
+        for it in items:
+            if is_admin_db_user(it.get("user")):
+                it.update(password="", connection_string="")
 
     return items
 
@@ -1852,6 +1857,9 @@ async def _ensure_sub_database_access(db: AsyncSession, user: User, db_name: str
     allowed = set(_parse_sub_resources(sub))
     if db_name not in allowed:
         raise HTTPException(status_code=403, detail=f"You do not have access to database '{db_name}'.")
+    # A website or project can share the name of a database the panel doesn't manage.
+    if not (await db.execute(select(ManagedDatabase.id).where(ManagedDatabase.name == db_name))).first():
+        raise HTTPException(status_code=404, detail="Database not found")
 
 
 @router.post("/create")
@@ -1870,13 +1878,22 @@ async def create_database(
         raise HTTPException(status_code=400, detail="Invalid database username format (letters, numbers, underscores only).")
 
     sub_owner = await _check_sub_database_quota(db, current_user, req.name)
-    if sub_owner is not None and req.user.lower() in ("root", "postgres", "mariadb.sys"):
-        raise HTTPException(
-            status_code=400,
-            detail="Sub-accounts must specify a dedicated database username (cannot use 'root' or 'postgres').",
-        )
-
     engine_low = req.engine.lower()
+    # For a sub-account, the database and its user must be new or already theirs.
+    new_db_only = new_user_only = False
+    if sub_owner is not None:
+        check_new_database(req.name, req.user, req.password or "", needs_password="sqlite" not in engine_low)
+        await ensure_names_available(db, sub_owner, req.name)
+        owned = set(_parse_sub_resources(sub_owner))
+        rows = (await db.execute(select(ManagedDatabase))).scalars().all()
+        mine = next((d for d in rows if d.name == req.name), None)
+        if mine and mine.engine != req.engine:
+            raise HTTPException(status_code=400, detail=f"Database '{req.name}' already exists on {mine.engine}.")
+        new_db_only = mine is None
+        new_user_only = not any(d.user == req.user and d.engine == req.engine and d.name in owned for d in rows)
+        if any(d.user == req.user and d.name not in owned for d in rows):
+            raise HTTPException(status_code=403, detail=f"Database username '{req.user}' is already in use. Choose a different one.")
+        req = req.model_copy(update={"host": "127.0.0.1", "port": None, "admin_user": None, "admin_password": None})
     host = req.host or "127.0.0.1"
     default_port = 5432 if "postgres" in engine_low else 3306 if ("maria" in engine_low or "mysql" in engine_low) else 27017 if "mongo" in engine_low else 0
     port = req.port if req.port is not None else default_port
@@ -1886,9 +1903,13 @@ async def create_database(
     if port == 0 or "sqlite" in engine_low:
         db_dir = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs")
         os.makedirs(db_dir, exist_ok=True)
+        if new_db_only and os.path.lexists(os.path.join(db_dir, f"{req.name}.db")):
+            raise HTTPException(status_code=403, detail=f"Database '{req.name}' is already in use. Choose a different name.")
         sqlite3.connect(os.path.join(db_dir, f"{req.name}.db")).close()
     elif "maria" in engine_low or "mysql" in engine_low:
         sql_parts = [f"CREATE DATABASE IF NOT EXISTS `{req.name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"]
+        # "_" is a wildcard in grants, so "a_b" would also match "axb".
+        grant_name = req.name.replace("_", "\\_")
         if req.user != "root":
             if pw:
                 sql_parts.append(f"CREATE USER IF NOT EXISTS '{req.user}'@'%' IDENTIFIED BY '{safe_pw}';")
@@ -1898,9 +1919,15 @@ async def create_database(
             else:
                 sql_parts.append(f"CREATE USER IF NOT EXISTS '{req.user}'@'%';")
                 sql_parts.append(f"CREATE USER IF NOT EXISTS '{req.user}'@'localhost';")
-            sql_parts.append(f"GRANT ALL PRIVILEGES ON `{req.name}`.* TO '{req.user}'@'%';")
-            sql_parts.append(f"GRANT ALL PRIVILEGES ON `{req.name}`.* TO '{req.user}'@'localhost';")
+            sql_parts.append(f"GRANT ALL PRIVILEGES ON `{grant_name}`.* TO '{req.user}'@'%';")
+            sql_parts.append(f"GRANT ALL PRIVILEGES ON `{grant_name}`.* TO '{req.user}'@'localhost';")
             sql_parts.append("FLUSH PRIVILEGES;")
+        # Without IF NOT EXISTS the server itself refuses names it already knows, and stops there.
+        if new_user_only:
+            sql_parts = [p.replace("CREATE USER IF NOT EXISTS", "CREATE USER") for p in sql_parts if not p.startswith("ALTER USER")]
+        if new_db_only:
+            sql_parts[0] = sql_parts[0].replace("IF NOT EXISTS ", "")
+            sql_parts.sort(key=lambda p: not p.startswith("CREATE USER"))
         res = await _run_mariadb_admin_sql(
             "\n".join(sql_parts),
             db=db,
@@ -1926,6 +1953,8 @@ async def create_database(
                 stmts.append(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{req.user}') THEN CREATE USER \"{req.user}\" WITH PASSWORD '{safe_pw}'; ELSE ALTER USER \"{req.user}\" WITH PASSWORD '{safe_pw}'; END IF; END $$;")
             else:
                 stmts.append(f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='{req.user}') THEN CREATE USER \"{req.user}\"; END IF; END $$;")
+        if new_user_only:
+            stmts = [f"CREATE USER \"{req.user}\" WITH PASSWORD '{safe_pw}';"]
         res_u = await _run_postgres_admin_sql("\n".join(stmts) if stmts else "SELECT 1;", db=db, host=host, port=port, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
         if not res_u["success"]:
             err_txt = res_u.get("stderr") or "Unable to connect to PostgreSQL server."
@@ -1937,7 +1966,7 @@ async def create_database(
             raise HTTPException(status_code=400, detail=f"PostgreSQL error: {err_txt}")
         owner_clause = f' OWNER "{req.user}"' if req.user != "postgres" else ""
         res_db = await _run_postgres_admin_sql(f'CREATE DATABASE "{req.name}"{owner_clause};', db=db, host=host, port=port, admin_user=req.admin_user or "postgres", admin_password=req.admin_password or "")
-        if not res_db["success"] and "already exists" not in res_db["stderr"].lower():
+        if not res_db["success"] and (new_db_only or "already exists" not in res_db["stderr"].lower()):
             raise HTTPException(status_code=400, detail=f"PostgreSQL CREATE DATABASE failed: {res_db['stderr']}")
         if sub_owner is None and req.admin_password:
             _save_db_admin_cred("postgresql", req.admin_user or "postgres", req.admin_password)
@@ -2342,7 +2371,7 @@ async def drop_database_user(engine_name: str, username: str, _admin: User = Dep
 
 
 @router.post("/login-session")
-async def login_database_session(req: DbLoginRequest):
+async def login_database_session(req: DbLoginRequest, _staff: User = Depends(require_staff)):
     low = req.engine.lower()
     if "sqlite" in low:
         db_dir = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs")
@@ -2376,7 +2405,7 @@ async def login_database_session(req: DbLoginRequest):
 
 
 @router.post("/query")
-async def execute_database_query(req: DbQueryRequest):
+async def execute_database_query(req: DbQueryRequest, _staff: User = Depends(require_staff)):
     q = req.query.strip()
     if not q:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
@@ -2445,6 +2474,13 @@ async def delete_database(
         elif "postgres" in eng:
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", target.name):
                 await _run_postgres_admin_sql(f'DROP DATABASE IF EXISTS "{target.name}";', db=db)
+        # Otherwise the customer couldn't use this username again: new users must not exist yet.
+        shared = (await db.execute(select(ManagedDatabase.id).where(ManagedDatabase.user == target.user, ManagedDatabase.id != target.id))).first()
+        if _is_sub_account_user(current_user) and not shared and not is_admin_db_user(target.user) and re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", target.user or ""):
+            if "maria" in eng or "mysql" in eng:
+                await _run_mariadb_admin_sql(f"DROP USER IF EXISTS '{target.user}'@'%'; DROP USER IF EXISTS '{target.user}'@'localhost';", db=db)
+            elif "postgres" in eng:
+                await _run_postgres_admin_sql(f'DROP ROLE IF EXISTS "{target.user}";', db=db)
         await db.delete(target)
         await db.commit()
         await _unregister_sub_database(db, current_user, db_name)
@@ -2461,7 +2497,7 @@ async def delete_database(
 
 
 @router.post("/test-connection")
-async def test_database_connection(req: TestConnectionRequest):
+async def test_database_connection(req: TestConnectionRequest, _staff: User = Depends(require_staff)):
     if _canonical_engine(req.engine or "") == "sqlite":
         return {"success": True, "message": f"SQLite embedded engine ready (v{sqlite3.sqlite_version})."}
     is_open = check_port(req.host, req.port, timeout=1.5)
@@ -2797,6 +2833,28 @@ def _ensure_phpmyadmin_signon(tool_dir: str):
         )
 
 
+async def _sub_auto_login_request(db: AsyncSession, user: User, req: AutoLoginRequest) -> AutoLoginRequest:
+    """Sub-accounts sign in to one of their own databases, with its own saved login and nothing else."""
+    from app.models.settings import Website
+
+    name = (req.database or "").split(" · ", 1)[0].strip()
+    if not name and req.site_id is not None:
+        site = await db.get(Website, req.site_id)
+        allowed = {r.lower() for r in _parse_sub_resources(await _get_sub_account_profile(db, user))}
+        if not site or (site.domain or "").lower() not in allowed:
+            raise HTTPException(status_code=403, detail="You do not have access to this website.")
+        name = str(_extract_website_db_creds(site.root or "").get("database") or "").strip()
+        if not name and site.database != "None":
+            name = (site.database or "").split(" · ", 1)[0].strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Choose one of your databases.")
+    await _ensure_sub_database_access(db, user, name)
+    row = (await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == name))).scalar_one()
+    if is_admin_db_user(row.user) or ("sqlite" not in row.engine.lower() and not row.db_password):
+        raise HTTPException(status_code=403, detail="This database has no login of its own. Ask your administrator to add one.")
+    return AutoLoginRequest(database=name, engine=row.engine, host=row.host or "127.0.0.1", port=row.port or None, username=row.user, password=row.db_password)
+
+
 @router.post("/auto-login")
 async def auto_login_database_panel(
     req: AutoLoginRequest,
@@ -2804,6 +2862,9 @@ async def auto_login_database_panel(
     db: AsyncSession = Depends(get_db),
 ):
     from app.models.settings import Website
+
+    if _is_sub_account_user(current_user):
+        req = await _sub_auto_login_request(db, current_user, req)
 
     site_creds: Dict[str, Any] = {}
     if req.site_id is not None:
@@ -2868,7 +2929,7 @@ async def auto_login_database_panel(
                 resolved_password = saved_pw
 
     # Also check any ManagedDatabase row matching this exact username (for non-root users)
-    if not resolved_password and username and username.lower() not in ("root", "postgres"):
+    if not resolved_password and not _is_sub_account_user(current_user) and username and username.lower() not in ("root", "postgres"):
         u_row = (
             await db.execute(
                 select(ManagedDatabase)
@@ -2972,7 +3033,7 @@ async def auto_login_database_panel(
 
 
 @router.get("/status")
-async def get_database_status():
+async def get_database_status(_staff: User = Depends(require_staff)):
     mariadb_info = await os_manager_factory.get_service_status("mariadb")
     mariadb_running = mariadb_info.get("is_active", False) or check_port("127.0.0.1", 3306)
     pma_info = await _detect_tool("phpmyadmin")
@@ -2989,7 +3050,7 @@ async def get_database_status():
 
 
 @router.post("/launch-phpmyadmin")
-async def launch_phpmyadmin():
+async def launch_phpmyadmin(_staff: User = Depends(require_staff)):
     info = await _detect_tool("phpmyadmin")
     if info["installed"] and info["running"]:
         return {
@@ -3017,7 +3078,7 @@ async def launch_phpmyadmin():
 
 
 @router.get("/quick-access")
-async def get_quick_access_info():
+async def get_quick_access_info(_staff: User = Depends(require_staff)):
     pma_info = await _detect_tool("phpmyadmin")
     return {
         "phpmyadmin_url": pma_info["url"],

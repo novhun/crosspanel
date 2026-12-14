@@ -309,7 +309,10 @@ async def update_profile(
 ):
     if req.display_name is not None:
         user.display_name = req.display_name
-    if req.email is not None:
+    if req.email is not None and str(req.email) != user.email:
+        # A sub-account is found by its email, so changing it would switch to someone else's resources.
+        if (user.role or "").lower() == "subaccount":
+            raise HTTPException(status_code=403, detail="Ask your administrator to change your email address.")
         # Check uniqueness
         existing = await db.execute(select(User).where(User.email == str(req.email), User.id != user.id))
         if existing.scalars().first():

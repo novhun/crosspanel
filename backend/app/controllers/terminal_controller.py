@@ -2,15 +2,31 @@ import os
 import re
 from typing import List, Optional
 from fastapi import APIRouter, Query, WebSocket, status
+from app.db.database import AsyncSessionLocal
+from app.models.user import User
 from app.services.auth_service import AuthService
 from app.services.docker_service import DockerService
 from app.services.log_service import append_panel_log
+from app.services.sub_account_guard import is_sub_account
 from app.services.terminal_service import TerminalSessionManager
 
 router = APIRouter(prefix="/terminal", tags=["Web Terminal"])
 
 _CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _ALLOWED_CONTAINER_SHELLS = {"", "auto", "/bin/bash", "/bin/sh", "/bin/ash", "/bin/zsh", "bash", "sh", "ash", "zsh"}
+
+
+async def _may_open_terminal(payload: Optional[dict]) -> bool:
+    """A terminal is a shell on the host: active staff only, and never a half-finished 2FA sign-in."""
+    if not payload or payload.get("purpose") == "2fa_login":
+        return False
+    try:
+        user_id = int(payload["sub"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, user_id)
+    return bool(user and user.status == "active" and not is_sub_account(user))
 
 
 @router.websocket("/ws")
@@ -25,7 +41,7 @@ async def websocket_terminal_endpoint(
 ):
     client_ip = websocket.client.host if websocket.client else "127.0.0.1"
     payload = AuthService.decode_jwt_token(token) if token else None
-    if not payload or "sub" not in payload:
+    if not await _may_open_terminal(payload):
         append_panel_log("Terminal", "web-terminal/auth", f"Rejected unauthorized terminal WebSocket from {client_ip}", "Warning")
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return

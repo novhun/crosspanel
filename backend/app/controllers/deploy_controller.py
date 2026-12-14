@@ -28,6 +28,7 @@ from app.models.settings import CloudConnection, DeployedApp, DeploymentRecord, 
 from app.models.user import User
 from app.services.auth_service import AuthService
 from app.services.docker_service import DockerService
+from app.services.sub_account_guard import check_domain, check_project_name
 from app.services.env_sync_service import (
     emit_sync_event,
     extract_app_env_dict,
@@ -2391,7 +2392,7 @@ def _ensure_git_conn_access(user: Optional[User], conn: GitConnection) -> None:
         raise HTTPException(status_code=403, detail="You do not have access to this Git connection.")
 
 
-async def _check_sub_deployment_quota(db: AsyncSession, user: Optional[User], clean_name: str) -> Optional[SubAccount]:
+async def _check_sub_deployment_quota(db: AsyncSession, user: Optional[User], clean_name: str, domain: Optional[str] = "") -> Optional[SubAccount]:
     if not _is_sub_account_user(user):
         return None
     assert user is not None
@@ -2404,6 +2405,7 @@ async def _check_sub_deployment_quota(db: AsyncSession, user: Optional[User], cl
                 status_code=403,
                 detail=f"Project name '{clean_name}' is already owned by another account. Choose a different name.",
             )
+        await check_domain(db, sub, domain)
         return sub
     limit = await _get_sub_deployment_limit(db, sub)
     used = await _count_sub_deployments(db, sub)
@@ -2412,6 +2414,8 @@ async def _check_sub_deployment_quota(db: AsyncSession, user: Optional[User], cl
             status_code=403,
             detail=f"Deployment quota limit reached ({used} / {limit}). Contact your administrator to increase your deployment limit.",
         )
+    await check_project_name(db, sub, clean_name)
+    await check_domain(db, sub, domain)
     return sub
 
 
@@ -4914,7 +4918,7 @@ async def deploy_from_git(
     db: AsyncSession = Depends(get_db),
 ):
     clean_name = _sanitize_project_name(req.name)
-    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name)
+    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name, req.domain)
     mode = (req.mode or "native").lower()
     runtime = _infer_runtime("git-repo", mode, req.runtime)
     method = (req.deploy_method or "Git push").strip() or "Git push"
@@ -5100,7 +5104,7 @@ async def deploy_from_zip(
     db: AsyncSession = Depends(get_db),
 ):
     clean_name = _sanitize_project_name(name)
-    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name)
+    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name, domain)
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded ZIP file is empty.")
@@ -5230,7 +5234,7 @@ async def deploy_from_zip_url(
         raise HTTPException(status_code=400, detail="Enter a valid http:// or https:// ZIP archive URL.")
 
     clean_name = _sanitize_project_name(req.name)
-    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name)
+    sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name, req.domain)
     app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
 
     try:
@@ -5451,6 +5455,8 @@ async def update_app_settings(
         dup_name = (await db.execute(select(DeployedApp).where(DeployedApp.name == new_name, DeployedApp.id != app_id))).scalar_one_or_none()
         if dup_name:
             raise HTTPException(status_code=400, detail=f"An application named '{new_name}' already exists.")
+        if _is_sub_account_user(current_user):
+            await check_project_name(db, await _get_sub_account_profile(db, current_user), new_name)
         old_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
         new_dir = os.path.join(settings.PROJECTS_DIR, new_name)
         if os.path.isdir(old_dir) and not os.path.exists(new_dir):
@@ -5459,6 +5465,8 @@ async def update_app_settings(
         app_row.name = new_name
 
     if req.domain is not None:
+        if _is_sub_account_user(current_user) and req.domain.strip().lower() != old_domain.lower():
+            await check_domain(db, await _get_sub_account_profile(db, current_user), req.domain)
         app_row.domain = req.domain.strip().lower()
     if req.repo is not None:
         app_row.source_url = req.repo.strip()
@@ -6270,14 +6278,25 @@ async def stream_sync_events(token: str = "", db: AsyncSession = Depends(get_db)
     if not user or user.status != "active":
         raise HTTPException(status_code=401, detail="Valid authentication token required for real-time sync stream.")
 
+    own = None
+    if _is_sub_account_user(user):
+        own = {r.lower() for r in _parse_sub_resources(await _get_sub_account_profile(db, user))}
+
+    def visible(evt: Dict[str, Any]) -> Dict[str, Any]:
+        """Sub-accounts still learn that something changed, but not another customer's names."""
+        names = [str(evt.get(k) or "").lower() for k in ("project_name", "domain")] if evt else []
+        if own is None or not evt or all(not n or n in own for n in names):
+            return evt
+        return {**evt, "project_name": "", "domain": ""}
+
     async def event_generator():
         q = subscribe_sync_events()
         try:
-            yield f"event: sync\ndata: {json.dumps(get_sync_state()['last_event'])}\n\n"
+            yield f"event: sync\ndata: {json.dumps(visible(get_sync_state()['last_event']))}\n\n"
             while True:
                 try:
                     evt = await asyncio.wait_for(q.get(), timeout=25.0)
-                    yield f"event: sync\ndata: {json.dumps(evt)}\n\n"
+                    yield f"event: sync\ndata: {json.dumps(visible(evt))}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         finally:

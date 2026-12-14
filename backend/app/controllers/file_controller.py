@@ -46,6 +46,9 @@ def _check_path_in_roots(path_str: str, roots: Optional[List[str]]):
     raise HTTPException(status_code=403, detail="Access restricted to your allocated website directories.")
 
 
+_NOT_PATHS = {"content", "create_only", "permanent", "mode"}
+
+
 async def _guard_subaccount_files(
     request: Request,
     current_user: User = Depends(get_current_user),
@@ -59,22 +62,21 @@ async def _guard_subaccount_files(
     q_path = request.query_params.get("path")
     if q_path:
         _check_path_in_roots(q_path, roots)
-    if request.method in ("POST", "PUT", "DELETE") and "application/json" in (request.headers.get("content-type") or ""):
+    # Uploads are forms, and check their target folder themselves.
+    if request.method != "GET" and not request.url.path.endswith("/files/upload"):
         try:
             body = await request.json()
         except Exception:
             body = None
-        if isinstance(body, dict):
-            for key in ("path", "source_path", "destination_path", "target_path", "zip_path", "new_path"):
-                val = body.get(key)
-                if isinstance(val, str) and val.strip():
-                    _check_path_in_roots(val, roots)
-            for key in ("paths", "sources"):
-                vals = body.get(key)
-                if isinstance(vals, list):
-                    for v in vals:
-                        if isinstance(v, str) and v.strip():
-                            _check_path_in_roots(v, roots)
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Invalid request.")
+        for key, val in body.items():
+            if key in _NOT_PATHS:
+                continue
+            # Anything unknown counts as a path, so a new field can't slip past this check.
+            for item in val if isinstance(val, list) else [val]:
+                if isinstance(item, str):
+                    _check_path_in_roots(item, roots)
 
 
 router = APIRouter(
@@ -322,7 +324,10 @@ async def empty_trash():
 async def upload_files(
     target_dir: str = Form(...),
     files: List[UploadFile] = File(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
+    _check_path_in_roots(target_dir, await _get_subaccount_roots(db, current_user))
     try:
         resolved_dir = FileService._resolve_path(target_dir)
         if not os.path.isdir(resolved_dir):

@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
-from app.controllers.auth_controller import get_current_user, require_admin
+from app.controllers.auth_controller import get_current_user, require_admin, require_staff
 from app.core.config import settings
 from app.db.database import get_db
 from app.models.settings import DeployedApp, SSLCertificate, SubAccount, Website
@@ -28,6 +28,7 @@ from app.services.env_sync_service import (
     sync_website_to_deployed_app,
 )
 from app.services.package_manager import PackageManagerService
+from app.services.sub_account_guard import check_domain, check_site_root
 
 router = APIRouter(prefix="/websites", tags=["Website Management"])
 
@@ -483,6 +484,10 @@ async def create_website(
                 resolved_root = os.path.join(settings.PROJECTS_DIR, app_row.name)
             if not resolved_mode:
                 resolved_mode = "Docker" if (app_row.source_url or "").lower() == "docker" else "Native"
+    if sub_owner is not None:
+        await check_domain(db, sub_owner, domain)
+        resolved_root = await check_site_root(db, sub_owner, resolved_root, domain)
+        payload.serverConfigs = {}
 
     env_text = payload.envContent if payload.envContent or not payload.envVars else payload.envVars
     row = Website(
@@ -546,9 +551,19 @@ async def update_website(
                 raise HTTPException(status_code=403, detail=f"You do not have access to deployment '{next_source}'.")
         row.source_app = next_source
 
+    next_root = payload.root.strip()
+    if _is_sub_account_user(current_user):
+        sub = await _get_sub_account_profile(db, current_user)
+        if not domain:
+            raise HTTPException(status_code=400, detail="Domain cannot be empty.")
+        if domain != old_domain:
+            await check_domain(db, sub, domain)
+        next_root = await check_site_root(db, sub, next_root, domain, current=row.root)
+        # Server configuration runs as root, so only staff may write it.
+        payload.serverConfigs = json.loads(row.server_configs or "{}")
     row.domain = domain
     row.project_type = payload.projectType
-    row.root = payload.root.strip()
+    row.root = next_root
     row.runtime = payload.runtime
     row.engine = payload.engine
     row.mode = payload.mode
@@ -861,7 +876,7 @@ def _reload_web_server(engine: str, binary_path: Optional[str]) -> Tuple[bool, s
 async def test_website_server_config(
     site_id: int,
     payload: Dict[str, Any],
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_staff),
     db: AsyncSession = Depends(get_db),
 ):
     res = await db.execute(select(Website).where(Website.id == site_id))
@@ -898,7 +913,7 @@ async def test_website_server_config(
 async def apply_website_server_config(
     site_id: int,
     payload: Dict[str, Any],
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_staff),
     db: AsyncSession = Depends(get_db),
 ):
     res = await db.execute(select(Website).where(Website.id == site_id))
@@ -1429,6 +1444,8 @@ async def connect_domain(
         dup = await db.execute(select(Website).where(Website.domain == domain, Website.id != site_id))
         if dup.scalar_one_or_none():
             raise HTTPException(status_code=400, detail="This domain is already connected to another website.")
+        if _is_sub_account_user(current_user):
+            await check_domain(db, await _get_sub_account_profile(db, current_user), domain)
         old_domain = row.domain
         row.domain = domain
         await sync_website_to_deployed_app(db, row, row.env_vars or "", bool(row.env_enabled))

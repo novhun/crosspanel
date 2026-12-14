@@ -143,7 +143,7 @@ _auth_deps = [Depends(auth_controller.get_current_user)]
 _staff_deps = [Depends(auth_controller.require_staff)]
 
 app.include_router(auth_controller.router, prefix=settings.API_PREFIX)
-app.include_router(system_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
+app.include_router(system_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(service_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(deploy_controller.router, prefix=settings.API_PREFIX, dependencies=_auth_deps)
 app.include_router(deploy_controller.public_deploy_router, prefix=settings.API_PREFIX)
