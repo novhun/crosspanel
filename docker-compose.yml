@@ -10,6 +10,9 @@ services:
     ports:
       - "8000:8000"
     environment:
+      - APP_ENV=${APP_ENV:-production}
+      - DEBUG=${DEBUG:-false}
+      - SHOW_DEMO_ACCOUNTS=${SHOW_DEMO_ACCOUNTS:-false}
       - HOST_OS=linux
       - TARGET_OS=auto
       - TERMINAL_ENABLED=true
@@ -37,6 +40,7 @@ services:
       - "5173:5173"
     environment:
       - NODE_ENV=production
+      - VITE_SHOW_DEMO_ACCOUNTS=${SHOW_DEMO_ACCOUNTS:-false}
       - PORT=5173
       - HOST=0.0.0.0
       - VITE_API_URL=http://backend:8000/api

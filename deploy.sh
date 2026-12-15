@@ -254,27 +254,51 @@ generate_secret_key() {
 }
 
 ensure_env_file() {
+    local sed_in_place
+    if [ "$(uname -s)" = "Darwin" ]; then
+        sed_in_place="darwin"
+    else
+        sed_in_place="gnu"
+    fi
+
+    _set_env_kv() {
+        local file="$1" key="$2" val="$3"
+        if grep -q "^${key}=" "$file"; then
+            if [ "$sed_in_place" = "darwin" ]; then
+                sed -i '' "s|^${key}=.*|${key}=${val}|" "$file"
+            else
+                sed -i "s|^${key}=.*|${key}=${val}|" "$file"
+            fi
+        else
+            echo "${key}=${val}" >> "$file"
+        fi
+    }
+
     if [ ! -f "$ROOT_DIR/.env" ]; then
         if [ -f "$ROOT_DIR/.env.example" ]; then
             log_info "Creating .env from .env.example..."
             cp "$ROOT_DIR/.env.example" "$ROOT_DIR/.env"
             local new_key
             new_key="$(generate_secret_key)"
-            if grep -q "^SECRET_KEY=" "$ROOT_DIR/.env"; then
-                if [ "$(uname -s)" = "Darwin" ]; then
-                    sed -i '' "s|^SECRET_KEY=.*|SECRET_KEY=${new_key}|" "$ROOT_DIR/.env"
-                else
-                    sed -i "s|^SECRET_KEY=.*|SECRET_KEY=${new_key}|" "$ROOT_DIR/.env"
-                fi
-            else
-                echo "SECRET_KEY=${new_key}" >> "$ROOT_DIR/.env"
-            fi
-            log_success "Generated production .env with unique SECRET_KEY."
+            _set_env_kv "$ROOT_DIR/.env" "SECRET_KEY" "${new_key}"
+            _set_env_kv "$ROOT_DIR/.env" "APP_ENV" "\"production\""
+            _set_env_kv "$ROOT_DIR/.env" "DEBUG" "false"
+            _set_env_kv "$ROOT_DIR/.env" "SHOW_DEMO_ACCOUNTS" "false"
+            log_success "Generated production .env with unique SECRET_KEY (Quick Demo Accounts disabled)."
         else
-            log_warn ".env.example not found; skipping .env creation."
+            log_warn ".env.example not found; creating minimal production .env..."
+            cat > "$ROOT_DIR/.env" <<EOF
+APP_ENV="production"
+DEBUG=false
+SHOW_DEMO_ACCOUNTS=false
+SECRET_KEY=$(generate_secret_key)
+EOF
         fi
     else
-        log_info "Existing .env detected; preserving configuration."
+        log_info "Existing .env detected; enforcing production mode flags..."
+        _set_env_kv "$ROOT_DIR/.env" "APP_ENV" "\"production\""
+        _set_env_kv "$ROOT_DIR/.env" "DEBUG" "false"
+        _set_env_kv "$ROOT_DIR/.env" "SHOW_DEMO_ACCOUNTS" "false"
     fi
 }
 
@@ -1472,6 +1496,9 @@ After=network.target
 Type=simple
 User=${run_user}
 WorkingDirectory=${ROOT_DIR}/backend
+Environment="APP_ENV=production"
+Environment="DEBUG=false"
+Environment="SHOW_DEMO_ACCOUNTS=false"
 EnvironmentFile=-${ROOT_DIR}/.env
 Environment="PYTHONPATH=."
 ExecStart=${ROOT_DIR}/backend/venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port ${BACKEND_PORT} --workers 2

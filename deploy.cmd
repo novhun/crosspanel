@@ -424,6 +424,7 @@ if not exist "!APP_DIR!\.env" (
         copy /y "!APP_DIR!\.env.example" "!APP_DIR!\.env" >nul
     )
 )
+powershell -NoProfile -Command "$p='!APP_DIR!\.env'; if (Test-Path $p) { $c=Get-Content $p -Raw; foreach ($kv in @(@('APP_ENV','\"production\"'),@('DEBUG','false'),@('SHOW_DEMO_ACCOUNTS','false'))) { if ($c -match ('(?m)^'+$kv[0]+'=')) { $c=[regex]::Replace($c,'(?m)^'+$kv[0]+'=.*',$kv[0]+'='+$kv[1]) } else { $c=$c.TrimEnd()+\"`r`n\"+$kv[0]+'='+$kv[1]+\"`r`n\" } }; Set-Content -Path $p -Value $c -NoNewline }" >nul 2>&1
 
 if not exist "!APP_DIR!\data\projects" mkdir "!APP_DIR!\data\projects"
 if not exist "!APP_DIR!\data\playbooks" mkdir "!APP_DIR!\data\playbooks"
@@ -478,6 +479,7 @@ if not exist "!APP_DIR!\.env" (
         copy /y "!APP_DIR!\.env.example" "!APP_DIR!\.env" >nul
     )
 )
+powershell -NoProfile -Command "$p='!APP_DIR!\.env'; if (Test-Path $p) { $c=Get-Content $p -Raw; foreach ($kv in @(@('APP_ENV','\"production\"'),@('DEBUG','false'),@('SHOW_DEMO_ACCOUNTS','false'))) { if ($c -match ('(?m)^'+$kv[0]+'=')) { $c=[regex]::Replace($c,'(?m)^'+$kv[0]+'=.*',$kv[0]+'='+$kv[1]) } else { $c=$c.TrimEnd()+\"`r`n\"+$kv[0]+'='+$kv[1]+\"`r`n\" } }; Set-Content -Path $p -Value $c -NoNewline }" >nul 2>&1
 
 if not exist "!APP_DIR!\data\projects" mkdir "!APP_DIR!\data\projects"
 if not exist "!APP_DIR!\data\playbooks" mkdir "!APP_DIR!\data\playbooks"
@@ -490,7 +492,7 @@ if errorlevel 1 (
 )
 
 echo [INFO] Starting CrossPanel Backend ^(Production^) on port 8000...
-start "CrossPanel Backend (Prod)" cmd /k "cd /d "!APP_DIR!\backend" && venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+start "CrossPanel Backend (Prod)" cmd /k "cd /d "!APP_DIR!\backend" && set APP_ENV=production && set DEBUG=false && set SHOW_DEMO_ACCOUNTS=false && venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
 
 echo [INFO] Starting CrossPanel Frontend ^(Production^) on port 5173...
 start "CrossPanel Frontend (Prod)" cmd /k "cd /d "!APP_DIR!\frontend" && set NODE_ENV=production&& set HOST=0.0.0.0&& set PORT=5173&& node .output\server\index.mjs"

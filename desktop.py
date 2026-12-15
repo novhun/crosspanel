@@ -148,6 +148,9 @@ def _start_embedded_backend(port: int = 8000):
     (data_dir / "projects").mkdir(parents=True, exist_ok=True)
     (data_dir / "playbooks").mkdir(parents=True, exist_ok=True)
 
+    os.environ.setdefault("APP_ENV", "production")
+    os.environ.setdefault("DEBUG", "false")
+    os.environ.setdefault("SHOW_DEMO_ACCOUNTS", "false")
     os.environ.setdefault("DATA_DIR", str(data_dir))
     os.environ.setdefault("PROJECTS_DIR", str(data_dir / "projects"))
     os.environ.setdefault("PLAYBOOKS_DIR", str(data_dir / "playbooks"))

@@ -5,6 +5,9 @@ WORKDIR /app
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    APP_ENV=production \
+    DEBUG=false \
+    SHOW_DEMO_ACCOUNTS=false \
     PORT=8000 \
     HOST=0.0.0.0
 
