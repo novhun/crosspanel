@@ -171,7 +171,38 @@ def _resolve_ssl_cert_paths(root: str, domain: str) -> Tuple[Optional[str], Opti
     return None, None
 
 
-def _serialize_website(row: Website) -> Dict[str, Any]:
+def _match_storage_volume(root_path: str, volumes: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    if not root_path or not volumes:
+        return None
+    norm = root_path.replace("\\", "/").rstrip("/")
+    is_win = os.name == "nt"
+    cmp_root = norm.lower() if is_win else norm
+    best: Optional[Dict[str, Any]] = None
+    best_len = -1
+    for v in volumes:
+        mp = str(v.get("mountpoint") or "").replace("\\", "/")
+        if not mp or not v.get("mounted"):
+            continue
+        cmp_mp = mp.lower() if is_win else mp
+        prefix = cmp_mp if cmp_mp.endswith("/") else cmp_mp + "/"
+        if cmp_root == cmp_mp.rstrip("/") or cmp_root == cmp_mp or cmp_root.startswith(prefix):
+            if len(cmp_mp) > best_len:
+                best_len = len(cmp_mp)
+                best = {
+                    "label": v.get("label") or mp,
+                    "mountpoint": mp,
+                    "device": v.get("device") or "",
+                    "filesystem": v.get("filesystem") or "",
+                    "is_external": bool(v.get("is_external")),
+                    "transport": v.get("transport") or "",
+                    "free_formatted": v.get("free_formatted") or "",
+                    "total_formatted": v.get("total_formatted") or "",
+                    "online": os.path.isdir(root_path) if root_path else True,
+                }
+    return best
+
+
+def _serialize_website(row: Website, volumes: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     try:
         server_configs = json.loads(row.server_configs or "{}")
     except Exception:
@@ -206,6 +237,7 @@ def _serialize_website(row: Website) -> Dict[str, Any]:
         "isWordPress": _is_wordpress_site(row),
         "sslCertPath": ssl_cert_path,
         "sslKeyPath": ssl_key_path,
+        "storageVolume": _match_storage_volume(row.root or "", volumes),
     }
 
 
@@ -240,7 +272,13 @@ async def ensure_website_for_app(
     explicit_dom = (domain or "").strip().lower()
     linked_dom = (linked_app.domain or "").strip().lower() if linked_app else ""
     final_domain = explicit_dom or linked_dom or f"{clean_slug}.localhost"
-    doc_root = app_dir or os.path.join(settings.PROJECTS_DIR, app_name)
+    linked_custom_dir = ""
+    if linked_app and linked_app.settings_json:
+        try:
+            linked_custom_dir = str(json.loads(linked_app.settings_json or "{}").get("app_dir") or "").strip()
+        except Exception:
+            linked_custom_dir = ""
+    doc_root = (app_dir or linked_custom_dir or os.path.join(settings.PROJECTS_DIR, app_name)).replace("\\", "/")
     mode_label = "Docker" if (mode or "").lower() == "docker" else "Native"
     resolved_engine = (engine or "Nginx").strip() or "Nginx"
     resolved_type = project_type or meta.get("project_type") or "Proxy Project"
@@ -346,7 +384,14 @@ async def list_websites(
             if (s.domain or "").strip().lower() in allowed_lower
             or (s.source_app and s.source_app in allowed_set)
         ]
-    return [_serialize_website(r) for r in sites]
+    volumes: Optional[List[Dict[str, Any]]] = None
+    if not _is_sub_account_user(current_user):
+        try:
+            from app.services.storage_service import StorageService
+            volumes = StorageService.list_mounted_volumes()
+        except Exception:
+            volumes = None
+    return [_serialize_website(r, volumes=volumes) for r in sites]
 
 
 def _is_sub_account_user(user: Optional[User]) -> bool:
@@ -472,7 +517,7 @@ async def create_website(
 
     resolved_project_type = payload.projectType
     resolved_target = payload.target.strip()
-    resolved_root = payload.root.strip()
+    resolved_root = payload.root.strip().replace("\\", "/")
     resolved_mode = payload.mode
     if source_app:
         app_row = (await db.execute(select(DeployedApp).where(DeployedApp.name == source_app))).scalar_one_or_none()
@@ -481,13 +526,40 @@ async def create_website(
                 resolved_target = f"http://127.0.0.1:{app_row.port}"
                 resolved_project_type = "Proxy Project"
             if not resolved_root or resolved_root == "/var/www/":
-                resolved_root = os.path.join(settings.PROJECTS_DIR, app_row.name)
+                custom_app_dir = ""
+                try:
+                    custom_app_dir = str(json.loads(app_row.settings_json or "{}").get("app_dir") or "").strip()
+                except Exception:
+                    custom_app_dir = ""
+                resolved_root = (custom_app_dir or os.path.join(settings.PROJECTS_DIR, app_row.name)).replace("\\", "/")
             if not resolved_mode:
                 resolved_mode = "Docker" if (app_row.source_url or "").lower() == "docker" else "Native"
     if sub_owner is not None:
         await check_domain(db, sub_owner, domain)
         resolved_root = await check_site_root(db, sub_owner, resolved_root, domain)
         payload.serverConfigs = {}
+    else:
+        from app.services.storage_service import StorageService, is_absolute_cross_os_path
+        if resolved_project_type == "Website":
+            if not resolved_root or resolved_root in ("/var/www", "/var/www/"):
+                safe_dom = re.sub(r"[^a-zA-Z0-9._-]+", "_", domain) or "site"
+                resolved_root = os.path.join(StorageService.get_websites_root(), safe_dom).replace("\\", "/")
+            if not is_absolute_cross_os_path(resolved_root):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Document root must be an absolute path (e.g. /var/www/site, /Volumes/HDD/websites/site, /mnt/data/site, or D:/websites/site).",
+                )
+            try:
+                resolved_root = StorageService.ensure_directory_writable(resolved_root, create=True)
+                index_name = (payload.index or "index.html").strip() or "index.html"
+                if index_name.lower().endswith(".html") and not os.listdir(resolved_root):
+                    starter = os.path.join(resolved_root, os.path.basename(index_name))
+                    with open(starter, "w", encoding="utf-8") as sf:
+                        sf.write(f"<!doctype html><html><head><meta charset='utf-8'><title>{domain}</title></head><body><h1>{domain}</h1><p>Hosted with CrossPanel on {resolved_root}</p></body></html>\n")
+            except (ValueError, PermissionError, FileNotFoundError) as exc:
+                raise HTTPException(status_code=400, detail=f"Cannot prepare document root on storage: {exc}")
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=f"Cannot access storage directory '{resolved_root}': {exc}")
 
     env_text = payload.envContent if payload.envContent or not payload.envVars else payload.envVars
     row = Website(
@@ -551,7 +623,7 @@ async def update_website(
                 raise HTTPException(status_code=403, detail=f"You do not have access to deployment '{next_source}'.")
         row.source_app = next_source
 
-    next_root = payload.root.strip()
+    next_root = payload.root.strip().replace("\\", "/")
     if _is_sub_account_user(current_user):
         sub = await _get_sub_account_profile(db, current_user)
         if not domain:
@@ -561,6 +633,13 @@ async def update_website(
         next_root = await check_site_root(db, sub, next_root, domain, current=row.root)
         # Server configuration runs as root, so only staff may write it.
         payload.serverConfigs = json.loads(row.server_configs or "{}")
+    elif payload.projectType == "Website" and next_root:
+        from app.services.storage_service import StorageService, is_absolute_cross_os_path
+        if is_absolute_cross_os_path(next_root):
+            try:
+                next_root = StorageService.ensure_directory_writable(next_root, create=True)
+            except (ValueError, PermissionError, FileNotFoundError, OSError) as exc:
+                raise HTTPException(status_code=400, detail=f"Cannot access storage directory '{next_root}': {exc}")
     row.domain = domain
     row.project_type = payload.projectType
     row.root = next_root

@@ -16,10 +16,14 @@ export const serviceApi = {
   updateMode: (serviceName: string, mode: "native" | "docker") =>
     apiClient.post<ServiceActionResult>(`/service/${serviceName}/mode`, { mode }),
 
-  install: (serviceName: string, mode?: "native" | "docker", version?: string) =>
+  install: (serviceName: string, mode?: "native" | "docker", version?: string, storagePath?: string) =>
     apiClient.post<ServiceActionResult>(
       `/service/${serviceName}/install`,
-      { mode: mode || "native", version: version || "latest" },
+      {
+        mode: mode || "native",
+        version: version || "latest",
+        ...(storagePath && storagePath.trim() ? { storage_path: storagePath.trim() } : {}),
+      },
       { timeoutMs: 1800000 }
     ),
 

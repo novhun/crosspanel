@@ -129,6 +129,8 @@ export interface DeployedApp {
   website_websocket?: boolean;
   website_project_type?: string;
   website_active?: boolean;
+  app_dir?: string;
+  storage_path?: string;
   settings?: DeployProjectSettingsPayload;
   compose_content?: string;
   created_at?: string;
@@ -243,6 +245,7 @@ export interface GitDeployPayload {
   auto_deploy?: boolean;
   git_connection_id?: number;
   async_mode?: boolean;
+  storage_path?: string;
 }
 
 export interface DeployTaskLogSnapshot {

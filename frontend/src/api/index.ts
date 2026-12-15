@@ -12,3 +12,4 @@ export * from "./tasks.api";
 export * from "./ai.api";
 export * from "./cron.api";
 export * from "./backup.api";
+export * from "./storage.api";

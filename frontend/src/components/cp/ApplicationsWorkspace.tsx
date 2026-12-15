@@ -38,6 +38,7 @@ import { XTermTerminal } from "./XTermTerminal";
 import { confirmAction, isConfirmDialogMounted } from "./ConfirmActionDialog";
 import { PageHeader, Pill, inputCls } from "./ui";
 import { SkillIcon } from "./SkillIcon";
+import { StorageDrivePicker } from "./StorageDrivePicker";
 import { deployApi } from "@/api/deploy.api";
 import { websiteApi } from "@/api/website.api";
 import type { CatalogAppStatus, InstalledProgramVersion, PortCheckResult } from "@/types/deploy.types";
@@ -933,6 +934,8 @@ export function ApplicationsWorkspace() {
   const [verCustom, setVerCustom] = useState("");
   const [verPort, setVerPort] = useState("");
   const [verBusy, setVerBusy] = useState<string | null>(null);
+  const [softwareStoragePath, setSoftwareStoragePath] = useState("");
+  const [createStoragePath, setCreateStoragePath] = useState("");
 
   // Create / Deploy New Web App Instance Modal state
   const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -1142,6 +1145,7 @@ export function ApplicationsWorkspace() {
       version,
       port: Number(app.port) || 8080,
       create_website: app.appType === "web_app",
+      ...(softwareStoragePath.trim() ? { storage_path: softwareStoragePath.trim() } : {}),
     });
     if (res.requires_terminal && res.command) {
       setPkgTerminal({ title: `Install ${app.name} ${version} (${mode === "docker" ? "Docker" : "Native OS"})`, command: res.command });
@@ -1233,6 +1237,7 @@ export function ApplicationsWorkspace() {
         redirect_https: createSsl && createRedirect,
         create_website: createWebsite,
         create_new: true,
+        ...(createStoragePath.trim() ? { storage_path: createStoragePath.trim() } : {}),
         ...(Object.keys(envVars).length > 0 ? { env_vars: envVars } : {}),
       });
       if (res.requires_terminal && res.command) {
@@ -1549,6 +1554,15 @@ export function ApplicationsWorkspace() {
               </button>
             ))}
           </div>
+
+          <StorageDrivePicker
+            purpose="software"
+            label="Target Block Storage / External HDD for Software Installs"
+            value={softwareStoragePath}
+            onChange={setSoftwareStoragePath}
+            compact
+            className="mb-4"
+          />
 
           <div className="mb-5 flex flex-wrap items-center gap-3">
             <div className="relative min-w-0 flex-[1_1_220px]">
@@ -2490,6 +2504,13 @@ export function ApplicationsWorkspace() {
                     )}
                   </div>
 
+                  <StorageDrivePicker
+                    purpose="software"
+                    label="Install Location (Block Storage / External HDD)"
+                    value={softwareStoragePath}
+                    onChange={setSoftwareStoragePath}
+                  />
+
                   <div className="flex justify-end gap-2">
                     <Button variant="outline" size="sm" onClick={() => setVersionsModal(null)}>
                       Close
@@ -2520,6 +2541,7 @@ export function ApplicationsWorkspace() {
                             mode: verMode,
                             version: targetVer,
                             ...(verMode === "docker" && Number(verPort) > 0 ? { port: Number(verPort) } : {}),
+                            ...(softwareStoragePath.trim() ? { storage_path: softwareStoragePath.trim() } : {}),
                             create_website: false,
                           });
                           if (res.requires_terminal && res.command) {
@@ -2788,6 +2810,13 @@ export function ApplicationsWorkspace() {
                 </div>
               </div>
             </div>
+
+            <StorageDrivePicker
+              purpose="projects"
+              label="App Storage Location (Block Storage / External HDD)"
+              value={createStoragePath}
+              onChange={setCreateStoragePath}
+            />
 
             <label className="block space-y-1.5 text-sm">
               <span className="text-muted-foreground">Environment Variables (optional, KEY=VALUE per line)</span>

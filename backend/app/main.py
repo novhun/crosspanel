@@ -70,6 +70,7 @@ from app.controllers import (
     ai_controller,
     cron_controller,
     backup_controller,
+    storage_controller,
 )
 
 @asynccontextmanager
@@ -78,6 +79,11 @@ async def lifespan(app: FastAPI):
     await init_db()
     async with AsyncSessionLocal() as session:
         await AuthService.ensure_default_admin(session)
+        try:
+            from app.services.storage_service import StorageService
+            await StorageService.load_from_db(session)
+        except Exception:
+            pass
     try:
         from app.services.CLI.installer import install_cli_global
         install_cli_global()
@@ -204,6 +210,7 @@ app.include_router(waf_controller.router, prefix=settings.API_PREFIX, dependenci
 app.include_router(ai_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(cron_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 app.include_router(backup_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
+app.include_router(storage_controller.router, prefix=settings.API_PREFIX, dependencies=_staff_deps)
 
 @app.get("/api/info", tags=["Health"])
 async def api_info():

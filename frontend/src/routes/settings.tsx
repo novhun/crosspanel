@@ -26,6 +26,7 @@ import {
   ExternalLink,
   Users,
   Rocket,
+  HardDrive,
 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader, Pill, inputCls } from "@/components/cp/ui";
@@ -33,6 +34,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { meta } from "@/components/cp/meta";
 import { SettingsSecurity, type SettingsSecuritySummary } from "@/components/cp/SettingsSecurity";
+import { StorageManagerPanel } from "@/components/cp/StorageManagerPanel";
 import { authApi, GeneralSettings } from "@/api/auth.api";
 import { serviceApi } from "@/api/service.api";
 import { systemApi, type UpdateCheckResponse } from "@/api/system.api";
@@ -45,7 +47,7 @@ export const Route = createFileRoute("/settings")({
   component: Page,
 });
 
-type SettingsTab = "security" | "general" | "access" | "updates" | "services";
+type SettingsTab = "security" | "general" | "storage" | "access" | "updates" | "services";
 
 const defaultSettings: GeneralSettings = {
   panel_name: "CrossPanel",
@@ -70,6 +72,7 @@ const NAV_ITEMS: Array<{
   { id: "security", label: "Security & 2FA", desc: "Authenticator, password & login URL", icon: ShieldCheck },
   { id: "access", label: "API & Sessions", desc: "Bearer tokens & sign-in audit", icon: Key },
   { id: "general", label: "General", desc: "Panel branding, OS & timezone", icon: SlidersHorizontal },
+  { id: "storage", label: "Storage & Disks", desc: "Block storage & external HDDs", icon: HardDrive },
   { id: "updates", label: "System Updates", desc: "GitHub releases & panel restart", icon: Download },
   { id: "services", label: "Managed Services", desc: "Start, stop & restart daemons", icon: Server },
 ];
@@ -521,6 +524,8 @@ function Page() {
           )}
 
           {/* Hidden summary sync when opening directly on another tab is unnecessary since default is security */}
+
+          {activeTab === "storage" && <StorageManagerPanel />}
 
           {activeTab === "general" && (
             <div className="overflow-hidden rounded-2xl border border-border bg-card/80 backdrop-blur-sm">

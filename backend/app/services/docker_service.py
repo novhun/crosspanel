@@ -1244,14 +1244,17 @@ services:
         extra_volumes: Optional[List[str]] = None,
         network: Optional[str] = None,
         task_id: Optional[str] = None,
+        storage_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         if template_key not in cls.TEMPLATES:
             return {"success": False, "message": f"Template {template_key} not found"}
 
         from app.services.env_sync_service import format_env_text
+        from app.services.storage_service import StorageService
 
         template_def = cls.TEMPLATES[template_key]
-        app_dir = os.path.join(settings.PROJECTS_DIR, app_name)
+        base_projects_dir = StorageService.get_projects_root(storage_path)
+        app_dir = os.path.join(base_projects_dir, app_name)
         os.makedirs(app_dir, exist_ok=True)
 
         combined_env = dict(template_def.get("default_env", {}))
@@ -1630,11 +1633,14 @@ services:
         service_name: str,
         version: str = "latest",
         task_id: Optional[str] = None,
+        storage_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         from app.services.package_manager import PackageManagerService
+        from app.services.storage_service import StorageService
 
-        target = cls.STANDARD_SERVICE_CONTAINERS.get(service_name.lower())
-        cname = target["container_name"] if target else f"crosspanel_{service_name.lower().replace('-', '_')}"
+        svc_key = service_name.lower()
+        target = cls.STANDARD_SERVICE_CONTAINERS.get(svc_key)
+        cname = target["container_name"] if target else f"crosspanel_{svc_key.replace('-', '_')}"
         base_image = target["image"] if target else f"{service_name}:latest"
         repo = base_image.split(":")[0]
         if version and version not in ("latest", "Latest"):
@@ -1652,6 +1658,42 @@ services:
                 "requires_terminal": False,
                 "message": "Docker daemon is not running or not installed. Start Docker or choose Native OS mode."
             }
+
+        # Bind-mount persistent data volume onto real block storage / external HDD when configured
+        volume_args: List[str] = []
+        mounted_data_path = ""
+        container_data_targets = {
+            "mariadb": "/var/lib/mysql",
+            "mysql": "/var/lib/mysql",
+            "postgresql": "/var/lib/postgresql/data",
+            "redis": "/data",
+            "mongodb": "/data/db",
+            "nginx": "/usr/share/nginx/html",
+            "apache": "/usr/local/apache2/htdocs",
+        }
+        sw_root = StorageService.get_software_root(storage_path)
+        has_custom_storage = bool(storage_path and storage_path.strip()) or (
+            os.path.abspath(sw_root) != os.path.abspath(settings.DATA_DIR)
+        )
+        if has_custom_storage and svc_key in container_data_targets:
+            host_data_dir = os.path.join(sw_root, "docker_data", svc_key)
+            try:
+                StorageService.ensure_directory_writable(host_data_dir, create=True)
+                volume_args = ["-v", f"{host_data_dir}:{container_data_targets[svc_key]}"]
+                mounted_data_path = host_data_dir.replace("\\", "/")
+                PackageManagerService._emit_log(
+                    task_id,
+                    f"Mounting persistent storage volume: {mounted_data_path} -> {container_data_targets[svc_key]}",
+                )
+            except Exception as exc:
+                return {
+                    "success": False,
+                    "docker_available": True,
+                    "container_name": cname,
+                    "image": image,
+                    "requires_terminal": False,
+                    "message": f"Cannot prepare storage path for Docker container: {exc}",
+                }
 
         PackageManagerService._emit_log(task_id, f"$ docker pull {image}")
         PackageManagerService._emit_progress(task_id, 10)
@@ -1675,7 +1717,7 @@ services:
         PackageManagerService._emit_log(task_id, f"Starting container {cname} from {image}...")
         await cls.run_cmd(["docker", "rm", "-f", cname], timeout=15.0)
         base_args = target["args"][:-1] if target else ["-p", "80:80"]
-        run_cmd = ["docker", "run", "-d", "--name", cname, "--restart", "always"] + base_args + [image]
+        run_cmd = ["docker", "run", "-d", "--name", cname, "--restart", "always"] + volume_args + base_args + [image]
         if task_id:
             run_res = await PackageManagerService.run_exec(run_cmd, timeout=60.0, task_id=task_id)
         else:
@@ -1686,10 +1728,12 @@ services:
             "docker_available": True,
             "container_name": cname,
             "image": image,
+            "install_path": mounted_data_path,
             "requires_terminal": False,
             "output": run_res["stdout"] or run_res["stderr"],
             "message": (
-                f"Docker container {cname} ({image}) installed and started."
+                f"Docker container {cname} ({image}) installed and started"
+                + (f" (data: {mounted_data_path})." if mounted_data_path else ".")
                 if run_res["success"]
                 else (run_res["stderr"] or run_res["stdout"] or "Failed to start container")
             )

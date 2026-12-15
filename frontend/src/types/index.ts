@@ -6,3 +6,4 @@ export * from "./tunnel.types";
 export * from "./database.types";
 export * from "./files.types";
 export * from "./ftp.types";
+export * from "./storage.types";

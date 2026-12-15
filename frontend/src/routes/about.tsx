@@ -15,9 +15,13 @@ import {
   XCircle,
   Package,
   GitBranch,
+  Cloud,
+  Building2,
+  BookOpen,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Panel, PageHeader, Btn, Pill, inputCls } from "@/components/cp/ui";
+import { CROSSTECH_LINKS } from "@/components/cp/CrossTechPromo";
 import { meta } from "@/components/cp/meta";
 import { systemApi, type UpdateCheckResponse } from "@/api/system.api";
 import { confirmAction } from "@/components/cp/ConfirmActionDialog";
@@ -350,21 +354,75 @@ function Page() {
             </div>
           )}
         </Panel>
-        <Panel title="Supported Platforms">
-          {[
-            { n: "Linux", i: Terminal, m: "systemd · UFW · linux-x64 release" },
-            { n: "macOS", i: Apple, m: "brew services · pf · macos-arm64 release" },
-            { n: "Windows", i: Monitor, m: "Services · Defender · windows-x64 release" },
-          ].map((o) => (
-            <div key={o.n} className="flex items-center gap-3 py-2">
-              <o.i className="h-6 w-6 text-cyan" />
-              <div>
-                <div className="font-semibold">{o.n}</div>
-                <div className="text-xs text-muted-foreground">{o.m}</div>
+        <div className="space-y-5">
+          <Panel title="Supported Platforms">
+            {[
+              { n: "Linux", i: Terminal, m: "systemd · UFW · linux-x64 release" },
+              { n: "macOS", i: Apple, m: "brew services · pf · macos-arm64 release" },
+              { n: "Windows", i: Monitor, m: "Services · Defender · windows-x64 release" },
+            ].map((o) => (
+              <div key={o.n} className="flex items-center gap-3 py-2">
+                <o.i className="h-6 w-6 text-cyan" />
+                <div>
+                  <div className="font-semibold">{o.n}</div>
+                  <div className="text-xs text-muted-foreground">{o.m}</div>
+                </div>
               </div>
+            ))}
+          </Panel>
+
+          <Panel title="CrossTech Ecosystem">
+            <div className="space-y-2.5">
+              <a
+                href={CROSSTECH_LINKS.cloud}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between gap-3 rounded-xl border border-cyan/35 bg-cyan/10 p-3 transition hover:border-cyan"
+              >
+                <div className="flex items-center gap-3">
+                  <Cloud className="h-5 w-5 shrink-0 text-cyan" />
+                  <div>
+                    <div className="text-sm font-semibold text-foreground">CrossTech Cloud</div>
+                    <div className="font-mono text-[11px] text-cyan">cloud.crosstech.asia</div>
+                  </div>
+                </div>
+                <ExternalLink className="h-4 w-4 shrink-0 text-cyan" />
+              </a>
+
+              <a
+                href={CROSSTECH_LINKS.studio}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between gap-3 rounded-xl border border-border bg-secondary/40 p-3 transition hover:border-cyan/50"
+              >
+                <div className="flex items-center gap-3">
+                  <Building2 className="h-5 w-5 shrink-0 text-primary" />
+                  <div>
+                    <div className="text-sm font-semibold text-foreground">CrossTech Studio</div>
+                    <div className="font-mono text-[11px] text-muted-foreground">crosstech.asia</div>
+                  </div>
+                </div>
+                <ExternalLink className="h-4 w-4 shrink-0 text-muted-foreground" />
+              </a>
+
+              <a
+                href={CROSSTECH_LINKS.docs}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between gap-3 rounded-xl border border-border bg-secondary/40 p-3 transition hover:border-success/50"
+              >
+                <div className="flex items-center gap-3">
+                  <BookOpen className="h-5 w-5 shrink-0 text-success" />
+                  <div>
+                    <div className="text-sm font-semibold text-foreground">Docs &amp; Guides</div>
+                    <div className="font-mono text-[11px] text-muted-foreground">crosspanel.crosstech.asia/guides</div>
+                  </div>
+                </div>
+                <ExternalLink className="h-4 w-4 shrink-0 text-muted-foreground" />
+              </a>
             </div>
-          ))}
-        </Panel>
+          </Panel>
+        </div>
       </div>
     </>
   );

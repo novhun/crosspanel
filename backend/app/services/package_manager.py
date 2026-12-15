@@ -836,14 +836,69 @@ class PackageManagerService:
     HEARTBEAT_INTERVAL: float = 30.0
 
     @classmethod
-    def managed_services_dir(cls) -> str:
-        path = os.path.join(settings.DATA_DIR, "services")
+    def _software_roots_registry_path(cls) -> str:
+        return os.path.join(settings.DATA_DIR, "software_roots.json")
+
+    @classmethod
+    def _load_software_roots(cls) -> Dict[str, str]:
+        p = cls._software_roots_registry_path()
+        if os.path.isfile(p):
+            try:
+                data = json.loads(open(p, "r", encoding="utf-8").read())
+                if isinstance(data, dict):
+                    return {str(k).lower(): str(v) for k, v in data.items() if v}
+            except Exception:
+                pass
+        return {}
+
+    @classmethod
+    def _save_software_root(cls, key: str, root_path: str) -> None:
+        if not key or not root_path:
+            return
+        data = cls._load_software_roots()
+        data[key.lower()] = os.path.abspath(root_path)
+        try:
+            os.makedirs(settings.DATA_DIR, exist_ok=True)
+            with open(cls._software_roots_registry_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError:
+            pass
+
+    @classmethod
+    def software_root(cls, override_path: Optional[str] = None, service_key: Optional[str] = None) -> str:
+        from app.services.storage_service import StorageService
+        if override_path and override_path.strip():
+            return StorageService.get_software_root(override_path)
+        if service_key:
+            recorded = cls._load_software_roots().get(service_key.lower())
+            if recorded and os.path.isdir(recorded):
+                return recorded
+        return StorageService.get_software_root()
+
+    @classmethod
+    def _all_software_roots(cls) -> List[str]:
+        roots: List[str] = []
+        seen = set()
+        candidates = [cls.software_root(), os.path.abspath(settings.DATA_DIR), *cls._load_software_roots().values()]
+        for c in candidates:
+            if not c:
+                continue
+            ab = os.path.abspath(c)
+            k = ab.lower() if os.name == "nt" else ab
+            if k not in seen and os.path.isdir(ab):
+                seen.add(k)
+                roots.append(ab)
+        return roots
+
+    @classmethod
+    def managed_services_dir(cls, storage_path: Optional[str] = None) -> str:
+        path = os.path.join(cls.software_root(storage_path), "services")
         os.makedirs(path, exist_ok=True)
         return path
 
     @classmethod
-    def managed_versions_dir(cls, key: Optional[str] = None) -> str:
-        base = os.path.join(settings.DATA_DIR, "versions")
+    def managed_versions_dir(cls, key: Optional[str] = None, storage_path: Optional[str] = None) -> str:
+        base = os.path.join(cls.software_root(storage_path, service_key=key), "versions")
         path = os.path.join(base, key.lower()) if key else base
         os.makedirs(path, exist_ok=True)
         return path
@@ -1038,9 +1093,11 @@ class PackageManagerService:
                 }
             )
 
-        # 1. CrossPanel managed side-by-side versions directory
-        ver_root = os.path.join(settings.DATA_DIR, "versions", key)
-        if os.path.isdir(ver_root):
+        # 1. CrossPanel managed side-by-side versions directory (across active + custom external storage roots)
+        for sw_root in cls._all_software_roots():
+            ver_root = os.path.join(sw_root, "versions", key)
+            if not os.path.isdir(ver_root):
+                continue
             try:
                 for entry in sorted(os.listdir(ver_root), reverse=True):
                     vdir = os.path.join(ver_root, entry)
@@ -1266,12 +1323,26 @@ class PackageManagerService:
         return found
 
     @classmethod
-    def get_service_dir(cls, service_key: str) -> str:
-        return os.path.join(cls.managed_services_dir(), service_key.lower())
+    def get_service_dir(cls, service_key: str, storage_path: Optional[str] = None) -> str:
+        if storage_path and storage_path.strip():
+            return os.path.join(cls.managed_services_dir(storage_path), service_key.lower())
+        key_low = service_key.lower()
+        recorded = cls._load_software_roots().get(key_low)
+        if recorded:
+            cand = os.path.join(recorded, "services", key_low)
+            if os.path.isdir(cand):
+                return cand
+        active_cand = os.path.join(cls.managed_services_dir(), key_low)
+        if os.path.isdir(active_cand):
+            return active_cand
+        legacy_cand = os.path.join(settings.DATA_DIR, "services", key_low)
+        if os.path.isdir(legacy_cand):
+            return legacy_cand
+        return active_cand
 
     @classmethod
     def get_service_log_path(cls, service_key: str) -> str:
-        log_dir = os.path.join(settings.DATA_DIR, "logs", "services")
+        log_dir = os.path.join(cls.software_root(service_key=service_key), "logs", "services")
         os.makedirs(log_dir, exist_ok=True)
         return os.path.join(log_dir, f"{service_key.lower()}.log")
 
@@ -1405,15 +1476,19 @@ class PackageManagerService:
 
         extra_dirs: List[str] = []
         priority_dirs: List[str] = []
-        services_root = os.path.join(settings.DATA_DIR, "services")
-        if os.path.isdir(services_root):
-            try:
-                for entry in os.listdir(services_root):
-                    sub = os.path.join(services_root, entry)
-                    if os.path.isdir(sub):
-                        extra_dirs.extend([sub, os.path.join(sub, "bin"), os.path.join(sub, "pgsql", "bin")])
-            except OSError:
-                pass
+        for sw_root in PackageManagerService._all_software_roots():
+            services_root = os.path.join(sw_root, "services")
+            if os.path.isdir(services_root):
+                try:
+                    for entry in os.listdir(services_root):
+                        sub = os.path.join(services_root, entry)
+                        if os.path.isdir(sub):
+                            extra_dirs.extend([sub, os.path.join(sub, "bin"), os.path.join(sub, "pgsql", "bin")])
+                except OSError:
+                    pass
+            for npm_sub in (os.path.join(sw_root, "npm", "bin"), os.path.join(sw_root, "npm"), os.path.join(sw_root, "bin")):
+                if os.path.isdir(npm_sub):
+                    priority_dirs.append(npm_sub)
 
         wants_java = (service_key or "").lower() == "java" or any(
             n.lower() in ("java", "javac", "java.exe") for n in names
@@ -2939,6 +3014,7 @@ class PackageManagerService:
         version: Optional[str],
         task_id: Optional[str] = None,
         progress_range: Tuple[int, int] = (0, 70),
+        storage_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Resolve and download a Windows portable ZIP into data/downloads/<key>, trying mirrors with fast timeout."""
         cls._emit_log(task_id, f"Resolving download mirrors for {spec['display_name']} (version={version or 'latest'})...")
@@ -2948,7 +3024,7 @@ class PackageManagerService:
             return {"success": False, "message": f"No Windows portable download URL found for {key}."}
 
         cls._emit_log(task_id, f"Resolved {spec['display_name']} {resolved_ver} ({len(urls)} mirror(s) available).")
-        dl_dir = os.path.join(settings.DATA_DIR, "downloads", key)
+        dl_dir = os.path.join(cls.software_root(storage_path), "downloads", key)
         os.makedirs(dl_dir, exist_ok=True)
         last_err = ""
         for idx, url in enumerate(urls, start=1):
@@ -3015,8 +3091,9 @@ class PackageManagerService:
         spec: Dict[str, Any],
         version: Optional[str],
         task_id: Optional[str] = None,
+        storage_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        dl_res = cls._download_portable_archive(key, spec, version, task_id=task_id, progress_range=(0, 70))
+        dl_res = cls._download_portable_archive(key, spec, version, task_id=task_id, progress_range=(0, 70), storage_path=storage_path)
         if not dl_res.get("success"):
             return {
                 "success": False,
@@ -3026,7 +3103,8 @@ class PackageManagerService:
                 "message": dl_res.get("message") or f"Failed to download {spec['display_name']}.",
             }
 
-        svc_dir = cls.get_service_dir(key)
+        target_root = cls.software_root(storage_path)
+        svc_dir = cls.get_service_dir(key, storage_path=target_root)
         downloaded_zip = dl_res["path"]
         used_url = dl_res["used_url"]
         resolved_ver = dl_res["version"]
@@ -3037,7 +3115,7 @@ class PackageManagerService:
             data_sub = os.path.join(svc_dir, "data")
             if key in ("mariadb", "postgresql") and os.path.isdir(data_sub):
                 cls._emit_log(task_id, f"Preserving existing {spec['display_name']} data directory...")
-                preserved_data = os.path.join(settings.DATA_DIR, "services", f".{key}_data_bak")
+                preserved_data = os.path.join(target_root, "services", f".{key}_data_bak")
                 if os.path.isdir(preserved_data):
                     shutil.rmtree(preserved_data, ignore_errors=True)
                 shutil.move(data_sub, preserved_data)
@@ -3079,6 +3157,8 @@ class PackageManagerService:
                         "version": resolved_ver,
                         "source_url": used_url,
                         "archive_path": downloaded_zip,
+                        "storage_root": target_root,
+                        "install_path": svc_dir,
                         "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     },
                     mf,
@@ -3504,11 +3584,22 @@ class PackageManagerService:
         name: str,
         version: Optional[str] = None,
         task_id: Optional[str] = None,
+        storage_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         key = name.lower()
         spec = PACKAGE_CATALOG.get(key)
         if not spec:
             return {"success": False, "requires_terminal": False, "message": f"No native installer recipe defined for '{name}'."}
+
+        resolved_storage_root = cls.software_root(storage_path)
+        if storage_path and storage_path.strip():
+            from app.services.storage_service import StorageService
+            try:
+                StorageService.ensure_directory_writable(resolved_storage_root, create=True)
+            except Exception as exc:
+                return {"success": False, "requires_terminal": False, "message": f"Selected storage path is not writable: {exc}"}
+            cls._save_software_root(key, resolved_storage_root)
+            cls._emit_log(task_id, f"Target software storage location: {resolved_storage_root}")
 
         os_name = get_os_type()
         info = await cls.detect_package(key)
@@ -3523,19 +3614,38 @@ class PackageManagerService:
             if not npm_bin:
                 return {"success": False, "requires_terminal": False, "message": "Node.js / npm is required to install this package globally. Install Node.js from Application Library first."}
             npm_pkg = spec["npm_global_pkg"]
+            use_custom_prefix = bool(storage_path and storage_path.strip()) or (os.path.abspath(resolved_storage_root) != os.path.abspath(settings.DATA_DIR))
+            npm_prefix = os.path.join(resolved_storage_root, "npm")
+            if use_custom_prefix:
+                os.makedirs(npm_prefix, exist_ok=True)
+                cls._save_software_root(key, resolved_storage_root)
             if os_name == "windows":
                 npm_env = cls._windows_ps_env()
                 npm_dir = os.path.dirname(npm_bin)
                 if npm_dir and npm_dir not in npm_env.get("PATH", ""):
                     npm_env["PATH"] = f"{npm_dir}{os.pathsep}{npm_env.get('PATH', '')}"
-                cls._emit_log(task_id, f"$ {npm_bin} install -g {npm_pkg}")
-                exec_res = await cls.run_exec([npm_bin, "install", "-g", npm_pkg], timeout=cls.DEFAULT_INSTALL_TIMEOUT, env=npm_env, task_id=task_id)
+                npm_argv = [npm_bin, "install", "-g", "--prefix", npm_prefix, npm_pkg] if use_custom_prefix else [npm_bin, "install", "-g", npm_pkg]
+                cls._emit_log(task_id, f"$ {' '.join(npm_argv)}")
+                exec_res = await cls.run_exec(npm_argv, timeout=cls.DEFAULT_INSTALL_TIMEOUT, env=npm_env, task_id=task_id)
                 res = {
                     "success": exec_res["success"],
                     "requires_terminal": False,
-                    "command": install_cmd,
+                    "command": " ".join(npm_argv),
                     "output": exec_res["stdout"] or exec_res["stderr"],
-                    "message": f"{spec['display_name']} installed globally via npm." if exec_res["success"] else (exec_res["stderr"] or exec_res["stdout"] or "npm global install failed."),
+                    "install_path": npm_prefix if use_custom_prefix else "",
+                    "message": f"{spec['display_name']} installed via npm{f' into {npm_prefix}' if use_custom_prefix else ''}." if exec_res["success"] else (exec_res["stderr"] or exec_res["stdout"] or "npm global install failed."),
+                }
+            elif use_custom_prefix:
+                npm_argv = [npm_bin, "install", "-g", "--prefix", npm_prefix, npm_pkg]
+                cls._emit_log(task_id, f"$ {' '.join(npm_argv)}")
+                exec_res = await cls.run_exec(npm_argv, timeout=cls.DEFAULT_INSTALL_TIMEOUT, task_id=task_id)
+                res = {
+                    "success": exec_res["success"],
+                    "requires_terminal": False,
+                    "command": " ".join(npm_argv),
+                    "output": exec_res["stdout"] or exec_res["stderr"],
+                    "install_path": npm_prefix,
+                    "message": f"{spec['display_name']} installed via npm into {npm_prefix}." if exec_res["success"] else (exec_res["stderr"] or exec_res["stdout"] or "npm install failed."),
                 }
             else:
                 res = await cls.run_privileged(install_cmd, display_cmd=install_cmd, timeout=cls.DEFAULT_INSTALL_TIMEOUT, task_id=task_id)
@@ -3548,13 +3658,15 @@ class PackageManagerService:
         if os_name == "windows":
             # Prefer self-contained native Windows portable ZIP install when supported (works cleanly without UAC/Admin)
             if spec.get("portable_win"):
-                cls._emit_log(task_id, f"Using Windows portable native installer for {spec['display_name']}...")
-                p_res = await asyncio.to_thread(cls._install_win_portable_sync, key, spec, version, task_id)
+                cls._emit_log(task_id, f"Using Windows portable native installer for {spec['display_name']} -> {resolved_storage_root}...")
+                p_res = await asyncio.to_thread(cls._install_win_portable_sync, key, spec, version, task_id, resolved_storage_root)
                 if p_res.get("success"):
+                    cls._save_software_root(key, resolved_storage_root)
                     after = await cls.detect_package(key)
                     p_res["installed"] = after["installed"] or bool(p_res.get("success"))
                     p_res["version"] = p_res.get("version") or after["version"]
                     p_res["manager"] = "portable"
+                    p_res["install_path"] = cls.get_service_dir(key, storage_path=resolved_storage_root)
                     return p_res
 
                 # Build a real system package manager fallback command (never execute display text like "portable install ...")
@@ -3587,6 +3699,13 @@ class PackageManagerService:
                 target_wid = cls._resolve_versioned_winget_id(key, version, wid)
                 if target_wid != wid:
                     win_cmd = win_cmd.replace(wid, target_wid)
+            # Honor custom block storage / external HDD location for winget installs when requested
+            if manager == "winget" and (bool(storage_path and storage_path.strip()) or os.path.abspath(resolved_storage_root) != os.path.abspath(settings.DATA_DIR)):
+                target_loc = os.path.join(resolved_storage_root, "services", key)
+                os.makedirs(target_loc, exist_ok=True)
+                if "--location" not in win_cmd:
+                    win_cmd = f'{win_cmd} --location "{target_loc}"'
+                cls._save_software_root(key, resolved_storage_root)
 
             res = await cls.run_privileged(win_cmd, display_cmd=win_cmd, timeout=cls.DEFAULT_INSTALL_TIMEOUT, task_id=task_id)
             after = await cls.detect_package(key)
@@ -3594,6 +3713,7 @@ class PackageManagerService:
             res["version"] = after["version"]
             res["installed_versions"] = after.get("installed_versions", [])
             res["manager"] = manager
+            res["install_path"] = os.path.join(resolved_storage_root, "services", key)
             return res
 
         if os_name == "linux":

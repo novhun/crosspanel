@@ -5,7 +5,7 @@ import stat
 import time
 import urllib.parse
 import zipfile
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import pwd
@@ -32,11 +32,17 @@ class FileService:
             return os.path.abspath(cls.DEFAULT_DIR)
         if raw == "~" or raw.startswith("~/") or raw.startswith("~\\"):
             return os.path.abspath(os.path.expanduser(raw))
+        # Ensure bare Windows drive letters like "D:" resolve to drive root "D:\\"
+        if os.name == "nt" and re.match(r"^[A-Za-z]:$", raw):
+            raw = raw + "\\"
         return os.path.abspath(raw)
 
     @staticmethod
     def _norm(path: str) -> str:
-        return path.replace("\\", "/")
+        p = path.replace("\\", "/")
+        if re.match(r"^[A-Za-z]:/?$", p):
+            return f"{p[0].upper()}:/"
+        return p
 
     @staticmethod
     def _get_owner(st: os.stat_result) -> str:
@@ -48,27 +54,57 @@ class FileService:
         return os.environ.get("USERNAME") or os.environ.get("USER") or "owner"
 
     @classmethod
+    def get_storage_drives(cls) -> List[Dict[str, Any]]:
+        """Return real block storage devices & external HDDs across Linux, macOS, and Windows."""
+        try:
+            from app.services.storage_service import StorageService
+            return StorageService.list_block_devices().get("devices") or []
+        except Exception:
+            return []
+
+    @classmethod
     def get_places(cls) -> List[Dict[str, str]]:
-        candidates = [
+        candidates: List[Tuple[str, str]] = [
             ("Home", cls.DEFAULT_DIR),
             ("Desktop", os.path.join(cls.DEFAULT_DIR, "Desktop")),
             ("CrossPanel", cls.PROJECT_ROOT),
+        ]
+        # Include active CrossPanel storage locations (websites, projects, software)
+        try:
+            from app.services.storage_service import StorageService
+            cfg = StorageService.get_storage_config()
+            if cfg.get("websites_path"):
+                candidates.append(("Websites Storage", cfg["websites_path"]))
+            if cfg.get("projects_path"):
+                candidates.append(("Apps Storage", cfg["projects_path"]))
+            if cfg.get("software_path"):
+                candidates.append(("Software Storage", cfg["software_path"]))
+        except Exception:
+            pass
+
+        candidates.extend([
             ("Filesystem Root", os.path.abspath(os.sep)),
             ("/var/www", "/var/www"),
+            ("/Volumes", "/Volumes"),
+            ("/mnt", "/mnt"),
+            ("/media", "/media"),
             ("/etc", "/etc"),
             ("/tmp", "/tmp"),
-        ]
+        ])
         seen = set()
         places: List[Dict[str, str]] = []
         for label, path in candidates:
+            if not path:
+                continue
             norm = cls._norm(os.path.abspath(path))
-            if norm not in seen and os.path.isdir(path):
-                seen.add(norm)
+            key = norm.lower() if os.name == "nt" else norm
+            if key not in seen and os.path.isdir(path):
+                seen.add(key)
                 places.append({"name": label, "path": norm})
         return places
 
     @classmethod
-    def list_dir(cls, dir_path: str = "") -> Dict[str, Any]:
+    def list_dir(cls, dir_path: str = "", include_drives: bool = True) -> Dict[str, Any]:
         target_path = cls._resolve_path(dir_path)
         if not os.path.exists(target_path):
             raise FileNotFoundError(f"Directory not found: {cls._norm(target_path)}")
@@ -107,10 +143,31 @@ class FileService:
         parent = os.path.dirname(target_path)
         parent_path = None if parent == target_path else cls._norm(parent)
 
+        drives: List[Dict[str, Any]] = []
+        current_volume: Optional[Dict[str, Any]] = None
+        if include_drives:
+            drives = cls.get_storage_drives()
+            norm_cur = cls._norm(target_path)
+            is_win = os.name == "nt"
+            cmp_cur = norm_cur.lower() if is_win else norm_cur
+            best_len = -1
+            for d in drives:
+                mp = d.get("mountpoint") or ""
+                if not d.get("mounted") or not mp:
+                    continue
+                cmp_mp = mp.lower() if is_win else mp
+                prefix = cmp_mp if cmp_mp.endswith("/") else cmp_mp + "/"
+                if cmp_cur == cmp_mp or cmp_cur.startswith(prefix):
+                    if len(cmp_mp) > best_len:
+                        best_len = len(cmp_mp)
+                        current_volume = d
+
         return {
             "current_path": cls._norm(target_path),
             "parent_path": parent_path,
             "places": cls.get_places(),
+            "drives": drives,
+            "current_volume": current_volume,
             "trash_count": cls.get_trash_count(),
             "items": items,
         }

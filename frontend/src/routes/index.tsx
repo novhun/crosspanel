@@ -39,6 +39,7 @@ import { serviceApi } from "@/api/service.api";
 import { databaseApi } from "@/api/database.api";
 import { systemApi } from "@/api/system.api";
 import { SkillIcon } from "@/components/cp/SkillIcon";
+import { CrossTechHomePromoBanner } from "@/components/cp/CrossTechPromo";
 import { confirmAction } from "@/components/cp/ConfirmActionDialog";
 
 export const Route = createFileRoute("/")({
@@ -189,6 +190,8 @@ function Dashboard() {
 
   return (
     <div className="grid gap-5 xl:grid-cols-12">
+      <CrossTechHomePromoBanner className="xl:col-span-12" />
+
       <Panel
         title="System Monitor"
         icon={Activity}
@@ -269,7 +272,7 @@ function Dashboard() {
                       )}
                     </div>
                     <div className="mt-0.5 flex items-center gap-1.5">
-                      <Pill tone={s.run_mode === "docker" ? "primary" : "cyan"}>
+                      <Pill tone={s.run_mode === "docker" ? "primary" : "muted"}>
                         {s.run_mode === "docker" ? "Docker" : "Native"}
                       </Pill>
                     </div>

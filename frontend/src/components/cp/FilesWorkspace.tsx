@@ -24,6 +24,7 @@ import {
   Loader2,
   MoreHorizontal,
   Pencil,
+  Plug,
   RefreshCw,
   RotateCcw,
   Save,
@@ -31,13 +32,17 @@ import {
   Search,
   SquareTerminal,
   Trash2,
+  Unplug,
   Upload,
+  Usb,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { toast } from "sonner";
 import { filesApi } from "@/api/files.api";
+import { storageApi } from "@/api/storage.api";
 import type { OsPlaceItem, OsTrashItem } from "@/types/files.types";
+import type { StorageDevice } from "@/types/storage.types";
 import { XTermTerminal, type XTermActions } from "./XTermTerminal";
 import { confirmAction } from "./ConfirmActionDialog";
 import { Button } from "@/components/ui/button";
@@ -164,15 +169,24 @@ function formatBytes(bytes: number): string {
 }
 
 function joinOsPath(dirPath: string, name: string): string {
-  const cleanDir = dirPath.replace(/\/+$/, "");
+  const norm = dirPath.replace(/\\/g, "/");
+  if (/^[A-Za-z]:\/?$/.test(norm)) {
+    return `${norm[0]?.toUpperCase()}:/${name}`;
+  }
+  const cleanDir = norm.replace(/\/+$/, "");
   if (!cleanDir) return `/${name}`;
   return `${cleanDir}/${name}`;
 }
 
 function parentOsPath(itemPath: string): string {
-  const idx = itemPath.lastIndexOf("/");
-  if (idx <= 0) return "/";
-  return itemPath.slice(0, idx);
+  const norm = itemPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (/^[A-Za-z]:$/.test(norm)) return `${norm}/`;
+  const idx = norm.lastIndexOf("/");
+  if (idx < 0) return "/";
+  if (idx === 0) return "/";
+  const parent = norm.slice(0, idx);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}/`;
+  return parent;
 }
 
 function getErrorMessage(err: unknown, fallback: string): string {
@@ -238,6 +252,9 @@ export function FilesWorkspace() {
   const [currentOsPath, setCurrentOsPath] = useState("");
   const [parentOsDir, setParentOsDir] = useState<string | null>(null);
   const [places, setPlaces] = useState<OsPlaceItem[]>([]);
+  const [drives, setDrives] = useState<StorageDevice[]>([]);
+  const [currentVolume, setCurrentVolume] = useState<StorageDevice | null>(null);
+  const [driveBusyId, setDriveBusyId] = useState<string | null>(null);
   const [osHistory, setOsHistory] = useState<string[]>([]);
   const [osPosition, setOsPosition] = useState(0);
 
@@ -310,6 +327,8 @@ export function FilesWorkspace() {
       setCurrentOsPath(data.current_path);
       setParentOsDir(data.parent_path);
       if (data.places) setPlaces(data.places);
+      if (Array.isArray(data.drives)) setDrives(data.drives);
+      setCurrentVolume(data.current_volume ?? null);
       if (typeof data.trash_count === "number") setTrashCount(data.trash_count);
       setPathDraft(data.current_path);
       setSelected([]);
@@ -434,9 +453,64 @@ export function FilesWorkspace() {
     }
   }
 
+  async function handleMountDrive(drive: StorageDevice) {
+    setDriveBusyId(drive.id);
+    try {
+      const res = await storageApi.mount({
+        device: drive.device,
+        disk_number: drive.disk_number ?? undefined,
+        partition_number: drive.partition_number ?? undefined,
+      });
+      if (res.success) {
+        toast.success(res.message || `Mounted ${drive.label}`);
+        await loadOsDirectory(res.mountpoint || currentOsPath, Boolean(res.mountpoint));
+      } else {
+        toast.error(res.message || `Failed to mount ${drive.label}`);
+      }
+    } catch (err) {
+      toast.error(getErrorMessage(err, `Failed to mount ${drive.label}`));
+    } finally {
+      setDriveBusyId(null);
+    }
+  }
+
+  async function handleUnmountDrive(drive: StorageDevice) {
+    const confirmed = await confirmAction({
+      title: `${drive.is_external ? "Safely Eject" : "Unmount"} ${drive.label}?`,
+      description: `Confirm ${drive.is_external ? "ejecting" : "unmounting"} ${drive.label} (${drive.mountpoint}).`,
+      target: `${drive.device} → ${drive.mountpoint}`,
+      category: "Block Storage",
+      impact: "Open files or running services on this drive will lose access until remounted.",
+      tone: "warning",
+      confirmLabel: drive.is_external ? "Yes, Eject Drive" : "Yes, Unmount",
+    });
+    if (!confirmed) return;
+    setDriveBusyId(drive.id);
+    try {
+      const res = await storageApi.unmount({
+        device: drive.is_external ? drive.whole_disk || drive.device : drive.device,
+        mountpoint: drive.mountpoint,
+        eject: drive.is_external,
+      });
+      if (res.success) {
+        toast.success(res.message || `Unmounted ${drive.label}`);
+        const browsingThisDrive = currentOsPath.toLowerCase().startsWith(drive.mountpoint.toLowerCase());
+        await loadOsDirectory(browsingThisDrive ? "" : currentOsPath, browsingThisDrive);
+      } else {
+        toast.error(res.message || `Failed to unmount ${drive.label}`);
+      }
+    } catch (err) {
+      toast.error(getErrorMessage(err, `Failed to unmount ${drive.label}`));
+    } finally {
+      setDriveBusyId(null);
+    }
+  }
+
   useEffect(() => {
     if (!isTestMode) {
-      loadOsDirectory("", true);
+      const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+      const initialPath = params?.get("path") || "";
+      loadOsDirectory(initialPath, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -990,10 +1064,111 @@ export function FilesWorkspace() {
           </div>
         </div>
 
-        <div className="grid min-h-[440px] min-w-0 lg:grid-cols-[210px_minmax(0,1fr)]">
+        <div className="grid min-h-[440px] min-w-0 lg:grid-cols-[240px_minmax(0,1fr)]">
           <aside className="hidden border-r border-border p-3 lg:block">
             {isLive ? (
               <>
+                {drives.length > 0 && (
+                  <div className="mb-5">
+                    <div className="mb-2 flex items-center justify-between px-2">
+                      <p className="text-xs font-semibold text-muted-foreground">DRIVES &amp; EXTERNAL HDD</p>
+                      <button
+                        type="button"
+                        onClick={() => loadOsDirectory(currentOsPath, false)}
+                        title="Rescan attached drives"
+                        className="text-muted-foreground hover:text-foreground"
+                      >
+                        <RefreshCw className="size-3" />
+                      </button>
+                    </div>
+                    <div className="space-y-1.5">
+                      {drives.map((drive) => {
+                        const activeDrive =
+                          !trashMode &&
+                          Boolean(drive.mountpoint) &&
+                          currentVolume?.id === drive.id;
+                        const isBusyDrive = driveBusyId === drive.id;
+                        return (
+                          <div
+                            key={drive.id}
+                            className={`rounded-lg border p-2 transition-colors ${
+                              activeDrive
+                                ? "border-primary/60 bg-primary/10"
+                                : "border-border/60 bg-secondary/20 hover:border-border"
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={!drive.mounted}
+                                onClick={() => drive.mounted && drive.mountpoint && loadOsDirectory(drive.mountpoint, true)}
+                                className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default disabled:opacity-75"
+                                title={`${drive.label} (${drive.mountpoint || drive.device}) · ${drive.filesystem}`}
+                              >
+                                {drive.is_external ? (
+                                  <Usb className="size-4 shrink-0 text-success" />
+                                ) : (
+                                  <HardDrive className="size-4 shrink-0 text-cyan" />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate text-xs font-medium text-foreground">
+                                    {drive.label}
+                                  </div>
+                                  <div className="truncate font-mono text-[10px] text-muted-foreground">
+                                    {drive.mounted ? drive.mountpoint : `${drive.device} · Unmounted`}
+                                  </div>
+                                </div>
+                              </button>
+                              {drive.mounted && drive.can_unmount && (
+                                <button
+                                  type="button"
+                                  disabled={isBusyDrive}
+                                  onClick={() => handleUnmountDrive(drive)}
+                                  title={drive.is_external ? "Safely eject drive" : "Unmount drive"}
+                                  className="rounded p-1 text-muted-foreground hover:bg-secondary hover:text-warning"
+                                >
+                                  {isBusyDrive ? <Loader2 className="size-3 animate-spin" /> : <Unplug className="size-3" />}
+                                </button>
+                              )}
+                              {!drive.mounted && drive.can_mount && (
+                                <button
+                                  type="button"
+                                  disabled={isBusyDrive}
+                                  onClick={() => handleMountDrive(drive)}
+                                  title="Mount block device"
+                                  className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-cyan hover:bg-primary/25"
+                                >
+                                  {isBusyDrive ? <Loader2 className="size-3 animate-spin" /> : <Plug className="size-3" />}
+                                </button>
+                              )}
+                            </div>
+                            {drive.mounted && drive.total_bytes > 0 && (
+                              <div className="mt-1.5 space-y-1">
+                                <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      drive.percent >= 90
+                                        ? "bg-destructive"
+                                        : drive.is_external
+                                        ? "bg-success"
+                                        : "bg-cyan"
+                                    }`}
+                                    style={{ width: `${Math.min(100, Math.max(3, drive.percent))}%` }}
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                                  <span>{drive.free_formatted} free</span>
+                                  <span>{drive.filesystem}</span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <p className="mb-3 px-2 text-xs font-semibold text-muted-foreground">OS PLACES</p>
                 <div className="space-y-1">
                   {places.map((place) => (
@@ -1068,6 +1243,54 @@ export function FilesWorkspace() {
           </aside>
 
           <div className="min-w-0">
+            {isLive && !trashMode && (currentVolume || drives.length > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-secondary/20 px-4 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {currentVolume && (
+                    <>
+                      {currentVolume.is_external ? (
+                        <Usb className="size-3.5 text-success" />
+                      ) : (
+                        <HardDrive className="size-3.5 text-cyan" />
+                      )}
+                      <span className="font-semibold text-foreground">{currentVolume.label}</span>
+                      <span className="rounded bg-secondary px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                        {currentVolume.filesystem} · {currentVolume.transport}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {currentVolume.free_formatted} free / {currentVolume.total_formatted} ({currentVolume.percent}%)
+                      </span>
+                      {!currentVolume.writable && (
+                        <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">
+                          Read-Only
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+                {drives.filter((d) => d.mounted).length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1 lg:hidden">
+                    {drives
+                      .filter((d) => d.mounted && d.mountpoint)
+                      .map((drive) => (
+                        <button
+                          key={drive.id}
+                          type="button"
+                          onClick={() => loadOsDirectory(drive.mountpoint, true)}
+                          className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] ${
+                            currentVolume?.id === drive.id
+                              ? "border-primary bg-primary/15 text-foreground font-medium"
+                              : "border-border bg-background/60 text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {drive.is_external ? <Usb className="size-3 text-success" /> : <HardDrive className="size-3 text-cyan" />}
+                          <span>{drive.label}</span>
+                        </button>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
             {trashMode ? (
               <>
                 {(() => {

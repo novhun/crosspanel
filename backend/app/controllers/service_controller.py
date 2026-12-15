@@ -32,6 +32,7 @@ class ServiceActionRequest(BaseModel):
 class InstallRequest(BaseModel):
     mode: str = "native"
     version: Optional[str] = "latest"
+    storage_path: Optional[str] = None
 
 
 class UninstallRequest(BaseModel):
@@ -711,9 +712,23 @@ async def install_service_endpoint(
             if not _SUPPORTS_DOCKER.get(canon, canon != "docker"):
                 TaskQueueManager.complete_task(task_id, success=False, message=f"{service_name} does not support Docker mode")
                 raise HTTPException(status_code=400, detail=f"{service_name} does not support Docker mode")
-            res = await DockerService.install_service_container(canon, req.version or "latest", task_id=task_id)
+            res = await DockerService.install_service_container(
+                canon,
+                req.version or "latest",
+                task_id=task_id,
+                storage_path=req.storage_path,
+            )
         else:
-            res = await os_manager_factory.install_service(canon, version=req.version, task_id=task_id)
+            if req.storage_path and req.storage_path.strip():
+                from app.services.package_manager import PackageManagerService
+                res = await PackageManagerService.install_package(
+                    canon,
+                    version=req.version,
+                    task_id=task_id,
+                    storage_path=req.storage_path,
+                )
+            else:
+                res = await os_manager_factory.install_service(canon, version=req.version, task_id=task_id)
     except HTTPException:
         raise
     except Exception as exc:
@@ -736,6 +751,7 @@ async def install_service_endpoint(
         "requires_terminal": bool(res.get("requires_terminal", False)),
         "command": res.get("command") or "",
         "output": res.get("output") or "",
+        "install_path": res.get("install_path") or "",
         "message": res.get("message") or "",
     }
 
@@ -763,6 +779,7 @@ async def uninstall_service_endpoint(
         "requires_terminal": bool(res.get("requires_terminal", False)),
         "command": res.get("command") or "",
         "output": res.get("output") or "",
+        "install_path": res.get("install_path") or "",
         "message": res.get("message") or "",
     }
 

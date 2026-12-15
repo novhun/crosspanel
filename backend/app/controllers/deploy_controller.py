@@ -96,6 +96,7 @@ class OneClickDeployRequest(BaseModel):
     port: int
     mode: str = "docker"
     env_vars: Optional[Dict[str, str]] = None
+    storage_path: Optional[str] = None
 
 
 class CatalogInstallRequest(BaseModel):
@@ -111,6 +112,7 @@ class CatalogInstallRequest(BaseModel):
     create_website: Optional[bool] = None
     create_new: Optional[bool] = False
     env_vars: Optional[Dict[str, str]] = None
+    storage_path: Optional[str] = None
 
 
 class CatalogUninstallRequest(BaseModel):
@@ -140,6 +142,7 @@ class ZipUrlDeployRequest(BaseModel):
     runtime: Optional[str] = "Static site"
     domain: Optional[str] = None
     async_mode: Optional[bool] = True
+    storage_path: Optional[str] = None
 
 
 class GitDeployRequest(BaseModel):
@@ -162,6 +165,7 @@ class GitDeployRequest(BaseModel):
     auto_deploy: Optional[bool] = True
     git_connection_id: Optional[int] = None
     async_mode: Optional[bool] = False
+    storage_path: Optional[str] = None
 
 
 class GitProviderConnectRequest(BaseModel):
@@ -2169,6 +2173,32 @@ def _serialize_project_settings(row: DeployedApp) -> Dict[str, Any]:
     }
 
 
+def _get_app_dir(row: DeployedApp) -> str:
+    """Resolve an app's real directory (honoring custom block storage / external HDD path when configured)."""
+    extra = _parse_settings_json(row)
+    custom_dir = str(extra.get("app_dir") or "").strip()
+    if custom_dir:
+        return custom_dir
+    from app.services.storage_service import StorageService
+    return os.path.join(StorageService.get_projects_root(), row.name)
+
+
+def _resolve_new_app_dir(clean_name: str, storage_path: Optional[str] = None) -> str:
+    from app.services.storage_service import StorageService
+    if storage_path and storage_path.strip():
+        base = StorageService.ensure_directory_writable(storage_path.strip(), create=True)
+        return os.path.join(base, clean_name)
+    return os.path.join(StorageService.get_projects_root(), clean_name)
+
+
+def _set_app_dir_metadata(row: DeployedApp, app_dir: str, storage_path: Optional[str] = None) -> None:
+    extra = _parse_settings_json(row)
+    extra["app_dir"] = app_dir.replace("\\", "/")
+    if storage_path and storage_path.strip():
+        extra["storage_path"] = storage_path.strip().replace("\\", "/")
+    row.settings_json = json.dumps(extra)
+
+
 async def _serialize_app(
     row: DeployedApp,
     is_docker_up: bool,
@@ -2186,7 +2216,7 @@ async def _serialize_app(
         app_type = "web_app"
 
     running = row.status == "running"
-    app_dir = os.path.join(settings.PROJECTS_DIR, row.name)
+    app_dir = _get_app_dir(row)
     has_instance_manifest = os.path.isfile(os.path.join(app_dir, ".crosspanel_manifest.json"))
     if row.status != "failed":
         if mode == "native":
@@ -2285,6 +2315,8 @@ async def _serialize_app(
         "website_websocket": bool(website_row.websocket) if website_row else bool(extra_settings.get("websocket", True)),
         "website_project_type": website_row.project_type if website_row else "Proxy Project",
         "website_active": bool(website_row.active) if website_row else (status_out == "running"),
+        "app_dir": app_dir.replace("\\", "/"),
+        "storage_path": str(extra_settings.get("storage_path") or ""),
         "settings": _serialize_project_settings(row),
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
@@ -3524,6 +3556,7 @@ async def _install_native_app(
     version: str,
     task_id: Optional[str] = None,
     env_vars: Optional[Dict[str, str]] = None,
+    storage_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     kind = spec["native_kind"]
     slug = spec["slug"]
@@ -3536,11 +3569,16 @@ async def _install_native_app(
             "message": f"{spec['name']} runs as a Docker container. Switch Execution Engine to Docker.",
         }
 
-    # Pure system programs / runtimes / daemons install natively via PackageManagerService (supports multi-version!)
+    # Pure system programs / runtimes / daemons install natively via PackageManagerService (supports multi-version & external storage!)
     if kind == "os_package" and app_type == "program":
-        return await PackageManagerService.install_package(spec["pkg_key"], version=version, task_id=task_id)
+        return await PackageManagerService.install_package(
+            spec["pkg_key"],
+            version=version,
+            task_id=task_id,
+            storage_path=storage_path,
+        )
 
-    app_dir = os.path.join(settings.PROJECTS_DIR, instance_name)
+    app_dir = _resolve_new_app_dir(instance_name, storage_path)
     os.makedirs(app_dir, exist_ok=True)
     log_file = os.path.join(app_dir, "runtime.log")
     proc_env = dict(os.environ)
@@ -4405,6 +4443,7 @@ async def install_catalog_app(
                 req_version,
                 task_id=task_id,
                 env_vars=req.env_vars,
+                storage_path=req.storage_path,
             )
         except Exception as exc:
             TaskQueueManager.append_log(task_id, f"[ERROR] {exc}")
@@ -4437,10 +4476,16 @@ async def install_catalog_app(
                 port,
                 env_vars=req.env_vars,
                 version=req_version,
+                storage_path=req.storage_path,
             )
             compose_yaml = res.get("compose_yaml", "")
         else:
-            res = await DockerService.install_service_container(tmpl, req_version, task_id=task_id)
+            res = await DockerService.install_service_container(
+                tmpl,
+                req_version,
+                task_id=task_id,
+                storage_path=req.storage_path,
+            )
             compose_yaml = ""
         if not res.get("success"):
             TaskQueueManager.complete_task(task_id, success=False, message=res.get("message") or "Docker installation failed.")
@@ -4456,12 +4501,15 @@ async def install_catalog_app(
             }
         container_id = res.get("container_name") or f"crosspanel_{instance_name}"
 
+    resolved_app_dir = str(res.get("app_dir") or res.get("install_path") or "").replace("\\", "/")
     extra_json = json.dumps(
         {
             "engine": req.engine or "Nginx",
             "https": bool(req.ssl),
             "redirectHttps": bool(req.ssl and req.redirect_https),
             "websocket": True,
+            **({"app_dir": resolved_app_dir} if resolved_app_dir else {}),
+            **({"storage_path": req.storage_path.strip().replace("\\", "/")} if (req.storage_path and req.storage_path.strip()) else {}),
         }
     )
 
@@ -4546,6 +4594,7 @@ async def install_catalog_app(
         "website_id": website_row.id if website_row else None,
         "website_domain": website_row.domain if website_row else None,
         "installed_versions": res.get("installed_versions"),
+        "install_path": resolved_app_dir,
         "message": res.get("message") or f"{spec['name']} installed cleanly ({mode}).",
         "app": await _serialize_app(app_row, await DockerService.is_docker_running(), website_row=website_row),
     }
@@ -4653,7 +4702,7 @@ async def deploy_one_click(
     spec = _resolve_spec(req.template_name)
     mode = req.mode.lower()
     if mode == "native":
-        res = await _install_native_app(spec, clean_name, req.port, "latest")
+        res = await _install_native_app(spec, clean_name, req.port, "latest", storage_path=req.storage_path)
         if not res.get("success"):
             raise HTTPException(status_code=400, detail=res.get("message") or "Native deploy failed")
         new_app = DeployedApp(
@@ -4668,12 +4717,20 @@ async def deploy_one_click(
             webhook_token=f"cpdep_{secrets.token_hex(12)}",
             env_vars=json.dumps(req.env_vars or {}),
         )
+        if res.get("app_dir"):
+            _set_app_dir_metadata(new_app, res["app_dir"], req.storage_path)
         db.add(new_app)
         await db.commit()
         await db.refresh(new_app)
         return {"success": True, "mode": "native", "app": new_app, "message": res.get("message")}
 
-    result = await DockerService.deploy_template(clean_name, spec.get("docker_template") or req.template_name, req.port, req.env_vars)
+    result = await DockerService.deploy_template(
+        clean_name,
+        spec.get("docker_template") or req.template_name,
+        req.port,
+        req.env_vars,
+        storage_path=req.storage_path,
+    )
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("message", "Deploy failed"))
 
@@ -4690,6 +4747,8 @@ async def deploy_one_click(
         compose_content=result.get("compose_yaml", ""),
         env_vars=json.dumps(req.env_vars or {}),
     )
+    if result.get("app_dir"):
+        _set_app_dir_metadata(new_app, result["app_dir"], req.storage_path)
     db.add(new_app)
     await db.commit()
     await db.refresh(new_app)
@@ -4922,7 +4981,10 @@ async def deploy_from_git(
     mode = (req.mode or "native").lower()
     runtime = _infer_runtime("git-repo", mode, req.runtime)
     method = (req.deploy_method or "Git push").strip() or "Git push"
-    app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
+    try:
+        app_dir = _resolve_new_app_dir(clean_name, req.storage_path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     task_id = TaskQueueManager.create_task(f"Deploy {clean_name} ({method})", category="deploy")
     TaskQueueManager.append_log(task_id, f"Deploying '{clean_name}' via {method} ({runtime}, mode={mode})...")
@@ -5018,6 +5080,7 @@ async def deploy_from_git(
             env_vars=json.dumps(initial_env),
         )
         _apply_production_env(app_row, initial_env)
+        _set_app_dir_metadata(app_row, app_dir, req.storage_path)
         db.add(app_row)
         await db.commit()
         await db.refresh(app_row)
@@ -5100,6 +5163,7 @@ async def deploy_from_zip(
     output_directory: str = Form(""),
     env_vars: str = Form("{}"),
     async_mode: bool = Form(False),
+    storage_path: str = Form(""),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -5109,7 +5173,10 @@ async def deploy_from_zip(
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded ZIP file is empty.")
 
-    app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
+    try:
+        app_dir = _resolve_new_app_dir(clean_name, storage_path or None)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     _extract_zip_bytes_to_dir(raw_bytes, app_dir)
 
     parsed_env: Dict[str, str] = {}
@@ -5162,6 +5229,7 @@ async def deploy_from_zip(
             env_vars=json.dumps(parsed_env),
         )
         _apply_production_env(app_row, parsed_env)
+        _set_app_dir_metadata(app_row, app_dir, storage_path or None)
         db.add(app_row)
         await db.commit()
         await db.refresh(app_row)
@@ -5235,7 +5303,10 @@ async def deploy_from_zip_url(
 
     clean_name = _sanitize_project_name(req.name)
     sub_owner = await _check_sub_deployment_quota(db, current_user, clean_name, req.domain)
-    app_dir = os.path.join(settings.PROJECTS_DIR, clean_name)
+    try:
+        app_dir = _resolve_new_app_dir(clean_name, req.storage_path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     try:
         async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
@@ -5285,6 +5356,7 @@ async def deploy_from_zip_url(
             builds_count=0,
             env_vars=json.dumps({}),
         )
+        _set_app_dir_metadata(app_row, app_dir, req.storage_path)
         db.add(app_row)
         await db.commit()
         await db.refresh(app_row)
@@ -5334,7 +5406,7 @@ async def deploy_from_zip_url(
 
 async def _redeploy_app_internal(db: AsyncSession, app_row: DeployedApp, trigger_method: str) -> Dict[str, Any]:
     task_id = TaskQueueManager.create_task(f"Redeploy {app_row.name} ({trigger_method})", category="deploy")
-    app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
+    app_dir = _get_app_dir(app_row)
     os.makedirs(app_dir, exist_ok=True)
 
     # Pull latest git commits if repo URL exists
@@ -5379,7 +5451,7 @@ async def redeploy_app(
     if async_mode:
         trigger_method = app_row.deploy_method or "Git push"
         task_id = TaskQueueManager.create_task(f"Redeploy {app_row.name} ({trigger_method})", category="deploy")
-        app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
+        app_dir = _get_app_dir(app_row)
         os.makedirs(app_dir, exist_ok=True)
         app_row.status = "building"
         await db.commit()
@@ -5457,11 +5529,12 @@ async def update_app_settings(
             raise HTTPException(status_code=400, detail=f"An application named '{new_name}' already exists.")
         if _is_sub_account_user(current_user):
             await check_project_name(db, await _get_sub_account_profile(db, current_user), new_name)
-        old_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
-        new_dir = os.path.join(settings.PROJECTS_DIR, new_name)
+        old_dir = _get_app_dir(app_row)
+        new_dir = os.path.join(os.path.dirname(old_dir), new_name)
         if os.path.isdir(old_dir) and not os.path.exists(new_dir):
             _kill_pid(old_dir)
             shutil.move(old_dir, new_dir)
+            _set_app_dir_metadata(app_row, new_dir)
         app_row.name = new_name
 
     if req.domain is not None:
@@ -5507,7 +5580,7 @@ async def update_app_settings(
     app_row.settings_json = json.dumps(extra)
     app_row.updated_at = datetime.utcnow()
 
-    app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
+    app_dir = _get_app_dir(app_row)
     os.makedirs(app_dir, exist_ok=True)
     work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
     os.makedirs(work_dir, exist_ok=True)
@@ -5641,7 +5714,7 @@ async def update_app_env(
 
     app_row.updated_at = datetime.utcnow()
 
-    app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
+    app_dir = _get_app_dir(app_row)
     os.makedirs(app_dir, exist_ok=True)
     work_dir = _safe_work_dir(app_dir, app_row.root_directory or "./")
     os.makedirs(work_dir, exist_ok=True)
@@ -5680,7 +5753,7 @@ async def control_app(
     await _ensure_deploy_app_access(db, current_user, app_row)
 
     mode = "native" if app_row.source_url == "native" or (app_row.container_id or "").startswith("native:") else "docker"
-    app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
+    app_dir = _get_app_dir(app_row)
 
     if mode == "native":
         spec = _resolve_spec(app_row.template_name)
@@ -5875,7 +5948,7 @@ async def delete_app(
     await _ensure_deploy_app_access(db, current_user, app_row)
 
     mode = "native" if app_row.source_url == "native" or (app_row.container_id or "").startswith("native:") else "docker"
-    app_dir = os.path.join(settings.PROJECTS_DIR, app_row.name)
+    app_dir = _get_app_dir(app_row)
     _kill_pid(app_dir)
 
     if mode == "docker":
@@ -5911,11 +5984,12 @@ async def get_app_logs(
     await _ensure_deploy_app_access(db, current_user, app_row)
 
     chunks: List[str] = []
-    build_log = os.path.join(settings.PROJECTS_DIR, app_row.name, "build.log")
+    app_dir = _get_app_dir(app_row)
+    build_log = os.path.join(app_dir, "build.log")
     if os.path.isfile(build_log):
         chunks.append("── BUILD LOG ──\n" + "\n".join(open(build_log, "r", encoding="utf-8", errors="replace").read().splitlines()[-lines:]))
 
-    log_file = os.path.join(settings.PROJECTS_DIR, app_row.name, "runtime.log")
+    log_file = os.path.join(app_dir, "runtime.log")
     if os.path.isfile(log_file):
         text = open(log_file, "r", encoding="utf-8", errors="replace").read()
         chunks.append("── RUNTIME LOG ──\n" + ("\n".join(text.splitlines()[-lines:]) or "No runtime output yet."))

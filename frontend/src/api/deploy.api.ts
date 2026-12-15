@@ -92,6 +92,7 @@ export const deployApi = {
     create_website?: boolean;
     create_new?: boolean;
     env_vars?: Record<string, string>;
+    storage_path?: string;
   }) => apiClient.post<DeployInstallResponse>("/deploy/install", payload, { timeoutMs: 1800000 }),
 
   uninstallApp: (payload: {
@@ -116,6 +117,7 @@ export const deployApi = {
     port: number;
     mode?: "native" | "docker";
     env_vars?: Record<string, string>;
+    storage_path?: string;
   }) =>
     apiClient.post<{ success: boolean; app: DeployedApp; mode?: string; message?: string }>(
       "/deploy/one-click",
@@ -146,6 +148,7 @@ export const deployApi = {
     runtime?: string;
     domain?: string;
     async_mode?: boolean;
+    storage_path?: string;
   }) =>
     apiClient.post<DeployExecutionResponse>("/deploy/zip-url", payload, { timeoutMs: 180000 }),
 

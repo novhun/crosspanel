@@ -109,7 +109,7 @@ async def list_directory(
             return {"path": "/", "items": entries, "parent": "/"}
         _check_path_in_roots(path or "", roots)
     try:
-        return FileService.list_dir(path or "")
+        return FileService.list_dir(path or "", include_drives=(roots is None))
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except PermissionError as e:

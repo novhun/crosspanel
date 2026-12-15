@@ -125,7 +125,16 @@ describe("Website preview settings", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Hosting" }));
     fireEvent.change(screen.getByLabelText("Document root"), { target: { value: "relative/path" } });
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Add Website" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("Document root must be an absolute path starting with /.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Document root must be an absolute path");
+  });
+  it("accepts Windows and external HDD absolute document roots", () => {
+    render(<WebsiteWorkspace />);
+    fireEvent.click(screen.getByRole("button", { name: "Add Website" }));
+    fireEvent.change(screen.getByLabelText("Domain"), { target: { value: "hdd.example.com" } });
+    fireEvent.click(screen.getByRole("tab", { name: "Hosting" }));
+    fireEvent.change(screen.getByLabelText("Document root"), { target: { value: "D:/CrossPanel/websites/hdd.example.com" } });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Add Website" }));
+    expect(screen.getByRole("heading", { name: "hdd.example.com" })).toBeInTheDocument();
   });
   it("disables HTTPS redirect when HTTPS is turned off", () => {
     render(<WebsiteWorkspace />);

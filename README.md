@@ -264,6 +264,7 @@ cd backend && ./run.sh
 Build standalone native desktop + embedded FastAPI installers (no Python or Node.js required on the target PC) or portable archives directly into `release_dist/`:
 
 - **Windows (`build.cmd`)**:
+
   ```powershell
   .\build.cmd exe                   # Build standalone CrossPanel-vX.Y.Z-windows-x64.exe (+ Setup .exe if Inno Setup installed)
   .\build.cmd native                # Auto-detect host OS (.exe on Windows)
@@ -274,12 +275,14 @@ Build standalone native desktop + embedded FastAPI installers (no Python or Node
   .\build.cmd clean                 # Remove .output, dist, and release_dist
   ```
 - **macOS (`build.sh`)**:
+
   ```bash
   ./build.sh dmg                    # Build drag-and-drop CrossPanel-vX.Y.Z-macos-<arch>.dmg (with CrossPanel.app)
   ./build.sh native                 # Auto-detect host OS (.dmg on macOS)
   ./build.sh release                # Build portable Linux, macOS, and Windows bundles into release_dist/
   ```
 - **Linux / Debian / Ubuntu (`build.sh`)**:
+
   ```bash
   ./build.sh deb                    # (or ./build.sh dpkg) Build crosspanel_<VERSION>_<amd64|arm64>.deb
   sudo dpkg -i release_dist/crosspanel_*.deb

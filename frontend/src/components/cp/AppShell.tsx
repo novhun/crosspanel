@@ -1,6 +1,6 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
-import { Menu, SquareTerminal, Sprout, Heart, WifiOff, Activity, Loader2 } from "lucide-react";
+import { Menu, SquareTerminal, Sprout, Heart, WifiOff, Activity, Loader2, BookOpen, Cloud } from "lucide-react";
 import { mainNav, mgmtNav } from "./nav";
 import { cn } from "@/lib/utils";
 import { ThemeSwitcher } from "./theme";
@@ -8,6 +8,7 @@ import { SearchPalette } from "./SearchPalette";
 import { MobileNav } from "./MobileNav";
 import { UserMenu } from "./UserMenu";
 import { TaskQueueModal } from "./TaskQueueModal";
+import { CrossTechSidebarPromo, CROSSTECH_LINKS } from "./CrossTechPromo";
 import { tasksApi, type QueueTask } from "@/api/tasks.api";
 import { apiClient } from "@/api/client";
 
@@ -246,10 +247,13 @@ export function AppShell({ children }: { children: ReactNode }) {
           ))}
         </nav>
         {!collapsed && (
-          <div className="m-3 rounded-xl border border-success/40 bg-success/10 p-3">
-            <div className="flex items-center gap-2 font-display font-bold text-success"><Sprout className="h-4 w-4" /> Open-Source</div>
-            <div className="text-sm">Free Forever</div>
-            <div className="flex items-center justify-between text-[11px] text-muted-foreground">Build. Deploy. Grow. <Heart className="h-3.5 w-3.5 text-success" /></div>
+          <div className="pt-2">
+            <CrossTechSidebarPromo />
+            <div className="mx-3 mb-3 rounded-xl border border-success/40 bg-success/10 p-3">
+              <div className="flex items-center gap-2 font-display font-bold text-success"><Sprout className="h-4 w-4" /> Open-Source</div>
+              <div className="text-sm">Free Forever</div>
+              <div className="flex items-center justify-between text-[11px] text-muted-foreground">Build. Deploy. Grow. <Heart className="h-3.5 w-3.5 text-success" /></div>
+            </div>
           </div>
         )}
       </aside>
@@ -306,6 +310,24 @@ export function AppShell({ children }: { children: ReactNode }) {
             )}
             {!isSubAccountUser && (
               <>
+                <a
+                  href={CROSSTECH_LINKS.cloud}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Deploy on CrossTech Cloud (cloud.crosstech.asia)"
+                  className="hidden items-center gap-1.5 rounded-full border border-cyan/40 bg-cyan/10 px-3 py-1.5 text-xs font-semibold text-cyan transition hover:bg-cyan/20 xl:inline-flex"
+                >
+                  <Cloud className="h-3.5 w-3.5" /> CrossTech Cloud
+                </a>
+                <a
+                  href={CROSSTECH_LINKS.docs}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="CrossPanel Guides & Documentation"
+                  className="hidden items-center gap-1.5 rounded-full border border-border bg-secondary/50 px-3 py-1.5 text-xs font-medium text-muted-foreground transition hover:border-cyan/40 hover:text-foreground 2xl:inline-flex"
+                >
+                  <BookOpen className="h-3.5 w-3.5 text-cyan" /> Docs
+                </a>
                 <Link to="/terminal" className="hidden items-center gap-2 rounded-full border border-success bg-success/10 px-4 py-2 text-sm font-semibold shadow-glow-success lg:flex">
                   <SquareTerminal className="h-4 w-4 text-success" /> Web Terminal
                 </Link>

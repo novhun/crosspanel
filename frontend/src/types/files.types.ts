@@ -1,3 +1,5 @@
+import type { StorageDevice } from "./storage.types";
+
 export interface OsFileItem {
   name: string;
   path: string;
@@ -18,6 +20,8 @@ export interface FileListResponse {
   current_path: string;
   parent_path: string | null;
   places?: OsPlaceItem[];
+  drives?: StorageDevice[];
+  current_volume?: StorageDevice | null;
   trash_count?: number;
   items: OsFileItem[];
 }

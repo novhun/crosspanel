@@ -31,6 +31,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { AppVersionActions } from "./AppVersionActions";
+import { StorageDrivePicker } from "./StorageDrivePicker";
 import { XTermTerminal } from "./XTermTerminal";
 import { confirmAction, isConfirmDialogMounted } from "./ConfirmActionDialog";
 import { PageHeader, Pill, Table, inputCls } from "./ui";
@@ -113,6 +114,7 @@ export function ServiceWorkspace() {
   const [pkgTerminal, setPkgTerminal] = useState<{ title: string; command: string }>();
   const [isLive, setIsLive] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [installStoragePath, setInstallStoragePath] = useState("");
   const [runningPorts, setRunningPorts] = useState<RunningPortItem[]>([]);
   const [portsLoading, setPortsLoading] = useState(false);
   const [portQuery, setPortQuery] = useState("");
@@ -296,7 +298,7 @@ export function ServiceWorkspace() {
     const canon = getCanonicalServiceName(displayName);
     setBusyKey(`${canon}:install`);
     try {
-      const res = await serviceApi.install(canon, mode, version);
+      const res = await serviceApi.install(canon, mode, version, installStoragePath || undefined);
       const ok = handleActionResponse(
         `Install ${displayName} (${mode === "docker" ? "Docker" : "Native OS"})`,
         res,
@@ -844,6 +846,13 @@ export function ServiceWorkspace() {
           })()}
         </TabsContent>
         <TabsContent value="library">
+          <StorageDrivePicker
+            purpose="software"
+            label="Install Services onto Block Storage / External HDD"
+            value={installStoragePath}
+            onChange={setInstallStoragePath}
+            className="mb-4"
+          />
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {serviceLibrary.filter(matches).map((service) => {
               const canon = getCanonicalServiceName(service.name);
