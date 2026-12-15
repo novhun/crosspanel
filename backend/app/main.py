@@ -1,7 +1,45 @@
 from contextlib import asynccontextmanager
+import functools
 import os
+import subprocess
 import time
 from typing import Optional
+
+
+def _suppress_windows_console_windows() -> None:
+    """Prevent console windows from flashing when spawning child processes on Windows."""
+    if os.name != "nt":
+        return
+    create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if not create_no_window:
+        return
+    orig_init = subprocess.Popen.__init__
+    if getattr(orig_init, "_crosspanel_no_window_patched", False):
+        return
+
+    conflict_mask = (
+        create_no_window
+        | getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        | getattr(subprocess, "DETACHED_PROCESS", 0)
+    )
+
+    @functools.wraps(orig_init)
+    def _patched_popen_init(self, *args, **kwargs):
+        if len(args) > 13:
+            flags = args[13] or 0
+            if (flags & conflict_mask) == 0:
+                args = args[:13] + (flags | create_no_window,) + args[14:]
+        else:
+            flags = kwargs.get("creationflags", 0) or 0
+            if (flags & conflict_mask) == 0:
+                kwargs["creationflags"] = flags | create_no_window
+        return orig_init(self, *args, **kwargs)
+
+    _patched_popen_init._crosspanel_no_window_patched = True
+    subprocess.Popen.__init__ = _patched_popen_init
+
+
+_suppress_windows_console_windows()
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse

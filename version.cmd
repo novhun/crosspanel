@@ -260,7 +260,7 @@ function Invoke-ReleaseNotes([string]$OldVer, [string]$NewVer, [string]$BumpType
             $sw.Stop()
             if ($LASTEXITCODE -eq 0 -and $aiOut.Trim().Length -gt 40) {
                 $aiBody = $aiOut.Trim()
-                $genLabel = 'agy-cli'
+                $genLabel = 'Mr.Hun'
                 Write-Host ("  [ai] Completed via Antigravity CLI (agy) in {0:F1}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
             } else {
                 Write-Host '  [ai] agy CLI did not return notes -- using PowerShell git-log fallback' -ForegroundColor Yellow

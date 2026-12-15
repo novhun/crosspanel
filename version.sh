@@ -253,7 +253,7 @@ generate_release_notes() {
     printf '  %b[ai]%b Running Antigravity CLI (agy) to generate v%s release notes...\n' "$C_CYAN" "$C_RESET" "$new_ver"
     local prompt="Write concise Markdown release notes for CrossPanel v${new_ver} (from v${old_ver}, ${bump_type}) with sections '## Summary', '## What's New & Features', and '## Why Updated & Fixes' based only on the commits provided on stdin."
     if ai_body="$(printf 'Author note: %s\n\nCommits:\n%s\n' "$USER_NOTE" "$git_log_out" | agy -p "$prompt" 2>/dev/null)" && [ -n "$ai_body" ]; then
-      gen_label="agy-cli"
+      gen_label="Mr.Hun"
       printf '  %b[ai]%b Completed via Antigravity CLI (agy)\n' "$C_GREEN" "$C_RESET"
     else
       printf '  %b[ai]%b agy CLI did not return notes — using shell git-log fallback\n' "$C_YELLOW" "$C_RESET"
