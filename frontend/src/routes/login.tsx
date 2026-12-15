@@ -1,6 +1,6 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { Server, Lock, User, Eye, EyeOff, ArrowRight, ArrowLeft, ShieldCheck, CheckCircle2, AlertCircle, Loader2, Smartphone } from "lucide-react";
+import { Lock, User, Eye, EyeOff, ArrowRight, ArrowLeft, ShieldCheck, CheckCircle2, AlertCircle, Loader2, Smartphone } from "lucide-react";
 import { toast } from "sonner";
 import { authApi } from "@/api/auth.api";
 import { apiClient } from "@/api/client";
@@ -152,9 +152,11 @@ function LoginPage() {
       <div className="w-full max-w-md space-y-6 relative z-10">
         {/* Logo and Brand */}
         <div className="flex flex-col items-center text-center space-y-2">
-          <div className="grid h-14 w-14 place-items-center rounded-2xl bg-gradient-primary shadow-glow mb-2">
-            <Server className="h-8 w-8 text-white" />
-          </div>
+          <img
+            src="/icon.png"
+            alt="CrossPanel Logo"
+            className="h-16 w-16 rounded-2xl object-contain shadow-glow mb-2"
+          />
           <h1 className="font-display text-2xl font-bold tracking-tight text-foreground">
             Cross<span className="text-cyan">Panel</span>
           </h1>
@@ -343,11 +345,6 @@ function LoginPage() {
             </>
           )}
         </div>
-
-        {/* Footer info */}
-        <p className="text-center text-xs text-muted-foreground">
-          Protected by PBKDF2-HMAC-SHA256, RFC 6238 TOTP 2FA &amp; JWT Bearer authentication.
-        </p>
       </div>
     </div>
   );
