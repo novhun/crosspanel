@@ -151,7 +151,7 @@ function Page() {
           <div className="mt-5 flex flex-wrap gap-2">
             <Pill>Open-Source</Pill>
             <Pill tone="primary">MIT License</Pill>
-            <Pill tone="muted">v1.0.4</Pill>
+            <Pill tone="muted">v1.0.5</Pill>
             {updateInfo?.host_os && (
               <Pill tone="muted">
                 {updateInfo.host_os}-{updateInfo.host_arch || "x64"}

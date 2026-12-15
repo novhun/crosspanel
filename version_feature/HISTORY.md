@@ -4,6 +4,12 @@ Automatically updated by `version.sh` / `version.cmd`. Each version links to its
 
 <!-- entries:top -->
 
+<!-- entry:v1.0.5:start -->
+### [v1.0.5](./v1.0.5.md) — 2026-12-15
+- **Change:** `v1.0.4` -> `v1.0.5` (`patch`) · **Generator:** `agy-cli`
+- **Overview:** CrossPanel v1.0.5 introduces cross-OS block storage and external drive management with custom storage path support across applications, websites, Docker services, and native packag...
+<!-- entry:v1.0.5:end -->
+
 <!-- entry:v1.0.4:start -->
 ### [v1.0.4](./v1.0.4.md) — 2026-12-15
 - **Change:** `v1.0.3` -> `v1.0.4` (`patch`) · **Generator:** `agy-cli`
