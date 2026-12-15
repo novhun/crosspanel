@@ -436,7 +436,7 @@ class DesktopApi:
 
         return {
             "application": "CrossPanel Desktop",
-            "version": "1.0.3",
+            "version": "1.0.4",
             "platform": platform.system(),
             "platform_release": platform.release(),
             "architecture": platform.machine(),
@@ -597,7 +597,7 @@ def _show_about():
     """Display native About dialog."""
     msg = (
         "CrossPanel — Multi-OS DevOps Control Panel\\n"
-        "Version: 1.0.3\\n"
+        "Version: 1.0.4\\n"
         "Free Forever & Open-Source (MIT License)\\n"
         "Native Multi-OS Support: macOS, Linux, Windows"
     )

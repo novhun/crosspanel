@@ -4,6 +4,12 @@ Automatically updated by `version.sh` / `version.cmd`. Each version links to its
 
 <!-- entries:top -->
 
+<!-- entry:v1.0.4:start -->
+### [v1.0.4](./v1.0.4.md) — 2026-12-15
+- **Change:** `v1.0.3` -> `v1.0.4` (`patch`) · **Generator:** `agy-cli`
+- **Overview:** CrossPanel v1.0.4 expands deployment and runtime support across native frameworks, Docker Compose workflows, and GitHub/GitLab integrations while introducing a dedicated sub-accoun...
+<!-- entry:v1.0.4:end -->
+
 <!-- entry:v1.0.3:start -->
 ### [v1.0.3](./v1.0.3.md) — 2026-12-05
 - **Change:** `v1.0.2` -> `v1.0.3` (`patch`) · **Generator:** `agy-cli`
