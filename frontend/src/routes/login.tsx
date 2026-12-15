@@ -1,8 +1,9 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Server, Lock, User, Eye, EyeOff, ArrowRight, ArrowLeft, ShieldCheck, CheckCircle2, AlertCircle, Loader2, Smartphone } from "lucide-react";
 import { toast } from "sonner";
 import { authApi } from "@/api/auth.api";
+import { apiClient } from "@/api/client";
 import { meta } from "@/components/cp/meta";
 
 export const Route = createFileRoute("/login")({
@@ -17,6 +18,29 @@ function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showDemoAccounts, setShowDemoAccounts] = useState(false);
+
+  useEffect(() => {
+    if (import.meta.env.MODE === "test") return;
+    if (String(import.meta.env["VITE_SHOW_DEMO_ACCOUNTS"] ?? "").toLowerCase() === "false") {
+      setShowDemoAccounts(false);
+      return;
+    }
+    let cancelled = false;
+    apiClient
+      .get<{ show_demo_accounts?: boolean; is_dev?: boolean; debug?: boolean }>("/info")
+      .then((info) => {
+        if (cancelled) return;
+        const allowed = Boolean(info?.show_demo_accounts);
+        setShowDemoAccounts(allowed);
+      })
+      .catch(() => {
+        if (!cancelled) setShowDemoAccounts(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 2FA Challenge State
   const [twoFactorStep, setTwoFactorStep] = useState<{
@@ -283,37 +307,39 @@ function LoginPage() {
                 </button>
               </form>
 
-              {/* Quick Demo Credentials */}
-              <div className="pt-4 border-t border-border/60">
-                <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2.5">
-                  <ShieldCheck className="h-3.5 w-3.5 text-cyan" />
-                  <span>Quick Demo Accounts (SQLite Persisted)</span>
+              {/* Quick Demo Credentials — strictly hidden in production; only shown when enabled via .env dev mode */}
+              {showDemoAccounts && (
+                <div className="pt-4 border-t border-border/60">
+                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2.5">
+                    <ShieldCheck className="h-3.5 w-3.5 text-cyan" />
+                    <span>Quick Demo Accounts (Dev Mode)</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={fillAdmin}
+                      className="flex items-center justify-between text-left p-2 rounded-lg border border-border/80 bg-accent/40 hover:bg-accent hover:border-primary/50 transition-colors text-xs"
+                    >
+                      <div>
+                        <span className="font-semibold block text-foreground">admin</span>
+                        <span className="text-[10px] text-muted-foreground">admin123 (Full Admin)</span>
+                      </div>
+                      <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={fillOperator}
+                      className="flex items-center justify-between text-left p-2 rounded-lg border border-border/80 bg-accent/40 hover:bg-accent hover:border-cyan/50 transition-colors text-xs"
+                    >
+                      <div>
+                        <span className="font-semibold block text-foreground">operator</span>
+                        <span className="text-[10px] text-muted-foreground">operator123</span>
+                      </div>
+                      <CheckCircle2 className="h-3.5 w-3.5 text-cyan shrink-0" />
+                    </button>
+                  </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={fillAdmin}
-                    className="flex items-center justify-between text-left p-2 rounded-lg border border-border/80 bg-accent/40 hover:bg-accent hover:border-primary/50 transition-colors text-xs"
-                  >
-                    <div>
-                      <span className="font-semibold block text-foreground">admin</span>
-                      <span className="text-[10px] text-muted-foreground">admin123 (Full Admin)</span>
-                    </div>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={fillOperator}
-                    className="flex items-center justify-between text-left p-2 rounded-lg border border-border/80 bg-accent/40 hover:bg-accent hover:border-cyan/50 transition-colors text-xs"
-                  >
-                    <div>
-                      <span className="font-semibold block text-foreground">operator</span>
-                      <span className="text-[10px] text-muted-foreground">operator123</span>
-                    </div>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-cyan shrink-0" />
-                  </button>
-                </div>
-              </div>
+              )}
             </>
           )}
         </div>

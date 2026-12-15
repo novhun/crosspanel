@@ -1,5 +1,6 @@
 import os
 import platform
+from typing import Optional
 from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
@@ -7,7 +8,9 @@ class Settings(BaseSettings):
     VERSION: str = "1.0.3"
     API_PREFIX: str = "/api"
     SECRET_KEY: str = "crosspanel-secret-dev-key-change-in-prod"
+    APP_ENV: str = "production"
     DEBUG: bool = False
+    SHOW_DEMO_ACCOUNTS: Optional[bool] = None
     
     # Storage
     DATA_DIR: str = os.path.abspath("./data")
@@ -36,8 +39,18 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8000
 
+    @property
+    def is_dev_mode(self) -> bool:
+        return bool(self.DEBUG) or (self.APP_ENV or "").strip().lower() in ("dev", "development", "local")
+
+    @property
+    def show_demo_accounts(self) -> bool:
+        if self.SHOW_DEMO_ACCOUNTS is not None:
+            return bool(self.SHOW_DEMO_ACCOUNTS)
+        return self.is_dev_mode
+
     class Config:
-        env_file = ".env"
+        env_file = ("../.env", ".env")
         extra = "allow"
 
 settings = Settings()

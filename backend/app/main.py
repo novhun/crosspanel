@@ -177,6 +177,10 @@ async def api_info():
         "docs_url": "/docs",
         "ui_enabled": _resolve_frontend_ui_dir() is not None,
         "open_source": "Free Forever & Open-Source",
+        "app_env": settings.APP_ENV,
+        "debug": bool(settings.DEBUG),
+        "is_dev": settings.is_dev_mode,
+        "show_demo_accounts": settings.show_demo_accounts,
     }
 
 
