@@ -37,12 +37,14 @@ function NavItem({
         to={item.url}
         title={item.title}
         className={cn(
-          "flex flex-1 items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
-          active ? "bg-gradient-primary text-primary-foreground shadow-glow" : "text-sidebar-foreground hover:bg-sidebar-accent",
+          "relative flex flex-1 items-center gap-2.5 rounded-md px-2.5 py-[7px] text-[13px] font-medium transition-colors",
+          active
+            ? "bg-sidebar-accent text-sidebar-accent-foreground before:absolute before:-left-3 before:top-1.5 before:bottom-1.5 before:w-[3px] before:rounded-r-full before:bg-primary"
+            : "text-sidebar-foreground/85 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
           collapsed && "justify-center px-2",
         )}
       >
-        <Icon className="h-5 w-5 shrink-0" />
+        <Icon className={cn("h-[18px] w-[18px] shrink-0", active ? "text-primary" : "opacity-80")} />
         {!collapsed && <span className="flex-1 truncate">{item.title}</span>}
       </Link>
       {isLogsItem && onOpenQueue && (
@@ -100,7 +102,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const isAdminUser = ["superadmin", "administrator", "admin"].includes(userRole);
   const hasToken = import.meta.env.MODE === "test" || (typeof window !== "undefined" && Boolean(localStorage.getItem("cp_token")));
 
-  const subAccountAllowedPaths = ["/sub-accounts", "/deployments", "/website", "/databases", "/files", "/account", "/login"];
+  const subAccountAllowedPaths = ["/sub-accounts", "/deployments", "/website", "/databases", "/files", "/terminal", "/account", "/login"];
   const adminOnlyPaths = ["/users", "/settings", "/server", "/security", "/waf", "/sub-accounts"];
 
   const isRouteAllowed = (() => {
@@ -114,12 +116,12 @@ export function AppShell({ children }: { children: ReactNode }) {
   })();
 
   const visibleMainNav = isSubAccountUser
-    ? mainNav.filter((i) => ["/deployments", "/website", "/databases", "/files"].includes(i.url))
+    ? mainNav.filter((i) => ["/deployments", "/website", "/databases", "/files", "/terminal"].includes(i.url))
     : isAdminUser
     ? mainNav
     : mainNav.filter((i) => !adminOnlyPaths.includes(i.url));
   const visibleMgmtNav = isSubAccountUser
-    ? mgmtNav.filter((i) => i.url === "/sub-accounts")
+    ? mgmtNav.filter((i) => i.url === "/sub-accounts" || i.url === "/files")
     : isAdminUser
     ? mgmtNav
     : mgmtNav.filter((i) => !adminOnlyPaths.includes(i.url));
@@ -217,23 +219,19 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="flex min-h-screen w-full">
-      <aside className={cn("sticky top-0 hidden h-screen shrink-0 flex-col border-r border-sidebar-border bg-sidebar backdrop-blur-xl transition-all md:flex", collapsed ? "w-[76px]" : "w-60")}>
-        <div className="flex flex-col items-center gap-1 px-4 py-5">
-          <img
-            src="/icon.png"
-            alt="CrossPanel Logo"
-            className="h-11 w-11 rounded-xl object-contain shadow-glow"
-          />
+      <aside className={cn("sticky top-0 hidden h-screen shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-200 md:flex", collapsed ? "w-[68px]" : "w-60")}>
+        <div className={cn("flex h-14 shrink-0 items-center gap-2.5 border-b border-sidebar-border md:h-16", collapsed ? "justify-center px-2" : "px-4")}>
+          <img src="/icon.png" alt="CrossPanel Logo" className="h-8 w-8 shrink-0 rounded-lg object-contain" />
           {!collapsed && (
-            <>
-              <div className="font-display text-xl font-bold">Cross<span className="text-cyan">Panel</span></div>
-              <div className="text-[11px] text-muted-foreground">All-in-One DevOps Workspace</div>
-            </>
+            <div className="min-w-0 leading-tight">
+              <div className="font-display text-[15px] font-semibold tracking-tight">CrossPanel</div>
+              <div className="truncate text-[11px] text-muted-foreground">DevOps Control Panel</div>
+            </div>
           )}
         </div>
-        <nav className="flex-1 space-y-1 overflow-y-auto px-3">
+        <nav className="flex-1 space-y-0.5 overflow-y-auto px-3 py-3">
           {visibleMainNav.map((i) => <NavItem key={i.url} item={i} collapsed={collapsed} active={i.url === "/" ? path === "/" : path === i.url || path.startsWith(`${i.url}/`)} />)}
-          <div className={cn("pt-5 pb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground", collapsed ? "text-center" : "px-3")}>{collapsed ? "•" : (isSubAccountUser ? "Account" : "Management")}</div>
+          <div className={cn("pt-5 pb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/70", collapsed ? "text-center" : "px-2.5")}>{collapsed ? "•" : (isSubAccountUser ? "Account" : "Management")}</div>
           {visibleMgmtNav.map((i) => (
             <NavItem
               key={i.url}
@@ -247,21 +245,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           ))}
         </nav>
         {!collapsed && (
-          <div className="pt-2">
+          <div className="border-t border-sidebar-border pt-3">
             <CrossTechSidebarPromo />
-            <div className="mx-3 mb-3 rounded-xl border border-success/40 bg-success/10 p-3">
-              <div className="flex items-center gap-2 font-display font-bold text-success"><Sprout className="h-4 w-4" /> Open-Source</div>
-              <div className="text-sm">Free Forever</div>
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground">Build. Deploy. Grow. <Heart className="h-3.5 w-3.5 text-success" /></div>
+            <div className="mx-3 mb-3 flex items-center gap-2 rounded-md px-2.5 py-2 text-[11px] text-muted-foreground">
+              <Sprout className="h-3.5 w-3.5 text-success" />
+              <span>Open-source · Free forever</span>
+              <Heart className="ml-auto h-3 w-3 text-success/80" />
             </div>
           </div>
         )}
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/60 px-3 md:h-16 md:gap-3 md:px-4 backdrop-blur-xl">
-          <button onClick={() => setCollapsed((c) => !c)} className="hidden rounded-lg p-2 hover:bg-accent md:block" aria-label="Toggle sidebar" ><Menu className="h-5 w-5" /></button>
+        <header className="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-border bg-background/85 px-3 backdrop-blur-md md:h-16 md:gap-3 md:px-5">
+          <button onClick={() => setCollapsed((c) => !c)} className="hidden rounded-md p-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground md:block" aria-label="Toggle sidebar" ><Menu className="h-[18px] w-[18px]" /></button>
           <Link to="/" className="shrink-0 md:hidden" aria-label="CrossPanel home">
-            <img src="/icon.png" alt="CrossPanel Logo" className="h-9 w-9 rounded-xl object-contain shadow-glow" />
+            <img src="/icon.png" alt="CrossPanel Logo" className="h-8 w-8 rounded-lg object-contain" />
           </Link>
           <SearchPalette />
           <div className="ml-auto flex shrink-0 items-center gap-2">
@@ -275,7 +273,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               }
               aria-label={`API status: ${apiStatus}`}
               className={cn(
-                "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium",
+                "flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium",
                 apiStatus === "online"
                   ? "border-success/40 bg-success/10 text-success"
                   : apiStatus === "offline"
@@ -315,7 +313,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                   target="_blank"
                   rel="noopener noreferrer"
                   title="Deploy on CrossTech Cloud (cloud.crosstech.asia)"
-                  className="hidden items-center gap-1.5 rounded-full border border-cyan/40 bg-cyan/10 px-3 py-1.5 text-xs font-semibold text-cyan transition hover:bg-cyan/20 xl:inline-flex"
+                  className="hidden h-9 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground xl:inline-flex"
                 >
                   <Cloud className="h-3.5 w-3.5" /> CrossTech Cloud
                 </a>
@@ -324,17 +322,17 @@ export function AppShell({ children }: { children: ReactNode }) {
                   target="_blank"
                   rel="noopener noreferrer"
                   title="CrossPanel Guides & Documentation"
-                  className="hidden items-center gap-1.5 rounded-full border border-border bg-secondary/50 px-3 py-1.5 text-xs font-medium text-muted-foreground transition hover:border-cyan/40 hover:text-foreground 2xl:inline-flex"
+                  className="hidden h-9 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground 2xl:inline-flex"
                 >
-                  <BookOpen className="h-3.5 w-3.5 text-cyan" /> Docs
+                  <BookOpen className="h-3.5 w-3.5" /> Docs
                 </a>
-                <Link to="/terminal" className="hidden items-center gap-2 rounded-full border border-success bg-success/10 px-4 py-2 text-sm font-semibold shadow-glow-success lg:flex">
-                  <SquareTerminal className="h-4 w-4 text-success" /> Web Terminal
+                <Link to="/terminal" className="hidden h-9 items-center gap-2 rounded-md border border-border bg-secondary/60 px-3 text-[13px] font-medium transition-colors hover:bg-accent lg:flex">
+                  <SquareTerminal className="h-4 w-4 text-success" /> Terminal
                 </Link>
                 <button
                   onClick={() => { fetchTasks(); setQueueOpen(true); }}
                   className={cn(
-                    "relative inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-xs font-medium transition-colors hover:bg-accent",
+                    "relative inline-flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors hover:bg-accent",
                     runningCount > 0 ? "border-cyan/60 bg-cyan/10 text-cyan" : "border-border text-foreground"
                   )}
                   aria-label="Notifications & Task Queue"
@@ -385,7 +383,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span>Backend API is unreachable. Check that the CrossPanel server is running — retrying automatically.</span>
           </div>
         )}
-        <main className="min-w-0 flex-1 p-3 pb-28 sm:p-4 md:p-6 md:pb-6">{children}</main>
+        <main className="mx-auto w-full min-w-0 max-w-[1600px] flex-1 p-3 pb-28 sm:p-4 md:p-6 md:pb-8 lg:px-8">{children}</main>
         <MobileNav />
       </div>
       <TaskQueueModal

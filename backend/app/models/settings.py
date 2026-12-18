@@ -376,6 +376,12 @@ class SubAccount(Base):
     used_disk = Column(Integer, default=0)
     used_traffic = Column(Integer, default=0)
     resources = Column(Text, default="[]")  # JSON list of resource names
+    # Real OS account for this customer (File Manager runs as it, Web Terminal logs in as it)
+    os_username = Column(String(32), nullable=True)
+    os_user_status = Column(String(20), default="none")  # none | pending | created | failed
+    os_home = Column(String(255), default="")
+    os_terminal = Column(Boolean, default=True)
+    os_message = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

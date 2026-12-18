@@ -113,10 +113,26 @@ class Isolation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("POST", "/system/processes/99999999/kill", who="boss")).status_code, 404)
 
     async def test_terminal_is_for_active_staff(self):
-        allowed = {name: await terminal_controller._may_open_terminal(AuthService.decode_jwt_token(token)) for name, token in self.tokens.items()}
-        self.assertEqual(allowed, {"boss": True, "ann": False, "bob": False, "gone": False})
-        self.assertFalse(await terminal_controller._may_open_terminal(AuthService.decode_jwt_token(self.half_2fa)))
-        self.assertFalse(await terminal_controller._may_open_terminal(None))
+        async def shell(token, as_sub=0):
+            user, sub = await terminal_controller._terminal_identity(AuthService.decode_jwt_token(token) if token else None, as_sub)
+            if not user:
+                return "refused"
+            if sub is None:
+                return "host"
+            problem = terminal_controller._customer_shell_problem(sub)
+            return f"customer:{sub.name}" + (":blocked" if problem else "")
+
+        got = {name: await shell(token) for name, token in self.tokens.items()}
+        # Customers never get a host shell; without a server user account their shell is blocked.
+        self.assertEqual(got, {"boss": "host", "ann": "customer:ann:blocked", "bob": "customer:bob:blocked", "gone": "refused"})
+        self.assertEqual(await shell(self.half_2fa), "refused")
+        self.assertEqual(await shell(None), "refused")
+        async with AsyncSessionLocal() as db:
+            bob_id = (await db.execute(select(SubAccount).where(SubAccount.name == "bob"))).scalar_one().id
+        # Only an administrator may open another customer's shell; a customer asking for bob still gets their own.
+        self.assertEqual(await shell(self.tokens["boss"], bob_id), "customer:bob:blocked")
+        self.assertEqual(await shell(self.tokens["ann"], bob_id), "customer:ann:blocked")
+        self.assertEqual(await shell(self.tokens["gone"], bob_id), "refused")
 
     async def test_email_cannot_be_changed_to_another_accounts(self):
         await self.refused("PUT", "/auth/profile", {"email": "other@x.local"})

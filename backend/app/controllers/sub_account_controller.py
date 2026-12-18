@@ -10,7 +10,9 @@ from app.controllers.auth_controller import get_current_user, require_admin
 from app.db.database import get_db
 from app.models.settings import DeployedApp, ManagedDatabase, SubAccount, SystemSetting, Website
 from app.models.user import User
+from app.services import os_user_service
 from app.services.auth_service import AuthService
+import asyncio
 
 router = APIRouter(prefix="/sub-accounts", tags=["Sub-Account Management"])
 
@@ -28,6 +30,14 @@ class SubAccountPayload(BaseModel):
     usedDisk: float = 0
     usedTraffic: float = 0
     resources: List[str] = []
+    createOsUser: bool = False
+    osUsername: Optional[str] = None
+    osTerminal: bool = True
+
+
+class OsUserRequest(BaseModel):
+    username: Optional[str] = None
+    terminal: bool = True
 
 
 async def _load_sub_account_limits(db: AsyncSession) -> Dict[str, int]:
@@ -108,7 +118,60 @@ def _serialize_sub_account(
         "usedDisk": used_disk,
         "usedTraffic": float(row.used_traffic or 0),
         "resources": resources,
+        "osUser": {
+            "username": row.os_username or "",
+            "status": row.os_user_status or "none",
+            "home": row.os_home or "",
+            "terminal": bool(row.os_terminal if row.os_terminal is not None else True),
+            "message": row.os_message or "",
+        },
     }
+
+
+async def _apply_os_user_result(row: SubAccount, res: Dict[str, Any]) -> Dict[str, Any]:
+    """Record the outcome of an OS-account change on the sub-account row."""
+    if res.get("success"):
+        row.os_user_status = "created"
+        info = await asyncio.to_thread(os_user_service.status, row.os_username or "")
+        row.os_home = info.get("home") or res.get("home") or row.os_home or ""
+        row.os_message = ""
+    elif res.get("requires_terminal"):
+        row.os_user_status = "pending"
+        row.os_home = res.get("home") or row.os_home or ""
+        row.os_message = f"{res.get('message', '')}\n{res.get('command', '')}".strip()
+    else:
+        row.os_user_status = "failed"
+        row.os_message = res.get("message", "OS account change failed.")
+    return {k: res.get(k) for k in ("success", "message", "command", "requires_terminal") if res.get(k) is not None}
+
+
+async def _check_os_username(db: AsyncSession, name: str, account_id: Optional[int] = None) -> str:
+    try:
+        name = os_user_service.validate_username(name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    q = select(SubAccount).where(SubAccount.os_username == name)
+    if account_id is not None:
+        q = q.where(SubAccount.id != account_id)
+    if (await db.execute(q)).scalar_one_or_none():
+        raise HTTPException(status_code=400, detail=f"OS username '{name}' is already used by another sub-account.")
+    if await asyncio.to_thread(os_user_service.user_exists, name):
+        raise HTTPException(status_code=400, detail=f"An OS account named '{name}' already exists on this server. Choose a different username.")
+    return name
+
+
+async def _sync_os_user_state(row: SubAccount, enabled_changed: bool, terminal_changed: bool) -> Optional[Dict[str, Any]]:
+    if row.os_user_status != "created" or not row.os_username:
+        return None
+    out: Optional[Dict[str, Any]] = None
+    try:
+        if enabled_changed:
+            out = await asyncio.to_thread(os_user_service.set_enabled, row.os_username, bool(row.enabled))
+        if terminal_changed and (out is None or out.get("success")):
+            out = await asyncio.to_thread(os_user_service.set_shell, row.os_username, bool(row.os_terminal) and bool(row.enabled))
+    except ValueError as exc:
+        out = {"success": False, "message": str(exc)}
+    return {k: out.get(k) for k in ("success", "message", "command", "requires_terminal") if out and out.get(k) is not None}
 
 
 @router.get("/me")
@@ -223,6 +286,12 @@ async def create_sub_account(
         if payload.deployments is not None
         else limits["default_deployments"]
     )
+    os_name = ""
+    if payload.createOsUser:
+        os_name = await _check_os_username(
+            db, payload.osUsername or await asyncio.to_thread(os_user_service.suggest_username, email)
+        )
+
     row = SubAccount(
         name=payload.name.strip(),
         email=email,
@@ -235,6 +304,9 @@ async def create_sub_account(
         used_disk=int(payload.usedDisk),
         used_traffic=int(payload.usedTraffic),
         resources=json.dumps(payload.resources or []),
+        os_username=os_name or None,
+        os_user_status="pending" if os_name else "none",
+        os_terminal=payload.osTerminal,
     )
     db.add(row)
 
@@ -258,7 +330,21 @@ async def create_sub_account(
 
     await db.commit()
     await db.refresh(row)
-    return _serialize_sub_account(row, {}, default_deployments=limits["default_deployments"])
+    os_result = None
+    if os_name:
+        try:
+            res = await asyncio.to_thread(os_user_service.create_user, os_name, payload.name, payload.osTerminal)
+        except ValueError as exc:
+            res = {"success": False, "message": str(exc)}
+        os_result = await _apply_os_user_result(row, res)
+        if res.get("success") and not payload.enabled:
+            await asyncio.to_thread(os_user_service.set_enabled, os_name, False)
+        await db.commit()
+        await db.refresh(row)
+    out = _serialize_sub_account(row, {}, default_deployments=limits["default_deployments"])
+    if os_result:
+        out["osUserResult"] = os_result
+    return out
 
 
 @router.put("/{account_id}")
@@ -279,6 +365,9 @@ async def update_sub_account(
 
     limits = await _load_sub_account_limits(db)
     old_email = row.email
+    enabled_changed = bool(row.enabled) != bool(payload.enabled)
+    terminal_changed = bool(row.os_terminal if row.os_terminal is not None else True) != bool(payload.osTerminal)
+    row.os_terminal = payload.osTerminal
     row.name = payload.name.strip()
     row.email = email
     row.enabled = payload.enabled
@@ -310,7 +399,45 @@ async def update_sub_account(
 
     await db.commit()
     await db.refresh(row)
-    return _serialize_sub_account(row, {}, default_deployments=limits["default_deployments"])
+    os_result = await _sync_os_user_state(row, enabled_changed, terminal_changed)
+    out = _serialize_sub_account(row, {}, default_deployments=limits["default_deployments"])
+    if os_result:
+        out["osUserResult"] = os_result
+    return out
+
+
+@router.post("/{account_id}/os-user")
+async def create_or_retry_os_user(
+    account_id: int,
+    payload: OsUserRequest,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create the OS account for a sub-account, or finish a pending one after the admin ran the command."""
+    row = await db.get(SubAccount, account_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Sub-account not found")
+    if row.os_user_status == "created":
+        raise HTTPException(status_code=400, detail=f"OS user '{row.os_username}' already exists for this sub-account.")
+    row.os_terminal = payload.terminal
+    if row.os_user_status == "pending" and row.os_username and await asyncio.to_thread(os_user_service.user_exists, row.os_username):
+        # The admin ran the command we showed; adopt exactly that recorded account.
+        res: Dict[str, Any] = {"success": True, "message": f"Found OS user '{row.os_username}'."}
+    else:
+        wanted = (payload.username or row.os_username or "").strip() or await asyncio.to_thread(os_user_service.suggest_username, row.email)
+        row.os_username = await _check_os_username(db, wanted, account_id)
+        try:
+            res = await asyncio.to_thread(os_user_service.create_user, row.os_username, row.name, payload.terminal)
+        except ValueError as exc:
+            res = {"success": False, "message": str(exc)}
+    result = await _apply_os_user_result(row, res)
+    if res.get("success") and not row.enabled:
+        await asyncio.to_thread(os_user_service.set_enabled, row.os_username, False)
+    await db.commit()
+    await db.refresh(row)
+    out = _serialize_sub_account(row, {})
+    out["osUserResult"] = result
+    return out
 
 
 @router.post("/{account_id}/toggle")
@@ -329,18 +456,36 @@ async def toggle_sub_account(
         u.status = "active" if row.enabled else "disabled"
     await db.commit()
     await db.refresh(row)
-    return _serialize_sub_account(row, {})
+    os_result = await _sync_os_user_state(row, True, False)
+    out = _serialize_sub_account(row, {})
+    if os_result:
+        out["osUserResult"] = os_result
+    return out
 
 
 @router.delete("/{account_id}")
 async def delete_sub_account(
     account_id: int,
+    delete_os_user: bool = True,
+    remove_home: bool = False,
     _admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
     row = await db.get(SubAccount, account_id)
     if not row:
         raise HTTPException(status_code=404, detail="Sub-account not found")
+    os_result: Optional[Dict[str, Any]] = None
+    if delete_os_user and row.os_username and row.os_user_status == "created":
+        try:
+            res = await asyncio.to_thread(os_user_service.delete_user, row.os_username, remove_home, row.os_home or "")
+        except ValueError as exc:
+            res = {"success": False, "message": str(exc)}
+        os_result = {k: res.get(k) for k in ("success", "message", "command", "requires_terminal") if res.get(k) is not None}
+        if not res.get("success") and not res.get("requires_terminal"):
+            raise HTTPException(status_code=400, detail=f"Could not delete OS user '{row.os_username}': {res.get('message')}")
     await db.delete(row)
     await db.commit()
-    return {"success": True, "id": account_id}
+    out: Dict[str, Any] = {"success": True, "id": account_id}
+    if os_result:
+        out["osUserResult"] = os_result
+    return out

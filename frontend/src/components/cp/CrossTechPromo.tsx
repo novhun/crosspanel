@@ -192,7 +192,7 @@ export function CrossTechHomePromoBanner({ className }: { className?: string }) 
  */
 export function CrossTechSidebarPromo() {
   return (
-    <div className="mx-3 mb-2 rounded-xl border border-cyan/35 bg-gradient-to-br from-primary/15 via-card to-cyan/10 p-3">
+    <div className="mx-3 mb-2 rounded-lg border border-sidebar-border bg-sidebar-accent/40 p-3">
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 font-display text-xs font-bold text-cyan">
           <Cloud className="h-3.5 w-3.5" /> CrossTech Cloud
@@ -208,7 +208,7 @@ export function CrossTechSidebarPromo() {
         href={CROSSTECH_LINKS.cloud}
         target="_blank"
         rel="noopener noreferrer"
-        className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-gradient-primary px-2.5 py-1.5 text-xs font-semibold text-primary-foreground shadow-glow transition hover:opacity-95"
+        className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground transition hover:bg-primary/90"
       >
         Deploy on Cloud <ExternalLink className="h-3 w-3" />
       </a>

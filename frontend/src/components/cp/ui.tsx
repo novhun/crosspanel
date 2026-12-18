@@ -3,11 +3,11 @@ import { cn } from "@/lib/utils";
 
 export function Panel({ title, icon: Icon, action, className, children }: { title?: string; icon?: ComponentType<{ className?: string }>; action?: ReactNode; className?: string; children: ReactNode }) {
   return (
-    <section className={cn("glass min-w-0 rounded-2xl p-4 sm:p-5", className)}>
+    <section className={cn("glass min-w-0 rounded-xl p-4 sm:p-5", className)}>
       {title && (
-        <div className="mb-4 flex items-center gap-3">
-          {Icon && <Icon className="h-5 w-5 text-cyan" />}
-          <h2 className="font-display text-lg font-semibold">{title}</h2>
+        <div className="mb-4 flex items-center gap-2.5">
+          {Icon && <Icon className="h-[18px] w-[18px] text-muted-foreground" />}
+          <h2 className="font-display text-[15px] font-semibold tracking-tight">{title}</h2>
           <div className="ml-auto">{action}</div>
         </div>
       )}
@@ -18,10 +18,10 @@ export function Panel({ title, icon: Icon, action, className, children }: { titl
 
 export function PageHeader({ title, desc, action }: { title: string; desc: string; action?: ReactNode }) {
   return (
-    <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
-      <div>
-        <h1 className="font-display text-2xl font-bold md:text-3xl">{title}</h1>
-        <p className="mt-1 text-sm text-muted-foreground">{desc}</p>
+    <div className="mb-6 flex flex-wrap items-end justify-between gap-4 border-b border-border pb-5">
+      <div className="min-w-0">
+        <h1 className="font-display text-2xl font-semibold tracking-tight">{title}</h1>
+        <p className="mt-1 max-w-3xl text-sm text-muted-foreground">{desc}</p>
       </div>
       {action}
     </div>
@@ -30,33 +30,33 @@ export function PageHeader({ title, desc, action }: { title: string; desc: strin
 
 export function Pill({ tone = "success", children }: { tone?: "success" | "danger" | "warning" | "muted" | "primary"; children: ReactNode }) {
   const t = {
-    success: "border-success/50 bg-success/15 text-success",
-    danger: "border-destructive/50 bg-destructive/15 text-destructive",
-    warning: "border-warning/50 bg-warning/15 text-warning",
-    muted: "border-border bg-muted text-muted-foreground",
-    primary: "border-primary/50 bg-primary/15 text-cyan",
+    success: "border-success/25 bg-success/10 text-success",
+    danger: "border-destructive/25 bg-destructive/10 text-destructive",
+    warning: "border-warning/25 bg-warning/10 text-warning",
+    muted: "border-border bg-muted/60 text-muted-foreground",
+    primary: "border-primary/25 bg-primary/10 text-cyan",
   }[tone];
-  return <span className={cn("inline-flex items-center rounded-full border px-3 py-0.5 text-xs font-semibold", t)}>{children}</span>;
+  return <span className={cn("inline-flex items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-medium leading-4", t)}>{children}</span>;
 }
 
 export function Btn({ variant = "primary", className, children, ...p }: React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "ghost" | "success" | "danger" }) {
   const v = {
-    primary: "bg-gradient-primary text-primary-foreground shadow-glow hover:brightness-110",
+    primary: "bg-primary text-primary-foreground shadow-glow hover:bg-primary/90",
     ghost: "border border-border bg-secondary/60 hover:bg-accent",
-    success: "bg-gradient-success text-primary-foreground hover:brightness-110",
-    danger: "bg-destructive text-destructive-foreground hover:brightness-110",
+    success: "bg-success text-success-foreground hover:bg-success/90",
+    danger: "bg-destructive text-destructive-foreground hover:bg-destructive/90",
   }[variant];
-  return <button {...p} className={cn("inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition", v, className)}>{children}</button>;
+  return <button {...p} className={cn("inline-flex h-9 items-center justify-center gap-2 rounded-md px-3.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50", v, className)}>{children}</button>;
 }
 
-export const inputCls = "h-10 w-full rounded-lg border border-input bg-secondary/60 px-3 text-sm outline-none focus:ring-2 focus:ring-ring";
+export const inputCls = "h-9 w-full rounded-md border border-input bg-background/60 px-3 text-sm outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-ring focus:ring-2 focus:ring-ring/30";
 
 export function Table({ head, rows }: { head: string[]; rows: ReactNode[][] }) {
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-sm">
-        <thead><tr className="border-b border-border text-left text-xs uppercase tracking-wide text-muted-foreground">{head.map((h) => <th key={h} className="px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
-        <tbody>{rows.map((r, i) => <tr key={i} className="border-b border-border/50 last:border-0 hover:bg-accent/30">{r.map((c, j) => <td key={j} className="px-3 py-3">{c}</td>)}</tr>)}</tbody>
+        <thead><tr className="border-b border-border bg-muted/30 text-left text-[11px] uppercase tracking-[0.06em] text-muted-foreground">{head.map((h) => <th key={h} className="px-3 py-2.5 font-medium">{h}</th>)}</tr></thead>
+        <tbody>{rows.map((r, i) => <tr key={i} className="border-b border-border/60 transition-colors last:border-0 hover:bg-accent/40">{r.map((c, j) => <td key={j} className="px-3 py-2.5">{c}</td>)}</tr>)}</tbody>
       </table>
     </div>
   );

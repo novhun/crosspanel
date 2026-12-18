@@ -28,7 +28,24 @@ interface TerminalTab {
   reconnectNonce: number;
 }
 
+function readShellTarget() {
+  if (typeof window === "undefined") return { asSubAccount: 0, osUser: "", isCustomer: false };
+  const params = new URLSearchParams(window.location.search);
+  let isCustomer = false;
+  try {
+    isCustomer = String(JSON.parse(localStorage.getItem("cp_user") || "{}")?.role || "").toLowerCase() === "subaccount";
+  } catch {
+    isCustomer = false;
+  }
+  return {
+    asSubAccount: Number(params.get("asSubAccount") || 0) || 0,
+    osUser: (params.get("user") || "").replace(/[^a-z0-9_-]/gi, ""),
+    isCustomer,
+  };
+}
+
 function TerminalPage() {
+  const [target] = useState(readShellTarget);
   const [enabled, setEnabled] = useState(true);
   const [fontSize, setFontSize] = useState(13);
   const [fullscreen, setFullscreen] = useState(false);
@@ -102,10 +119,17 @@ function TerminalPage() {
   return (
     <>
       <PageHeader
-        title="Interactive Web Terminal"
-        desc="Full PTY terminal (xterm-256color) supporting vi, vim, nano, htop, less, Ctrl+C and resizing."
+        title={target.asSubAccount ? `Terminal as ${target.osUser || "customer"}` : target.isCustomer ? "My Server Terminal" : "Interactive Web Terminal"}
+        desc={
+          target.asSubAccount || target.isCustomer
+            ? "Login shell as the customer's own server account, starting in its home folder. It has only that user's permissions."
+            : "Full PTY terminal (xterm-256color) supporting vi, vim, nano, htop, less, Ctrl+C and resizing."
+        }
         action={
           <div className="flex flex-wrap items-center gap-2">
+            {(target.asSubAccount > 0 || target.isCustomer) && (
+              <Pill tone="primary">{target.osUser ? `user: ${target.osUser}` : "customer shell"}</Pill>
+            )}
             <Pill tone={activeTab?.connected ? "success" : "muted"}>
               {activeTab?.connected ? "● Live PTY Connected" : "● Disconnected"}
             </Pill>
@@ -233,6 +257,7 @@ function TerminalPage() {
               active={tab.id === activeTab?.id}
               enabled={enabled}
               fontSize={fontSize}
+              asSubAccount={target.asSubAccount || undefined}
               reconnectNonce={tab.reconnectNonce}
               onStatusChange={(connected) => handleStatusChange(tab.id, connected)}
               onRegisterActions={(actions) => handleRegisterActions(tab.id, actions)}

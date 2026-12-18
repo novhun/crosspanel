@@ -38,6 +38,7 @@ class TerminalSessionManager:
         cwd: str = "",
         exec_argv: Optional[List[str]] = None,
         error_notice: str = "",
+        clean_env: bool = False,
     ) -> None:
         await websocket.accept()
 
@@ -57,7 +58,7 @@ class TerminalSessionManager:
             await cls._handle_windows_pipe(websocket, exec_argv=exec_argv)
             return
 
-        await cls._handle_posix_pty(websocket, cols=cols, rows=rows, cwd=cwd, exec_argv=exec_argv)
+        await cls._handle_posix_pty(websocket, cols=cols, rows=rows, cwd=cwd, exec_argv=exec_argv, clean_env=clean_env)
 
     @classmethod
     async def _handle_posix_pty(
@@ -67,6 +68,7 @@ class TerminalSessionManager:
         rows: int,
         cwd: str,
         exec_argv: Optional[List[str]] = None,
+        clean_env: bool = False,
     ) -> None:
         start_dir = os.path.abspath(os.path.expanduser(cwd)) if cwd else os.path.expanduser("~")
         if not os.path.isdir(start_dir):
@@ -76,11 +78,14 @@ class TerminalSessionManager:
         if not os.path.isfile(shell_exe):
             shell_exe = "/bin/sh"
 
-        env = os.environ.copy()
+        # A shell for another OS user must not inherit the panel's environment (secrets, DB URLs).
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"} if clean_env else os.environ.copy()
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env.setdefault("LANG", "C.UTF-8")
         try:
+            if clean_env:
+                raise RuntimeError("no panel CLI dirs for customer shells")
             from app.services.CLI.installer import get_cli_bin_dirs
             cli_dirs = get_cli_bin_dirs()
             if cli_dirs:
@@ -102,7 +107,7 @@ class TerminalSessionManager:
         reader_registered = False
 
         argv = list(exec_argv) if exec_argv else [shell_exe, "-i"]
-        if exec_argv and exec_argv[0]:
+        if exec_argv and exec_argv[0] and not clean_env:
             bin_dir = os.path.dirname(exec_argv[0])
             if bin_dir and bin_dir not in env.get("PATH", ""):
                 env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")

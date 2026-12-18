@@ -12,13 +12,14 @@ import { subAccountsApi } from "@/api/subAccounts.api";
 import { websiteApi, type DomainDnsInfo } from "@/api/website.api";
 import { DomainDnsGuide } from "@/components/cp/DomainDnsGuide";
 import { confirmAction } from "@/components/cp/ConfirmActionDialog";
+import { OsUserLinks, reportOsUserResult, SubAccountOsUserRow } from "@/components/cp/SubAccountOsUser";
 
 export const Route = createFileRoute("/sub-accounts")({
   head: () => meta("Sub Accounts", "CrossPanel Pro sub-account previews with up to 100 users, resource quotas and separate allocated-resource user areas."),
   component: SubAccountsPage,
 });
 const isTestMode = import.meta.env.MODE === "test";
-const blank: SubAccount = { id: 0, name: "", email: "", enabled: true, disk: 10, traffic: 50, sites: 2, databases: 2, deployments: DEFAULT_SUB_ACCOUNT_DEPLOYMENTS, usedDisk: 0, usedTraffic: 0, usedDeployments: 0, resources: [] };
+const blank: SubAccount = { id: 0, name: "", email: "", enabled: true, disk: 10, traffic: 50, sites: 2, databases: 2, deployments: DEFAULT_SUB_ACCOUNT_DEPLOYMENTS, usedDisk: 0, usedTraffic: 0, usedDeployments: 0, resources: [], createOsUser: true, osUsername: "", osTerminal: true };
 function resourceLink(type: SubAccountResource["type"]): "/website" | "/databases" | "/deployments" {
   if (type === "Website") return "/website";
   if (type === "Deployment") return "/deployments";
@@ -42,6 +43,21 @@ function SubAccountsPage() {
   const [error, setError] = useState("");
   const [removing, setRemoving] = useState<SubAccount>();
   const [area, setArea] = useState<SubAccount>();
+  const [deleteOsUser, setDeleteOsUser] = useState(true);
+  const [removeHome, setRemoveHome] = useState(false);
+
+  async function createOsUserFor(account: SubAccount, username: string) {
+    try {
+      const updated = await subAccountsApi.createOsUser(account.id, {
+        ...(username ? { username } : {}),
+        terminal: account.osUser?.terminal ?? true,
+      });
+      setAccounts((current) => current.map((a) => (a.id === account.id ? updated : a)));
+      reportOsUserResult(updated.osUserResult);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to create the server user.");
+    }
+  }
 
   const isSubAccountUser = (() => {
     if (isTestMode || typeof window === "undefined") return false;
@@ -132,7 +148,12 @@ function SubAccountsPage() {
       return;
     }
     try {
-      const { id: _ignored, ...payload } = saved;
+      const { id: _ignored, osUser: _os, ...rest } = saved;
+      const payload = {
+        ...rest,
+        osTerminal: saved.osTerminal ?? saved.osUser?.terminal ?? true,
+        ...(form.id ? { createOsUser: false } : { osUsername: (saved.osUsername || "").trim() || undefined }),
+      };
       const body = formPassword.trim() ? { ...payload, password: formPassword.trim() } : payload;
       const result = form.id
         ? await subAccountsApi.update(form.id, body)
@@ -141,6 +162,7 @@ function SubAccountsPage() {
       setForm(undefined);
       setFormPassword("");
       toast.success(form.id ? "Sub-account quotas updated" : "Sub-account created (can sign in at /login)");
+      reportOsUserResult(result.osUserResult);
     } catch (err: any) {
       setError(err?.message || "Failed to save sub-account");
     }
@@ -195,6 +217,22 @@ function SubAccountsPage() {
               </Link>
             </article>
           </div>
+          <section className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card p-4">
+            <div className="min-w-0 flex-1">
+              <h2 className="text-sm font-semibold">Your server account</h2>
+              {myAccount.osUser?.status === "created" ? (
+                <p className="text-xs text-muted-foreground">
+                  User <span className="font-mono text-foreground">{myAccount.osUser.username}</span> · home{" "}
+                  <span className="font-mono text-foreground">{myAccount.osUser.home}</span>
+                </p>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Not set up yet. File Manager shows your website folders only; ask your administrator to create your server user for a home folder and terminal.
+                </p>
+              )}
+            </div>
+            <OsUserLinks account={myAccount} asAdmin={false} />
+          </section>
           <section className="rounded-lg border border-border bg-card p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
@@ -349,7 +387,8 @@ function SubAccountsPage() {
         <div><p className="mb-2 text-xs text-muted-foreground">Websites</p><p className="font-mono text-sm">{resolveResources(account).filter(r => r.type === "Website").length} / {account.sites}</p></div>
         <div><p className="mb-2 text-xs text-muted-foreground">Databases</p><p className="font-mono text-sm">{resolveResources(account).filter(r => r.type === "Database").length} / {account.databases}</p></div>
       </div>
-      <div className="flex flex-wrap gap-2 border-t border-border pt-3"><Button size="sm" variant="outline" onClick={() => { setError(""); setFormPassword(""); setForm({ ...account, deployments: account.deployments ?? defaultDeployments }); }}><Pencil />Edit Quotas</Button><Button size="sm" variant="outline" disabled={!account.enabled} onClick={() => setArea(account)}><LayoutDashboard />{isTestMode ? "User Area Preview" : "User Area"}</Button><Button size="icon" variant="ghost" className="ml-auto text-destructive" aria-label={`Delete ${account.name}`} title="Delete sub-account" onClick={() => setRemoving(account)}><Trash2 /></Button></div>
+      {!isTestMode && <SubAccountOsUserRow account={account} onCreate={createOsUserFor} />}
+      <div className="flex flex-wrap gap-2 border-t border-border pt-3"><Button size="sm" variant="outline" onClick={() => { setError(""); setFormPassword(""); setForm({ ...account, deployments: account.deployments ?? defaultDeployments, osTerminal: account.osUser?.terminal ?? true }); }}><Pencil />Edit Quotas</Button><OsUserLinks account={account} asAdmin /><Button size="sm" variant="outline" disabled={!account.enabled} onClick={() => setArea(account)}><LayoutDashboard />{isTestMode ? "User Area Preview" : "User Area"}</Button><Button size="icon" variant="ghost" className="ml-auto text-destructive" aria-label={`Delete ${account.name}`} title="Delete sub-account" onClick={() => { setDeleteOsUser(true); setRemoveHome(false); setRemoving(account); }}><Trash2 /></Button></div>
     </article>)}</div>
     {!visible.length && <p className="py-12 text-center text-muted-foreground">{loading ? "Loading sub-accounts..." : "No matching sub-accounts."}</p>}
     <Dialog open={form !== undefined} onOpenChange={open => { if (!open) setForm(undefined); }}><DialogContent className="max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>{form?.id ? "Edit Sub Account" : "Add Sub Account"}</DialogTitle><DialogDescription>{isTestMode ? "Demo account and quotas · No real access granted" : "Configure sub-account quotas and allocated resources"}</DialogDescription></DialogHeader>{form && <form className="space-y-4" onSubmit={save}>
@@ -369,10 +408,41 @@ function SubAccountsPage() {
         </label>
       )}
       <div className="grid grid-cols-2 gap-3">{([{ key: "deployments", label: "Deployment quota" }, { key: "sites", label: "Website quota" }, { key: "databases", label: "Database quota" }, { key: "disk", label: "Disk quota (GB)" }, { key: "traffic", label: "Monthly traffic (GB)" }] as const).map(field => <label key={field.key} className="space-y-2 text-xs"><span>{field.label}</span><input className={inputCls} type="number" min="0" step="1" required value={form[field.key]} onChange={e => { setError(""); setForm({ ...form, [field.key]: Number(e.target.value) }); }} /></label>)}</div>
+      {!isTestMode && (
+        <fieldset className="space-y-2 rounded-lg border border-border p-3">
+          <legend className="px-1 text-sm font-semibold">Server user account</legend>
+          {!form.id ? (
+            <>
+              <label className="flex items-start gap-2 text-xs">
+                <input type="checkbox" className="mt-0.5 accent-primary" checked={form.createOsUser ?? true} onChange={e => setForm({ ...form, createOsUser: e.target.checked })} />
+                <span>Create a real OS user with its own home folder. File Manager works inside it as that user, and the Web Terminal logs in as that user.</span>
+              </label>
+              {(form.createOsUser ?? true) && (
+                <label className="block space-y-1 text-xs">
+                  <span>OS username <span className="text-muted-foreground">(leave blank to generate from the email)</span></span>
+                  <input className={`${inputCls} font-mono`} placeholder={(form.email.split("@")[0] || "username").toLowerCase().replace(/[^a-z0-9_]/g, "")} value={form.osUsername ?? ""} onChange={e => { setError(""); setForm({ ...form, osUsername: e.target.value.toLowerCase() }); }} pattern="[a-z_][a-z0-9_-]{2,31}" title="3-32 characters: lowercase letters, digits, _ or -" />
+                </label>
+              )}
+            </>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {form.osUser?.status === "created"
+                ? <>OS user <span className="font-mono text-foreground">{form.osUser.username}</span> · home <span className="font-mono text-foreground">{form.osUser.home}</span></>
+                : "No server user yet. Use “Create server user” on the account card."}
+            </p>
+          )}
+          {(form.id ? form.osUser?.status === "created" : (form.createOsUser ?? true)) && (
+            <label className="flex items-start gap-2 text-xs">
+              <input type="checkbox" className="mt-0.5 accent-primary" checked={form.osTerminal ?? true} onChange={e => setForm({ ...form, osTerminal: e.target.checked })} />
+              <span>Allow Web Terminal (a login shell as this user). When off, the account has no login shell at all.</span>
+            </label>
+          )}
+        </fieldset>
+      )}
       <fieldset className="space-y-2"><legend className="mb-2 text-sm font-semibold">Allocate Resources</legend>{resourceCatalog.map(resource => <label key={`${resource.type}:${resource.name}`} className="flex items-start gap-2 text-xs"><input type="checkbox" className="mt-0.5 accent-primary" checked={form.resources.includes(resource.name)} onChange={e => { setError(""); setForm({ ...form, resources: e.target.checked ? [...form.resources, resource.name] : form.resources.filter(name => name !== resource.name) }); }} /><span className="break-all">{resource.name} <span className="text-muted-foreground">· {resource.type}</span></span></label>)}{!resourceCatalog.length && <p className="text-xs text-muted-foreground">No deployments, websites, or databases created yet.</p>}</fieldset>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}<div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" onClick={() => setForm(undefined)}>Cancel</Button><Button type="submit">Save Sub Account</Button></div>
     </form>}</DialogContent></Dialog>
     <Dialog open={area !== undefined} onOpenChange={open => { if (!open) setArea(undefined); }}><DialogContent className="max-h-[90dvh] overflow-y-auto"><DialogHeader><DialogTitle>{area?.name} · User Area</DialogTitle><DialogDescription>{isTestMode ? "Separate user area preview · Not a signed-in session or enforced isolation" : `Sign in at /login using ${area?.email} and their sub-account password`}</DialogDescription></DialogHeader>{area && <><div className="flex flex-wrap gap-2"><Pill tone="muted">{isTestMode ? "Allocated resources only · Demo" : "Allocated resources"}</Pill></div><div className="grid grid-cols-3 gap-3 border-y border-border py-4 text-xs"><span>Deployments: {area.usedDeployments ?? resolveResources(area).filter(r => r.type === "Deployment").length} / {area.deployments ?? defaultDeployments}</span><span>Disk: {area.usedDisk} / {area.disk} GB</span><span>Traffic: {area.usedTraffic} / {area.traffic} GB</span></div>{resolveResources(area).map(resource => <div key={`${resource.type}:${resource.name}`} className="flex items-center gap-3 border-b border-border py-3"><ResourceIcon type={resource.type} /><div className="min-w-0 flex-1"><p className="break-all text-sm">{resource.name}</p><p className="text-xs text-muted-foreground">{resource.type}</p></div>{isTestMode ? <Button size="sm" variant="outline" onClick={() => toast("Resource management preview", { description: `${resource.name} · API not connected` })}>Manage</Button> : <Button asChild size="sm" variant="outline"><Link to={resourceLink(resource.type)}>Manage</Link></Button>}</div>)}{!area.resources.length && <p className="text-sm text-muted-foreground">No resources allocated.</p>}</>}</DialogContent></Dialog>
-    <Dialog open={removing !== undefined} onOpenChange={open => { if (!open) setRemoving(undefined); }}><DialogContent><DialogHeader><DialogTitle>Delete Sub Account?</DialogTitle><DialogDescription>{isTestMode ? `Remove ${removing?.name} from the preview only. Real accounts and resources are unchanged.` : `Remove sub-account ${removing?.name}? Allocated websites and databases will remain intact.`}</DialogDescription></DialogHeader><div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(undefined)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setAccounts(current => current.filter(a => a.id !== removing.id)); setRemoving(undefined); return; } try { await subAccountsApi.remove(removing.id); setAccounts(current => current.filter(a => a.id !== removing.id)); setRemoving(undefined); toast.success("Sub-account removed"); } catch (err: any) { toast.error(err?.message || "Failed to delete sub-account"); } }}>Delete Sub Account</Button></div></DialogContent></Dialog>
+    <Dialog open={removing !== undefined} onOpenChange={open => { if (!open) setRemoving(undefined); }}><DialogContent><DialogHeader><DialogTitle>Delete Sub Account?</DialogTitle><DialogDescription>{isTestMode ? `Remove ${removing?.name} from the preview only. Real accounts and resources are unchanged.` : `Remove sub-account ${removing?.name}? Allocated websites and databases will remain intact.`}</DialogDescription></DialogHeader>{!isTestMode && removing?.osUser?.status === "created" && <div className="space-y-2 rounded-lg border border-border p-3 text-xs"><label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5 accent-primary" checked={deleteOsUser} onChange={e => { setDeleteOsUser(e.target.checked); if (!e.target.checked) setRemoveHome(false); }} /><span>Also delete server user <span className="font-mono">{removing.osUser.username}</span> (its processes are stopped)</span></label><label className={`flex items-start gap-2 ${deleteOsUser ? "" : "opacity-50"}`}><input type="checkbox" className="mt-0.5 accent-primary" disabled={!deleteOsUser} checked={removeHome} onChange={e => setRemoveHome(e.target.checked)} /><span className="text-destructive">Also permanently delete its home folder <span className="font-mono">{removing.osUser.home}</span> and every file in it</span></label></div>}<div className="flex justify-end gap-2"><Button variant="outline" onClick={() => setRemoving(undefined)}>Cancel</Button><Button variant="destructive" onClick={async () => { if (!removing) return; if (isTestMode) { setAccounts(current => current.filter(a => a.id !== removing.id)); setRemoving(undefined); return; } try { const res = await subAccountsApi.remove(removing.id, { deleteOsUser, removeHome }); setAccounts(current => current.filter(a => a.id !== removing.id)); setRemoving(undefined); toast.success("Sub-account removed"); reportOsUserResult(res.osUserResult); } catch (err: any) { toast.error(err?.message || "Failed to delete sub-account"); } }}>Delete Sub Account</Button></div></DialogContent></Dialog>
   </>;
 }

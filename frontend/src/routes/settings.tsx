@@ -1097,7 +1097,7 @@ function Page() {
                           <span
                             className={cn(
                               "h-2.5 w-2.5 shrink-0 rounded-full",
-                              isRunning ? "bg-success shadow-[0_0_8px_rgba(34,197,94,0.65)]" : "bg-muted-foreground/40"
+                              isRunning ? "bg-success" : "bg-muted-foreground/40"
                             )}
                           />
                           <div className="min-w-0">

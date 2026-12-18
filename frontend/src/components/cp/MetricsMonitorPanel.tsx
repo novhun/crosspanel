@@ -278,7 +278,7 @@ export function MetricsMonitorPanel({ onDataChanged }: MetricsMonitorPanelProps)
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 bg-secondary/20 px-4 py-3">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs">
             <span className="inline-flex items-center gap-2 font-semibold text-foreground">
-              <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+              <span className="h-2 w-2 rounded-full bg-emerald-400" />
               <Server className="size-3.5 text-cyan" />
               {host?.hostname || "Live Host"}
             </span>

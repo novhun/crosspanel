@@ -20,7 +20,7 @@ const subAccountTabs = [
   { title: "Files", url: "/files", icon: FolderOpen },
 ] as const;
 
-const SUB_ACCOUNT_ALLOWED_URLS = ["/deployments", "/website", "/databases", "/files", "/sub-accounts"];
+const SUB_ACCOUNT_ALLOWED_URLS = ["/deployments", "/website", "/databases", "/files", "/terminal", "/sub-accounts"];
 const ADMIN_ONLY_PATHS = ["/users", "/settings", "/server", "/security", "/waf", "/sub-accounts"];
 
 export function MobileNav() {

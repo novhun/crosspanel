@@ -146,8 +146,8 @@ function LoginPage() {
   return (
     <div className="min-h-screen flex flex-col justify-center items-center px-4 py-12 bg-background relative overflow-hidden">
       {/* Background ambient lighting */}
-      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[300px] bg-primary/10 rounded-full blur-3xl pointer-events-none" />
-      <div className="absolute bottom-1/4 right-1/3 w-[350px] h-[250px] bg-cyan/10 rounded-full blur-3xl pointer-events-none" />
+      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[300px] bg-primary/[0.06] rounded-full blur-3xl pointer-events-none" />
+      <div className="absolute bottom-1/4 right-1/3 w-[350px] h-[250px] bg-cyan/[0.04] rounded-full blur-3xl pointer-events-none" />
 
       <div className="w-full max-w-md space-y-6 relative z-10">
         {/* Logo and Brand */}
@@ -155,7 +155,7 @@ function LoginPage() {
           <img
             src="/icon.png"
             alt="CrossPanel Logo"
-            className="h-16 w-16 rounded-2xl object-contain shadow-glow mb-2"
+            className="h-14 w-14 rounded-xl object-contain mb-2"
           />
           <h1 className="font-display text-2xl font-bold tracking-tight text-foreground">
             Cross<span className="text-cyan">Panel</span>
@@ -168,7 +168,7 @@ function LoginPage() {
         </div>
 
         {/* Login Card */}
-        <div className="rounded-2xl border border-border bg-card/80 p-6 md:p-8 backdrop-blur-xl shadow-xl space-y-5">
+        <div className="rounded-xl border border-border bg-card p-6 md:p-8 shadow-lg space-y-5">
           {error && (
             <div className="flex items-start gap-3 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
               <AlertCircle className="h-5 w-5 shrink-0 mt-0.5" />
@@ -216,7 +216,7 @@ function LoginPage() {
               <button
                 type="submit"
                 disabled={loading || otpCode.replace(/\D/g, "").length !== 6}
-                className="w-full flex items-center justify-center gap-2 rounded-lg bg-gradient-primary py-2.5 px-4 font-semibold text-sm text-white shadow-glow hover:opacity-90 active:scale-[0.99] transition-all disabled:opacity-50"
+                className="w-full flex items-center justify-center gap-2 rounded-md bg-primary py-2.5 px-4 font-medium text-sm text-primary-foreground shadow-glow hover:bg-primary/90 active:scale-[0.99] transition-all disabled:opacity-50"
               >
                 {loading ? (
                   <>
@@ -295,7 +295,7 @@ function LoginPage() {
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full flex items-center justify-center gap-2 rounded-lg bg-gradient-primary py-2.5 px-4 font-semibold text-sm text-white shadow-glow hover:opacity-90 active:scale-[0.99] transition-all disabled:opacity-50"
+                  className="w-full flex items-center justify-center gap-2 rounded-md bg-primary py-2.5 px-4 font-medium text-sm text-primary-foreground shadow-glow hover:bg-primary/90 active:scale-[0.99] transition-all disabled:opacity-50"
                 >
                   {loading ? (
                     <>

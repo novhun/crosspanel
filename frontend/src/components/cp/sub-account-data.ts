@@ -7,7 +7,20 @@ export type SubAccount = {
   id: number; name: string; email: string; enabled: boolean;
   disk: number; traffic: number; sites: number; databases: number; deployments: number;
   usedDisk: number; usedTraffic: number; usedDeployments?: number; resources: string[];
+  osUser?: SubAccountOsUser | undefined;
+  /** Create form only: also create a real server (OS) user account */
+  createOsUser?: boolean | undefined;
+  osUsername?: string | undefined;
+  osTerminal?: boolean | undefined;
 };
+export type SubAccountOsUser = {
+  username: string;
+  status: "none" | "pending" | "created" | "failed";
+  home: string;
+  terminal: boolean;
+  message: string;
+};
+export type OsUserResult = { success?: boolean; message?: string; command?: string; requires_terminal?: boolean };
 export const initialSubAccounts: SubAccount[] = [
   { id: 1, name: "Website Team", email: "web@example.com", enabled: true, disk: 20, traffic: 100, sites: 5, databases: 3, deployments: 3, usedDisk: 6.4, usedTraffic: 24.8, usedDeployments: 0, resources: ["app.crosspanel.dev", "app_core"] },
   { id: 2, name: "Blog Editor", email: "blog@example.com", enabled: true, disk: 10, traffic: 50, sites: 2, databases: 2, deployments: 2, usedDisk: 3.2, usedTraffic: 12.5, usedDeployments: 0, resources: ["blog.crosspanel.dev", "wp_production"] },

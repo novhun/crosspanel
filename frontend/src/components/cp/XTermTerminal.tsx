@@ -18,6 +18,8 @@ interface XTermTerminalProps {
   cwd?: string | undefined;
   container?: string | undefined;
   shell?: string | undefined;
+  /** Admins: open the shell as this sub-account's OS user */
+  asSubAccount?: number | undefined;
   initialCommand?: string | undefined;
   reconnectNonce?: number;
   className?: string | undefined;
@@ -32,6 +34,7 @@ export function XTermTerminal({
   cwd,
   container,
   shell,
+  asSubAccount,
   initialCommand,
   reconnectNonce = 0,
   className,
@@ -143,6 +146,9 @@ export function XTermTerminal({
       if (shell && shell !== "auto") {
         params.set("shell", shell);
       }
+      if (asSubAccount) {
+        params.set("as_sub_account", String(asSubAccount));
+      }
       const token = typeof window !== "undefined" ? localStorage.getItem("cp_token") : null;
       if (token) {
         params.set("token", token);
@@ -245,7 +251,7 @@ export function XTermTerminal({
       fitRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, reconnectNonce, cwd, container, shell]);
+  }, [enabled, reconnectNonce, cwd, container, shell, asSubAccount]);
 
   useEffect(() => {
     if (termRef.current) {
