@@ -4,6 +4,12 @@ Automatically updated by `version.sh` / `version.cmd`. Each version links to its
 
 <!-- entries:top -->
 
+<!-- entry:v1.0.6:start -->
+### [v1.0.6](./v1.0.6.md) — 2026-12-18
+- **Change:** `v1.0.5` -> `v1.0.6` (`patch`) · **Generator:** `python-analyzer`
+- **Overview:** CrossPanel **v1.0.6** (updated from `v1.0.5` via `patch`) updates Frontend UI, Backend API, Frontend, Backend Services. Includes **21** commit(s) and **102** changed file(s) (`+188...
+<!-- entry:v1.0.6:end -->
+
 <!-- entry:v1.0.5:start -->
 ### [v1.0.5](./v1.0.5.md) — 2026-12-15
 - **Change:** `v1.0.4` -> `v1.0.5` (`patch`) · **Generator:** `agy-cli`
