@@ -8,6 +8,7 @@ from app.controllers.auth_controller import require_admin
 from app.db.database import get_db
 from app.models.user import User
 from app.services.storage_service import StorageService
+from app.services.raid_service import RaidService
 
 router = APIRouter(prefix="/storage", tags=["Block Storage & External Drives"])
 
@@ -138,3 +139,80 @@ async def prepare_storage_drive(
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+# ----------------------------------------------------------------------
+# RAID Management (Software RAID + Hardware RAID Controllers)
+# ----------------------------------------------------------------------
+
+
+class RaidCreateRequest(BaseModel):
+    name: str
+    level: str
+    devices: list[str]
+    spares: list[str] = []
+    filesystem: str = ""
+    confirm: str = ""
+
+
+class RaidArrayActionRequest(BaseModel):
+    array_id: str = ""
+    action: str  # stop | delete | add_member | add_spare | remove_member | check | repair | assemble
+    device: str = ""
+    confirm: str = ""
+
+
+class RaidControllerActionRequest(BaseModel):
+    controller_id: str  # e.g. "storcli:0", "ssacli:0", "arcconf:1"
+    action: str  # create_vd | delete_vd | hotspare_add | hotspare_remove | locate_start | locate_stop | consistency_check
+    drives: list[str] = []
+    level: str = ""
+    vd: str = ""
+    name: str = ""
+    confirm: str = ""
+
+
+def _raid_response(res: dict) -> dict:
+    if not res.get("success") and not res.get("requires_terminal"):
+        raise HTTPException(status_code=400, detail=res.get("message") or "RAID operation failed.")
+    return res
+
+
+@router.get("/raid")
+async def raid_overview(_admin: User = Depends(require_admin)):
+    """Software RAID arrays (mdadm / AppleRAID / Storage Spaces), hardware RAID controllers, and free disks."""
+    return await asyncio.to_thread(RaidService.overview)
+
+
+@router.post("/raid/software/create")
+async def raid_software_create(req: RaidCreateRequest, _admin: User = Depends(require_admin)):
+    """Create a new software RAID array from free disks (destructive: erases the selected disks)."""
+    try:
+        res = await asyncio.to_thread(
+            RaidService.software_create, req.name, req.level, req.devices, req.spares, req.filesystem, req.confirm
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _raid_response(res)
+
+
+@router.post("/raid/software/action")
+async def raid_software_action(req: RaidArrayActionRequest, _admin: User = Depends(require_admin)):
+    """Stop, delete, scrub, or add/remove member disks of a software RAID array."""
+    try:
+        res = await asyncio.to_thread(RaidService.software_action, req.array_id, req.action, req.device, req.confirm)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _raid_response(res)
+
+
+@router.post("/raid/controller/action")
+async def raid_controller_action(req: RaidControllerActionRequest, _admin: User = Depends(require_admin)):
+    """Manage hardware RAID controllers: virtual drives, hot spares, locate LEDs, and consistency checks."""
+    try:
+        res = await asyncio.to_thread(
+            RaidService.controller_action, req.controller_id, req.action, req.drives, req.level, req.vd, req.name, req.confirm
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return _raid_response(res)

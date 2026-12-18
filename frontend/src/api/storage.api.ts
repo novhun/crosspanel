@@ -1,5 +1,8 @@
 import { apiClient } from "./client";
 import type {
+  RaidControllerAction,
+  RaidOverview,
+  RaidSoftwareAction,
   StorageActionResponse,
   StorageConfig,
   StorageDevicesResponse,
@@ -32,4 +35,32 @@ export const storageApi = {
     folder_name?: string;
     set_as_default_for?: Array<"software" | "websites" | "projects" | "backups">;
   }) => apiClient.post<StorageActionResponse>("/storage/prepare", payload),
+
+  raidOverview: () => apiClient.get<RaidOverview>("/storage/raid"),
+
+  raidCreate: (payload: {
+    name: string;
+    level: string;
+    devices: string[];
+    spares?: string[];
+    filesystem?: string;
+    confirm: string;
+  }) => apiClient.post<StorageActionResponse>("/storage/raid/software/create", payload),
+
+  raidArrayAction: (payload: {
+    array_id?: string;
+    action: RaidSoftwareAction;
+    device?: string;
+    confirm?: string;
+  }) => apiClient.post<StorageActionResponse>("/storage/raid/software/action", payload),
+
+  raidControllerAction: (payload: {
+    controller_id: string;
+    action: RaidControllerAction;
+    drives?: string[];
+    level?: string;
+    vd?: string;
+    name?: string;
+    confirm?: string;
+  }) => apiClient.post<StorageActionResponse>("/storage/raid/controller/action", payload),
 };
