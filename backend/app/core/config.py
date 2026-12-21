@@ -3,6 +3,10 @@ import platform
 from typing import Optional
 from pydantic_settings import BaseSettings
 
+_BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_DEFAULT_DATA_DIR = os.path.abspath(os.getenv("DATA_DIR", os.path.join(_BACKEND_ROOT, "data")))
+
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = "CrossPanel"
     VERSION: str = "1.0.6"
@@ -12,17 +16,15 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     SHOW_DEMO_ACCOUNTS: Optional[bool] = None
     
-    # Storage
-    DATA_DIR: str = os.path.abspath("./data")
-    PROJECTS_DIR: str = os.path.abspath("./data/projects")
-    PLAYBOOKS_DIR: str = os.path.abspath("./data/playbooks")
+    # Storage (anchored to backend/data so CLI & server always share the same DB regardless of cwd)
+    DATA_DIR: str = _DEFAULT_DATA_DIR
+    PROJECTS_DIR: str = os.path.abspath(os.getenv("PROJECTS_DIR", os.path.join(_DEFAULT_DATA_DIR, "projects")))
+    PLAYBOOKS_DIR: str = os.path.abspath(os.getenv("PLAYBOOKS_DIR", os.path.join(_DEFAULT_DATA_DIR, "playbooks")))
     
     # Database
     DATABASE_URL: str = os.getenv(
         "DATABASE_URL",
-        f"sqlite+aiosqlite:///{os.path.abspath('./data/crosspanel.db')}"
-        if os.path.exists(os.path.abspath("./data"))
-        else "sqlite+aiosqlite:///./crosspanel.db"
+        f"sqlite+aiosqlite:///{os.path.join(_DEFAULT_DATA_DIR, 'crosspanel.db')}",
     )
     
     # OS detection: 'windows', 'linux', 'mac', or 'auto'

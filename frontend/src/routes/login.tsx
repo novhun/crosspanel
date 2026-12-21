@@ -104,7 +104,12 @@ function LoginPage() {
         setError("Invalid response from authentication server.");
       }
     } catch (err: any) {
-      setError(err?.detail || err?.message || "Invalid credentials. Please verify username and password.");
+      const msg =
+        (typeof err?.message === "string" && err.message) ||
+        (typeof err?.detail === "string" && err.detail) ||
+        (typeof err?.detail?.detail === "string" && err.detail.detail) ||
+        "Invalid credentials. Please verify username and password.";
+      setError(msg);
     } finally {
       setLoading(false);
     }
@@ -132,7 +137,11 @@ function LoginPage() {
         setError("Invalid response from authentication server.");
       }
     } catch (err: any) {
-      const msg = err?.detail || err?.message || "Invalid 6-digit authenticator code.";
+      const msg =
+        (typeof err?.message === "string" && err.message) ||
+        (typeof err?.detail === "string" && err.detail) ||
+        (typeof err?.detail?.detail === "string" && err.detail.detail) ||
+        "Invalid 6-digit authenticator code.";
       setError(msg);
       if (typeof msg === "string" && msg.toLowerCase().includes("expired")) {
         setTwoFactorStep(null);
