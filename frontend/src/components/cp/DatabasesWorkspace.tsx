@@ -20,6 +20,7 @@ import {
   RefreshCw,
   RotateCw,
   Settings2,
+  ShieldCheck,
   Square,
   SquareTerminal,
   Terminal,
@@ -67,6 +68,60 @@ function maskConnStr(conn: string, pw?: string): string {
   if (!pw) return conn;
   const enc = encodeURIComponent(pw);
   return conn.replace(`:${enc}@`, ":••••••••@").replace(`:${pw}@`, ":••••••••@");
+}
+
+function openAutoLoginResult(
+  res: { launch_method?: "get" | "post"; url: string; sso_token?: string },
+  popup: Window | null
+) {
+  if (res.launch_method === "post" && res.sso_token) {
+    // Submit sealed AES-256-GCM token via POST form body (never in URL/history) using DOM APIs
+    if (popup && !popup.closed) {
+      try {
+        const doc = popup.document;
+        doc.open();
+        doc.write(
+          '<!doctype html><html><head><meta charset="utf-8"><title>Connecting to CrossData SSO…</title></head>' +
+            '<body style="background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0">' +
+            '<p style="font-size:14px">Authenticating database session via CrossData SSO…</p></body></html>'
+        );
+        doc.close();
+        const form = doc.createElement("form");
+        form.method = "POST";
+        form.action = res.url;
+        const input = doc.createElement("input");
+        input.type = "hidden";
+        input.name = "token";
+        input.value = res.sso_token;
+        form.appendChild(input);
+        doc.body.appendChild(form);
+        form.submit();
+        return;
+      } catch {
+        // Fall through to body hidden form if popup document is inaccessible
+      }
+    }
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = res.url;
+    form.target = "_blank";
+    form.style.display = "none";
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = "token";
+    input.value = res.sso_token;
+    form.appendChild(input);
+    document.body.appendChild(form);
+    form.submit();
+    form.remove();
+    return;
+  }
+
+  if (popup && !popup.closed) {
+    popup.location.href = res.url;
+  } else {
+    window.open(res.url, "_blank");
+  }
 }
 
 export function DatabasesWorkspace() {
@@ -151,6 +206,20 @@ export function DatabasesWorkspace() {
   const [isUpdatingPw, setIsUpdatingPw] = useState(false);
 
   const [subDbQuota, setSubDbQuota] = useState<{ used: number; limit: number; enabled: boolean } | null>(null);
+
+  // CrossData (cross-db) SSO Configuration Modal
+  const [ssoModalOpen, setSsoModalOpen] = useState(false);
+  const [ssoLoading, setSsoLoading] = useState(false);
+  const [ssoSaving, setSsoSaving] = useState(false);
+  const [ssoSecretVisible, setSsoSecretVisible] = useState(false);
+  const [ssoForm, setSsoForm] = useState({
+    external_url: "",
+    sso_secret: "",
+    allowed_hosts: "",
+    app_name: "CrossData",
+    return_url: "",
+    port: "4000",
+  });
 
   const isSubAccountUser = (() => {
     if (import.meta.env.MODE === "test" || typeof window === "undefined") return false;
@@ -460,6 +529,81 @@ export function DatabasesWorkspace() {
       toast.error(e?.message || `Failed to ${action} ${tool.name}`);
     } finally {
       setBusyTool(null);
+    }
+  }
+
+  async function openCrossDataSsoModal() {
+    setSsoModalOpen(true);
+    setSsoLoading(true);
+    setSsoSecretVisible(false);
+    try {
+      const cfg = await databaseApi.getCrossDataSsoConfig();
+      setSsoForm({
+        external_url: cfg.external_url || "",
+        sso_secret: cfg.sso_secret || "",
+        allowed_hosts: cfg.allowed_hosts || "",
+        app_name: cfg.app_name || "CrossData",
+        return_url: cfg.return_url || "",
+        port: String(cfg.port || 4000),
+      });
+    } catch (e: any) {
+      toast.error((e?.detail as any)?.detail || e?.message || "Failed to load CrossData SSO configuration");
+    } finally {
+      setSsoLoading(false);
+    }
+  }
+
+  async function handleSaveCrossDataSso(regenerateSecret = false) {
+    setSsoSaving(true);
+    try {
+      const parsedPort = Number(ssoForm.port);
+      const res = await databaseApi.updateCrossDataSsoConfig({
+        external_url: ssoForm.external_url.trim(),
+        ...(regenerateSecret ? { regenerate_secret: true } : { sso_secret: ssoForm.sso_secret.trim() }),
+        allowed_hosts: ssoForm.allowed_hosts.trim(),
+        app_name: ssoForm.app_name.trim() || "CrossData",
+        return_url: ssoForm.return_url.trim(),
+        ...(Number.isFinite(parsedPort) && parsedPort > 0 ? { port: parsedPort } : {}),
+      });
+      setSsoForm({
+        external_url: res.config.external_url || "",
+        sso_secret: res.config.sso_secret || "",
+        allowed_hosts: res.config.allowed_hosts || "",
+        app_name: res.config.app_name || "CrossData",
+        return_url: res.config.return_url || "",
+        port: String(res.config.port || 4000),
+      });
+      toast.success(res.message || "CrossData SSO configuration saved");
+      await loadLiveDatabaseData();
+      if (!regenerateSecret) setSsoModalOpen(false);
+    } catch (e: any) {
+      toast.error((e?.detail as any)?.detail || e?.message || "Failed to save CrossData SSO settings");
+    } finally {
+      setSsoSaving(false);
+    }
+  }
+
+  async function launchDatabaseWebAdmin(
+    db: { engine: string; name: string; host?: string; port?: number; user?: string },
+    preferredTool?: string
+  ) {
+    const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
+    try {
+      const res = await databaseApi.autoLogin({
+        engine: db.engine,
+        database: db.name,
+        host: db.host || "127.0.0.1",
+        ...(db.port !== undefined ? { port: db.port } : {}),
+        ...(db.user !== undefined ? { username: db.user } : {}),
+        ...(preferredTool ? { tool: preferredTool } : {}),
+        ...(typeof window !== "undefined" ? { return_url: window.location.href } : {}),
+      });
+      toast.success(res.message || `Opening ${res.tool}...`);
+      openAutoLoginResult(res, popup);
+    } catch (err: any) {
+      popup?.close();
+      const detail = (err?.detail as any)?.detail || err?.message || "Failed to launch DB admin panel";
+      toast.error(detail);
     }
   }
 
@@ -1015,7 +1159,7 @@ export function DatabasesWorkspace() {
               <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="font-display text-base font-semibold text-foreground">Web Administration Consoles</h2>
-                  <p className="text-xs text-muted-foreground">One-click browser interfaces for phpMyAdmin, pgAdmin 4, Adminer, and Mongo Express.</p>
+                  <p className="text-xs text-muted-foreground">One-click browser interfaces for CrossData (SSO), phpMyAdmin, pgAdmin 4, Adminer, and Mongo Express.</p>
                 </div>
               </div>
               <div className="grid gap-4 md:grid-cols-2">
@@ -1023,15 +1167,35 @@ export function DatabasesWorkspace() {
                   const selectedMode = toolModes[tool.id] || tool.active_mode || "native";
                   const modeInstalled = selectedMode === "docker" ? tool.docker_installed : tool.native_installed;
                   const modeRunning = selectedMode === "docker" ? tool.docker_running : tool.native_running;
+                  const isCrossData = tool.id === "crossdata";
                   return (
-                    <article key={tool.id} className="min-w-0 rounded-xl border border-border bg-card/90 p-4 transition-colors hover:border-cyan/40">
+                    <article
+                      key={tool.id}
+                      className={`min-w-0 rounded-xl border bg-card/90 p-4 transition-colors hover:border-cyan/40 ${
+                        isCrossData ? "border-cyan/30" : "border-border"
+                      }`}
+                    >
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
-                          <h3 className="text-sm font-semibold">{tool.name}</h3>
-                          <p className="text-xs text-muted-foreground">{tool.engines} · Port <span className="font-mono">{tool.port}</span></p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-sm font-semibold">{tool.name}</h3>
+                            {isCrossData && (
+                              <Pill tone={tool.sso_ready || tool.running || tool.external_url ? "primary" : "muted"}>
+                                <ShieldCheck className="mr-1 inline size-3" />
+                                {tool.external_url ? "External SSO" : "AES-256 SSO"}
+                              </Pill>
+                            )}
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            {tool.engines} · {tool.external_url ? (
+                              <span className="font-mono text-cyan">{tool.external_url}</span>
+                            ) : (
+                              <>Port <span className="font-mono">{tool.port}</span></>
+                            )}
+                          </p>
                         </div>
-                        <Pill tone={tool.running ? "success" : "muted"}>
-                          {tool.running ? "Running" : tool.installed ? "Stopped" : "Not Installed"}
+                        <Pill tone={tool.running || tool.external_url ? "success" : "muted"}>
+                          {tool.external_url ? "Connected" : tool.running ? "Running" : tool.installed ? "Stopped" : "Not Installed"}
                         </Pill>
                       </div>
                       <p className="mt-2 text-xs text-muted-foreground">{tool.description}</p>
@@ -1080,12 +1244,20 @@ export function DatabasesWorkspace() {
                                 size="sm"
                                 variant="secondary"
                                 onClick={async () => {
+                                  if (isCrossData) {
+                                    const firstSsoDb = liveDbs.find((d) => !d.engine.toLowerCase().includes("sqlite"));
+                                    if (firstSsoDb) {
+                                      await launchDatabaseWebAdmin(firstSsoDb, "crossdata");
+                                      return;
+                                    }
+                                    window.open(tool.url, "_blank");
+                                    return;
+                                  }
                                   if (tool.id === "phpmyadmin" && !isSubAccountUser) {
                                     const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
                                     try {
-                                      const res = await databaseApi.autoLogin({ engine: "MariaDB" });
-                                      if (popup) popup.location.href = res.url;
-                                      else window.open(res.url, "_blank");
+                                      const res = await databaseApi.autoLogin({ engine: "MariaDB", tool: "phpmyadmin" });
+                                      openAutoLoginResult(res, popup);
                                       return;
                                     } catch {
                                       if (popup) popup.location.href = tool.url;
@@ -1096,7 +1268,7 @@ export function DatabasesWorkspace() {
                                   window.open(tool.url, "_blank");
                                 }}
                               >
-                                <ExternalLink className="size-3.5 mr-1" />Open UI
+                                <ExternalLink className="size-3.5 mr-1" />{isCrossData ? "Open SSO UI" : "Open UI"}
                               </Button>
                             )}
                             <Button
@@ -1108,6 +1280,16 @@ export function DatabasesWorkspace() {
                               <Trash2 className="size-3.5 mr-1" />Uninstall
                             </Button>
                           </>
+                        )}
+                        {isCrossData && !isSubAccountUser && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={openCrossDataSsoModal}
+                            title="Configure local or remote CrossData SSO URL & shared secret"
+                          >
+                            <Settings2 className="size-3.5 mr-1" />SSO Settings
+                          </Button>
                         )}
                       </div>
                     </article>
@@ -1357,31 +1539,42 @@ export function DatabasesWorkspace() {
                         <Button
                           size="sm"
                           variant="default"
-                          onClick={async () => {
-                            const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
-                            try {
-                              const res = await databaseApi.autoLogin({
-                                engine: db.engine,
-                                database: db.name,
-                                host: db.host || "127.0.0.1",
-                                port: db.port,
-                                username: db.user,
-                              });
-                              toast.success(res.message || `Opening ${res.tool}...`);
-                              if (popup) {
-                                popup.location.href = res.url;
-                              } else {
-                                window.open(res.url, "_blank");
-                              }
-                            } catch (err: any) {
-                              popup?.close();
-                              const detail = (err?.detail as any)?.detail || err?.message || "Failed to launch DB admin panel";
-                              toast.error(detail);
-                            }
-                          }}
+                          onClick={() => launchDatabaseWebAdmin(db)}
                         >
                           <ExternalLink className="size-3.5 mr-1" />Open Web Admin
                         </Button>
+                        {!db.engine.toLowerCase().includes("sqlite") && (() => {
+                          const cdTool = tools.find((t) => t.id === "crossdata");
+                          const canLaunchSso = Boolean(cdTool?.installed || cdTool?.external_url || isSubAccountUser);
+                          return (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={busyTool === "crossdata:install"}
+                              onClick={async () => {
+                                if (canLaunchSso) {
+                                  await launchDatabaseWebAdmin(db, "crossdata");
+                                } else if (cdTool) {
+                                  await handleToolInstall(cdTool);
+                                } else {
+                                  await launchDatabaseWebAdmin(db, "crossdata");
+                                }
+                              }}
+                              title={
+                                canLaunchSso
+                                  ? `Connect ${db.name} directly into CrossData via 1-click AES-256-GCM SSO`
+                                  : "1-click install CrossData (SSO) to connect this database via SSO"
+                              }
+                            >
+                              {busyTool === "crossdata:install" ? (
+                                <Loader2 className="size-3.5 animate-spin mr-1" />
+                              ) : (
+                                <ShieldCheck className="size-3.5 mr-1 text-cyan" />
+                              )}
+                              {canLaunchSso ? "CrossData SSO" : "Install CrossData SSO"}
+                            </Button>
+                          );
+                        })()}
                         <Button size="sm" variant="outline" onClick={() => setLiveDetails(db)}>
                           <Cable className="size-3.5 mr-1" />Credentials
                         </Button>
@@ -1443,16 +1636,50 @@ export function DatabasesWorkspace() {
           {!isSubAccountUser && (
           <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-border pt-5">
             <span className="text-xs font-medium text-muted-foreground">Quick Launch:</span>
+            {tools.find((t) => t.id === "crossdata") && (() => {
+              const cdTool = tools.find((t) => t.id === "crossdata")!;
+              return (
+                <Button
+                  variant="default"
+                  size="sm"
+                  disabled={busyTool === "crossdata:install" || busyTool === "crossdata:start"}
+                  onClick={async () => {
+                    if (cdTool.running || cdTool.external_url) {
+                      const firstSsoDb = liveDbs.find((d) => !d.engine.toLowerCase().includes("sqlite"));
+                      if (firstSsoDb) {
+                        await launchDatabaseWebAdmin(firstSsoDb, "crossdata");
+                      } else {
+                        window.open(cdTool.url, "_blank");
+                      }
+                    } else if (cdTool.installed) {
+                      await handleToolControl(cdTool, "start");
+                    } else {
+                      await handleToolInstall(cdTool);
+                    }
+                  }}
+                >
+                  {busyTool === "crossdata:install" ? (
+                    <Loader2 className="mr-1 size-4 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="mr-1 size-4" />
+                  )}
+                  {cdTool.running || cdTool.external_url
+                    ? "Open CrossData SSO"
+                    : cdTool.installed
+                    ? "Start CrossData SSO"
+                    : "Install CrossData (1-Click)"}
+                </Button>
+              );
+            })()}
             <Button
-              variant="default"
+              variant="outline"
               size="sm"
               onClick={async () => {
                 const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
                 try {
-                  const res = await databaseApi.autoLogin({ engine: "MariaDB" });
+                  const res = await databaseApi.autoLogin({ engine: "MariaDB", tool: "phpmyadmin" });
                   toast.success(res.message || "Opening phpMyAdmin...");
-                  if (popup) popup.location.href = res.url;
-                  else window.open(res.url, "_blank");
+                  openAutoLoginResult(res, popup);
                 } catch (e: any) {
                   popup?.close();
                   toast.error((e?.detail as any)?.detail || e?.message || "Failed to launch phpMyAdmin.");
@@ -1794,6 +2021,14 @@ export function DatabasesWorkspace() {
                 </div>
               )}
               <div className="flex flex-wrap gap-2 border-t border-border pt-4">
+                {!liveDetails.engine.toLowerCase().includes("sqlite") && (
+                  <Button
+                    variant="default"
+                    onClick={() => launchDatabaseWebAdmin(liveDetails, "crossdata")}
+                  >
+                    <ShieldCheck className="size-4 mr-1" />Connect via CrossData SSO
+                  </Button>
+                )}
                 <Button
                   variant="outline"
                   disabled={isTesting}
@@ -1802,7 +2037,7 @@ export function DatabasesWorkspace() {
                   {isTesting ? <Loader2 className="size-4 animate-spin mr-1" /> : <Cable />}
                   Test Connection
                 </Button>
-                <Button disabled={isBackingUp} onClick={() => backupLive(liveDetails.name)}>
+                <Button variant="secondary" disabled={isBackingUp} onClick={() => backupLive(liveDetails.name)}>
                   {isBackingUp ? <Loader2 className="size-4 animate-spin mr-1" /> : <Archive />}
                   Backup Now
                 </Button>
@@ -2238,6 +2473,149 @@ export function DatabasesWorkspace() {
           </div>
         </DialogContent>
       </Dialog>
+      {/* CrossData (cross-db) SSO Configuration Modal */}
+      <Dialog open={ssoModalOpen} onOpenChange={setSsoModalOpen}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ShieldCheck className="size-5 text-cyan" />
+              CrossData SSO Configuration
+            </DialogTitle>
+            <DialogDescription>
+              Use your 1-click locally installed CrossData instance or connect an external CrossData server using a shared AES-256-GCM <span className="font-mono">SSO_SECRET</span>.
+            </DialogDescription>
+          </DialogHeader>
+          {ssoLoading ? (
+            <div className="flex items-center justify-center py-8 text-sm text-muted-foreground">
+              <Loader2 className="mr-2 size-4 animate-spin" />Loading SSO settings…
+            </div>
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveCrossDataSso(false);
+              }}
+              className="space-y-4"
+            >
+              <label className="block space-y-1.5 text-sm">
+                <span>External CrossData URL (optional)</span>
+                <input
+                  className={inputCls}
+                  placeholder="Leave blank to use local 1-click CrossData (e.g. https://db.yourdomain.com)"
+                  value={ssoForm.external_url}
+                  onChange={(e) => setSsoForm({ ...ssoForm, external_url: e.target.value })}
+                />
+                <p className="text-xs text-muted-foreground">
+                  When blank, CrossPanel launches SSO against your local CrossData installation on the configured port.
+                </p>
+              </label>
+
+              <div className="space-y-1.5 text-sm">
+                <div className="flex items-center justify-between">
+                  <span>Shared <code className="font-mono text-xs">SSO_SECRET</code> (≥ 16 chars)</span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => setSsoSecretVisible((v) => !v)}
+                    >
+                      {ssoSecretVisible ? <EyeOff className="size-3 mr-1" /> : <Eye className="size-3 mr-1" />}
+                      {ssoSecretVisible ? "Hide" : "Reveal"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => copyText("CrossData SSO_SECRET", ssoForm.sso_secret)}
+                    >
+                      <Copy className="size-3 mr-1" />Copy
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-2 text-xs"
+                      disabled={ssoSaving}
+                      onClick={() => handleSaveCrossDataSso(true)}
+                    >
+                      <RotateCw className="size-3 mr-1" />Rotate
+                    </Button>
+                  </div>
+                </div>
+                <input
+                  required
+                  type={ssoSecretVisible ? "text" : "password"}
+                  minLength={16}
+                  className={`${inputCls} font-mono text-xs`}
+                  value={ssoForm.sso_secret}
+                  onChange={(e) => setSsoForm({ ...ssoForm, sso_secret: e.target.value })}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Must match <code className="font-mono">SSO_SECRET</code> on your CrossData server (<code className="font-mono">AUTH_MODE=sso</code>). Local installs sync this automatically.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block space-y-1.5 text-sm">
+                  <span>Local Port</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    className={inputCls}
+                    value={ssoForm.port}
+                    onChange={(e) => setSsoForm({ ...ssoForm, port: e.target.value })}
+                  />
+                </label>
+                <label className="block space-y-1.5 text-sm">
+                  <span>Display Brand Name</span>
+                  <input
+                    className={inputCls}
+                    placeholder="CrossData"
+                    value={ssoForm.app_name}
+                    onChange={(e) => setSsoForm({ ...ssoForm, app_name: e.target.value })}
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1.5 text-sm">
+                <span>Extra Allowed Hosts (comma-separated, optional)</span>
+                <input
+                  className={`${inputCls} font-mono text-xs`}
+                  placeholder="db.example.com, *.example.com"
+                  value={ssoForm.allowed_hosts}
+                  onChange={(e) => setSsoForm({ ...ssoForm, allowed_hosts: e.target.value })}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Localhost, 127.0.0.1, and your server&apos;s LAN IP are included automatically.
+                </p>
+              </label>
+
+              <label className="block space-y-1.5 text-sm">
+                <span>Default Return URL (optional)</span>
+                <input
+                  className={inputCls}
+                  placeholder="Defaults to current CrossPanel Databases page"
+                  value={ssoForm.return_url}
+                  onChange={(e) => setSsoForm({ ...ssoForm, return_url: e.target.value })}
+                />
+              </label>
+
+              <div className="flex justify-end gap-2 border-t border-border pt-4">
+                <Button type="button" variant="outline" onClick={() => setSsoModalOpen(false)}>Cancel</Button>
+                <Button type="submit" disabled={ssoSaving}>
+                  {ssoSaving ? <Loader2 className="size-4 animate-spin mr-1" /> : <ShieldCheck className="size-4 mr-1" />}
+                  Save SSO Settings
+                </Button>
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
       <Dialog
         open={pkgTerminal !== undefined}
         onOpenChange={(open) => {

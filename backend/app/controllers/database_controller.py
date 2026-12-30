@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -87,6 +87,18 @@ DB_ENGINE_SPECS = [
 ]
 
 DB_TOOL_SPECS = {
+    "crossdata": {
+        "id": "crossdata",
+        "name": "CrossData (SSO)",
+        "engines": "PostgreSQL · MariaDB · MySQL · MongoDB · Redis",
+        "description": "Universal browser database studio (cross-db) with 1-click AES-256-GCM SSO, data grid editing, SQL/NoSQL runner, and backup/restore.",
+        "default_port": 4000,
+        "docker_container": "crosspanel_crossdata",
+        "docker_image": "crosspanel/crossdata:latest",
+        "docker_env": [],
+        "docker_internal_port": 4000,
+        "default_credentials": "1-Click Encrypted SSO from CrossPanel Databases (AUTH_MODE=sso)",
+    },
     "phpmyadmin": {
         "id": "phpmyadmin",
         "name": "phpMyAdmin",
@@ -420,6 +432,13 @@ async def _detect_tool(tool_id: str) -> Dict[str, Any]:
         elif os_type == "darwin" and os.path.isdir("/Applications/pgAdmin 4.app"):
             native_installed = True
         native_running = _read_tool_pid(tool_dir) is not None
+    elif tool_id == "crossdata":
+        from app.services.crossdata_service import CrossDataService
+        sso_cfg = CrossDataService.get_sso_config()
+        if sso_cfg.get("port"):
+            port = int(sso_cfg["port"])
+        native_installed = CrossDataService.is_native_installed()
+        native_running = CrossDataService.is_native_running(port, pid_running=_read_tool_pid(tool_dir) is not None)
     elif tool_id == "mongo-express":
         if os.path.isfile(os.path.join(tool_dir, "node_modules", "mongo-express", "app.js")):
             native_installed = True
@@ -444,13 +463,28 @@ async def _detect_tool(tool_id: str) -> Dict[str, Any]:
     running = native_running or docker_running
     active_mode = "docker" if (docker_installed and not native_installed) or docker_running else "native"
 
+    extra_fields: Dict[str, Any] = {}
+    tool_url = f"http://localhost:{port}"
+    if tool_id == "crossdata":
+        from app.services.crossdata_service import CrossDataService
+        pub_sso = CrossDataService.get_public_sso_config()
+        ext_url = str(pub_sso.get("external_url") or "").strip()
+        if ext_url:
+            tool_url = ext_url
+        extra_fields = {
+            "sso_supported": True,
+            "external_url": ext_url,
+            "sso_secret_masked": pub_sso.get("sso_secret_masked", ""),
+            "sso_ready": bool(running or ext_url),
+        }
+
     return {
         "id": tool_id,
         "name": spec["name"],
         "engines": spec["engines"],
         "description": spec["description"],
         "port": port,
-        "url": f"http://localhost:{port}",
+        "url": tool_url,
         "installed": installed,
         "running": running,
         "native_installed": native_installed,
@@ -461,6 +495,7 @@ async def _detect_tool(tool_id: str) -> Dict[str, Any]:
         "active_mode": active_mode,
         "default_credentials": spec["default_credentials"],
         "os_type": os_type,
+        **extra_fields,
     }
 
 
@@ -540,6 +575,10 @@ async def _start_native_tool(tool_id: str, port: int) -> Dict[str, Any]:
             f.write(str(proc.pid))
         await asyncio.sleep(0.8)
         return {"success": True, "url": f"http://localhost:{port}", "message": f"pgAdmin 4 started natively on port {port}."}
+
+    if tool_id == "crossdata":
+        from app.services.crossdata_service import CrossDataService
+        return await CrossDataService.start_native(port)
 
     if tool_id == "mongo-express":
         node_bin = PackageManagerService.find_binary(["node", "node.exe"])
@@ -1124,6 +1163,12 @@ async def install_database_tool(tool_id: str, req: ToolInstallRequest, _admin: U
     port = req.port or spec["default_port"]
     tool_dir = os.path.join(DB_TOOLS_DIR, tool_id)
 
+    if tool_id == "crossdata":
+        from app.services.crossdata_service import CrossDataService
+        if mode == "docker":
+            return await CrossDataService.install_docker(port=port)
+        return await CrossDataService.install_native(port=port)
+
     if mode == "docker":
         is_docker = await DockerService.is_docker_running()
         if not is_docker:
@@ -1224,6 +1269,61 @@ async def install_database_tool(tool_id: str, req: ToolInstallRequest, _admin: U
         return await _start_native_tool("mongo-express", port)
 
     return {"success": False, "message": "Unsupported tool"}
+
+
+class CrossDataSsoConfigRequest(BaseModel):
+    external_url: Optional[str] = None
+    sso_secret: Optional[str] = None
+    allowed_hosts: Optional[str] = None
+    app_name: Optional[str] = None
+    return_url: Optional[str] = None
+    port: Optional[int] = None
+    regenerate_secret: bool = False
+
+
+@router.get("/tools/crossdata/sso-config")
+async def get_crossdata_sso_config(_admin: User = Depends(require_admin)):
+    """Return CrossData SSO configuration (external URL, masked/copyable SSO_SECRET, allowed hosts, port)."""
+    from app.services.crossdata_service import CrossDataService
+    return CrossDataService.get_public_sso_config()
+
+
+@router.put("/tools/crossdata/sso-config")
+async def update_crossdata_sso_config(
+    req: CrossDataSsoConfigRequest,
+    _admin: User = Depends(require_admin),
+):
+    """Update CrossData SSO settings (local or remote URL + shared SSO_SECRET) and restart local instance if running."""
+    from app.services.crossdata_service import CrossDataService
+    try:
+        cfg = CrossDataService.save_sso_config(
+            external_url=req.external_url,
+            sso_secret=req.sso_secret,
+            allowed_hosts=req.allowed_hosts,
+            app_name=req.app_name,
+            return_url=req.return_url,
+            port=req.port,
+            regenerate_secret=req.regenerate_secret,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    restarted = False
+    info = await _detect_tool("crossdata")
+    if not cfg.get("external_url"):
+        if info.get("native_running"):
+            await CrossDataService.start_native(int(cfg.get("port") or 4000), cfg=cfg)
+            restarted = True
+        elif info.get("docker_running"):
+            await CrossDataService.start_docker(int(cfg.get("port") or 4000), cfg=cfg)
+            restarted = True
+
+    return {
+        "success": True,
+        "restarted": restarted,
+        "config": CrossDataService.get_public_sso_config(),
+        "message": "CrossData SSO configuration saved" + (" and local CrossData restarted." if restarted else "."),
+    }
 
 
 @router.post("/tools/{tool_id}/uninstall")
@@ -2695,6 +2795,8 @@ class AutoLoginRequest(BaseModel):
     port: Optional[int] = None
     username: Optional[str] = None
     password: Optional[str] = None
+    tool: Optional[str] = None
+    return_url: Optional[str] = None
 
 
 def _extract_website_db_creds(root: str) -> Dict[str, Any]:
@@ -2852,12 +2954,22 @@ async def _sub_auto_login_request(db: AsyncSession, user: User, req: AutoLoginRe
     row = (await db.execute(select(ManagedDatabase).where(ManagedDatabase.name == name))).scalar_one()
     if is_admin_db_user(row.user) or ("sqlite" not in row.engine.lower() and not row.db_password):
         raise HTTPException(status_code=403, detail="This database has no login of its own. Ask your administrator to add one.")
-    return AutoLoginRequest(database=name, engine=row.engine, host=row.host or "127.0.0.1", port=row.port or None, username=row.user, password=row.db_password)
+    return AutoLoginRequest(
+        database=name,
+        engine=row.engine,
+        host=row.host or "127.0.0.1",
+        port=row.port or None,
+        username=row.user,
+        password=row.db_password,
+        tool=req.tool,
+        return_url=req.return_url,
+    )
 
 
 @router.post("/auto-login")
 async def auto_login_database_panel(
     req: AutoLoginRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -2940,27 +3052,117 @@ async def auto_login_database_panel(
         if u_row and u_row.db_password:
             resolved_password = str(u_row.db_password)
 
-    resolved_port = req.port or site_creds.get("port") or (db_row.port if db_row and db_row.port else None) or (5432 if "postgres" in engine_raw else 3306)
+    resolved_port = (
+        req.port
+        or site_creds.get("port")
+        or (db_row.port if db_row and db_row.port else None)
+        or (
+            5432 if "postgres" in engine_raw
+            else (27017 if "mongo" in engine_raw else (6379 if "redis" in engine_raw else 3306))
+        )
+    )
 
-    if "mongo" in engine_raw:
-        preferred = ["mongo-express"]
-    elif "postgres" in engine_raw:
-        preferred = ["adminer", "pgadmin"]
+    requested_tool = (req.tool or "").strip().lower()
+    if requested_tool and requested_tool in DB_TOOL_SPECS:
+        preferred = [requested_tool]
     elif "sqlite" in engine_raw:
         preferred = ["adminer"]
+    elif "redis" in engine_raw:
+        preferred = ["crossdata"]
+    elif "mongo" in engine_raw:
+        preferred = ["crossdata", "mongo-express"]
+    elif "postgres" in engine_raw:
+        preferred = ["crossdata", "adminer", "pgadmin"]
     else:
-        preferred = ["phpmyadmin", "adminer"]
+        preferred = ["crossdata", "phpmyadmin", "adminer"]
 
     chosen_id = preferred[0]
     chosen_info = None
     for tid in preferred:
         info = await _detect_tool(tid)
-        if info["running"] or info["installed"]:
+        is_ready = bool(info.get("running") or info.get("installed") or info.get("external_url"))
+        if requested_tool:
+            chosen_id = tid
+            chosen_info = info
+            break
+        # Auto-select CrossData only when it is actively running or configured externally (don't block phpMyAdmin if CrossData isn't installed yet)
+        if tid == "crossdata":
+            if info.get("running") or info.get("external_url"):
+                chosen_id = tid
+                chosen_info = info
+                break
+            continue
+        if is_ready:
             chosen_id = tid
             chosen_info = info
             break
     if not chosen_info:
+        chosen_id = preferred[-1] if not requested_tool else preferred[0]
         chosen_info = await _detect_tool(chosen_id)
+
+    if chosen_id == "crossdata":
+        from app.services.crossdata_service import CrossDataService
+
+        if "sqlite" in engine_raw:
+            raise HTTPException(
+                status_code=400,
+                detail="CrossData SSO disables SQLite for security. Use Adminer or SQL Console for SQLite databases.",
+            )
+
+        sso_cfg = CrossDataService.get_sso_config()
+        ext_url = str(sso_cfg.get("external_url") or "").strip().rstrip("/")
+        port = int(chosen_info.get("port") or sso_cfg.get("port") or 4000)
+
+        if not ext_url:
+            if not chosen_info["running"]:
+                if chosen_info["native_installed"]:
+                    start_res = await CrossDataService.start_native(port, cfg=sso_cfg)
+                    if not start_res.get("success"):
+                        raise HTTPException(status_code=400, detail=start_res.get("message") or "Failed to start CrossData.")
+                    chosen_info = await _detect_tool("crossdata")
+                elif chosen_info["docker_installed"]:
+                    d_res = await DockerService.start_container(DB_TOOL_SPECS["crossdata"]["docker_container"])
+                    if not d_res.get("success"):
+                        raise HTTPException(status_code=400, detail=d_res.get("message") or "Failed to start CrossData container.")
+                    chosen_info = await _detect_tool("crossdata")
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="CrossData (SSO) is not installed yet. Click Install on CrossData in Web Administration Consoles (or configure an external CrossData URL).",
+                    )
+            req_host = (request.url.hostname or "localhost").strip()
+            req_scheme = request.url.scheme or "http"
+            base_url = f"{req_scheme}://{req_host}:{port}"
+        else:
+            base_url = ext_url
+
+        target_is_docker = bool((not ext_url) and chosen_info.get("active_mode") == "docker")
+        return_url = (req.return_url or sso_cfg.get("return_url") or "").strip()
+        try:
+            _, sso_token = CrossDataService.build_sso_launch_payload(
+                engine=engine_raw,
+                database=db_name,
+                host=host,
+                port=int(resolved_port),
+                username=username,
+                password=resolved_password,
+                return_url=return_url,
+                target_is_docker=target_is_docker,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        return {
+            "success": True,
+            "tool": DB_TOOL_SPECS["crossdata"]["name"],
+            "tool_id": "crossdata",
+            "launch_method": "post",
+            "url": f"{base_url}/api/sso/launch",
+            "sso_token": sso_token,
+            "database": db_name,
+            "username": username,
+            "message": f"CrossData SSO launch ready for {db_name or engine_raw}",
+        }
 
     port = DB_TOOL_SPECS[chosen_id]["default_port"]
     needs_restart = False

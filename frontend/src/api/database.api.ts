@@ -72,6 +72,21 @@ export interface DatabaseAdminTool {
   active_mode: "native" | "docker";
   default_credentials: string;
   os_type: string;
+  sso_supported?: boolean;
+  external_url?: string;
+  sso_secret_masked?: string;
+  sso_ready?: boolean;
+}
+
+export interface CrossDataSsoConfig {
+  external_url: string;
+  has_sso_secret: boolean;
+  sso_secret_masked: string;
+  sso_secret: string;
+  allowed_hosts: string;
+  app_name: string;
+  return_url: string;
+  port: number;
 }
 
 export interface EngineActionResponse {
@@ -105,7 +120,24 @@ export const databaseApi = {
   getTools: () => apiClient.get<DatabaseAdminTool[]>("/database/tools"),
 
   installTool: (toolId: string, mode: "native" | "docker", port?: number) =>
-    apiClient.post<EngineActionResponse>(`/database/tools/${toolId}/install`, { mode, port }, { timeoutMs: 300000 }),
+    apiClient.post<EngineActionResponse>(`/database/tools/${toolId}/install`, { mode, port }, { timeoutMs: 600000 }),
+
+  getCrossDataSsoConfig: () =>
+    apiClient.get<CrossDataSsoConfig>("/database/tools/crossdata/sso-config"),
+
+  updateCrossDataSsoConfig: (payload: {
+    external_url?: string;
+    sso_secret?: string;
+    allowed_hosts?: string;
+    app_name?: string;
+    return_url?: string;
+    port?: number;
+    regenerate_secret?: boolean;
+  }) =>
+    apiClient.put<{ success: boolean; restarted: boolean; config: CrossDataSsoConfig; message: string }>(
+      "/database/tools/crossdata/sso-config",
+      payload
+    ),
 
   uninstallTool: (toolId: string, mode: "native" | "docker") =>
     apiClient.post<EngineActionResponse>(`/database/tools/${toolId}/uninstall`, { mode }, { timeoutMs: 120000 }),
@@ -289,12 +321,16 @@ export const databaseApi = {
     port?: number;
     username?: string;
     password?: string;
+    tool?: string;
+    return_url?: string;
   }) =>
     apiClient.post<{
       success: boolean;
       tool: string;
       tool_id: string;
+      launch_method?: "get" | "post";
       url: string;
+      sso_token?: string;
       database: string;
       username: string;
       message: string;
