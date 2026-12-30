@@ -323,6 +323,7 @@ class CrossDataService:
         port: int,
         username: str,
         password: str,
+        auth_source: str = "",
         return_url: str = "",
         read_only: bool = False,
         target_is_docker: bool = False,
@@ -341,6 +342,13 @@ class CrossDataService:
         display_engine = (engine or db_type).strip()
         conn_name = f"{database} ({display_engine})" if database else f"{display_engine} ({effective_host})"
 
+        effective_username = (username or "").strip()
+        effective_password = password or ""
+
+        # MongoDB & Redis without a password should connect unauthenticated instead of sending empty-password AUTH
+        if db_type in ("mongodb", "redis") and not effective_password:
+            effective_username = ""
+
         payload: Dict[str, Any] = {
             "jti": secrets.token_hex(16),
             "exp": int(time.time() * 1000) + 120_000,  # 2-minute one-time launch token (< 5m max)
@@ -348,12 +356,17 @@ class CrossDataService:
             "type": db_type,
             "host": effective_host,
             "port": effective_port,
-            "username": username or "",
-            "password": password or "",
+            "username": effective_username,
+            "password": effective_password,
             "database": database or "",
             "ssl": False,
             "readOnly": bool(read_only),
         }
+        if db_type == "mongodb" and effective_username:
+            resolved_auth_source = (auth_source or "").strip()
+            if not resolved_auth_source:
+                resolved_auth_source = database if (database and effective_username.lower() != "admin") else "admin"
+            payload["authSource"] = resolved_auth_source
         if return_url:
             payload["returnUrl"] = return_url[:500]
         token = cls.seal_sso_token(payload)

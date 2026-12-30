@@ -2339,10 +2339,16 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
     elif "mongo" in low:
         d_mo = await DockerService.get_service_container_info("mongodb")
         mongosh = PackageManagerService.find_binary(["mongosh", "mongo", "mongosh.exe", "mongo.exe"])
+        target_auth_db = req.database_name if (req.database_name and req.username.lower() != "admin") else "admin"
+        target_role = (
+            f"{{role:'readWrite', db:'{target_auth_db}'}}"
+            if target_auth_db != "admin"
+            else "{role:'root', db:'admin'}"
+        )
         js = (
-            f"const adb = db.getSiblingDB('admin');"
+            f"const adb = db.getSiblingDB('{target_auth_db}');"
             f"try {{ adb.changeUserPassword('{req.username}', '{safe_pw}'); }} "
-            f"catch (e) {{ adb.createUser({{user:'{req.username}', pwd:'{safe_pw}', roles:[{{role:'root', db:'admin'}}]}}); }}"
+            f"catch (e) {{ adb.createUser({{user:'{req.username}', pwd:'{safe_pw}', roles:[{target_role}]}}); }}"
         )
         if d_mo.get("is_active"):
             res = await DockerService.run_cmd(["docker", "exec", d_mo["container_name"], "mongosh", "--quiet", "--eval", js], timeout=12.0)
@@ -2352,7 +2358,8 @@ async def update_user_password(req: UpdateUserPasswordRequest, _admin: User = De
             raise HTTPException(status_code=400, detail="MongoDB server is not reachable.")
         if not res.get("success"):
             raise HTTPException(status_code=400, detail=res.get("stderr") or "Failed to update MongoDB password")
-        _save_db_admin_cred("mongodb", req.username or "admin", req.new_password)
+        if target_auth_db == "admin":
+            _save_db_admin_cred("mongodb", req.username or "admin", req.new_password)
     elif "sqlite" in low:
         pass
     else:
@@ -3026,19 +3033,35 @@ async def auto_login_database_panel(
 
     # For staff/admin users (never sub-accounts), fall back to saved host engine admin credentials
     # (from Login / SQL Console, Save Admin Credentials, or Create DB) when password is not otherwise set.
+    resolved_auth_source = ""
+    if db_row and db_row.connection_string and "mongo" in engine_raw:
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(str(db_row.connection_string)).query)
+            if qs.get("authSource"):
+                resolved_auth_source = str(qs["authSource"][0]).strip()
+        except Exception:
+            pass
+
     if not resolved_password and not _is_sub_account_user(current_user):
-        cred_key = "postgresql" if "postgres" in engine_raw else ("mariadb" if ("maria" in engine_raw or "mysql" in engine_raw) else "")
+        cred_key = (
+            "postgresql" if "postgres" in engine_raw
+            else ("mariadb" if ("maria" in engine_raw or "mysql" in engine_raw)
+            else ("mongodb" if "mongo" in engine_raw
+            else ("redis" if "redis" in engine_raw else "")))
+        )
         if cred_key:
             saved_entry = _load_db_admin_creds().get(cred_key) or {}
             saved_user = str(saved_entry.get("username") or "").strip()
             saved_pw = str(saved_entry.get("password") or "")
             if saved_pw and (
-                username.lower() in ("root", "postgres", "")
+                username.lower() in ("root", "postgres", "admin", "default", "")
                 or (saved_user and username.lower() == saved_user.lower())
             ):
-                if saved_user and username.lower() in ("root", "postgres", ""):
+                if saved_user and username.lower() in ("root", "postgres", "admin", "default", ""):
                     username = saved_user
                 resolved_password = saved_pw
+                if cred_key == "mongodb":
+                    resolved_auth_source = "admin"
 
     # Also check any ManagedDatabase row matching this exact username (for non-root users)
     if not resolved_password and not _is_sub_account_user(current_user) and username and username.lower() not in ("root", "postgres"):
@@ -3146,6 +3169,7 @@ async def auto_login_database_panel(
                 port=int(resolved_port),
                 username=username,
                 password=resolved_password,
+                auth_source=resolved_auth_source,
                 return_url=return_url,
                 target_is_docker=target_is_docker,
             )
