@@ -2221,7 +2221,11 @@ class PackageManagerService:
             brew_pkg = spec.get("brew_pkg", "")
             uninstall_pkg = pkg_override or brew_pkg
             is_cask = spec.get("brew_cask", False) and not pkg_override
-            tap = f"brew tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
+            tap = (
+                f"brew tap {spec['brew_tap']} && (brew trust --tap {spec['brew_tap']} 2>/dev/null || true) && "
+                if spec.get("brew_tap")
+                else ""
+            )
             if is_cask:
                 install_cmd = f"{tap}brew install --cask {brew_pkg}" if brew_pkg else ""
                 uninstall_cmd = f"brew uninstall --cask {uninstall_pkg}" if uninstall_pkg else ""
@@ -3789,8 +3793,16 @@ class PackageManagerService:
                 "HOMEBREW_CURL_RETRIES=3"
             )
             brew_exec = f'{brew_env_prefix} "{brew_bin}"'
-            tap_display = f"brew tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
-            tap_inner = f"{brew_exec} tap {spec['brew_tap']} && " if spec.get("brew_tap") else ""
+            tap_display = (
+                f"brew tap {spec['brew_tap']} && brew trust --tap {spec['brew_tap']} && "
+                if spec.get("brew_tap")
+                else ""
+            )
+            tap_inner = (
+                f"{brew_exec} tap {spec['brew_tap']} && ({brew_exec} trust --tap {spec['brew_tap']} 2>/dev/null || true) && "
+                if spec.get("brew_tap")
+                else ""
+            )
             if spec.get("brew_cask"):
                 versioned_display = f"{tap_display}brew install --cask {target_formula}"
                 inner_cmd = f"{tap_inner}{brew_exec} install --cask {target_formula}"
