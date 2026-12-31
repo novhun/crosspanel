@@ -11,7 +11,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  HardDrive,
+  Globe,
   KeyRound,
   Link2,
   Loader2,
@@ -21,11 +21,13 @@ import {
   RotateCw,
   Settings2,
   ShieldCheck,
+  Sparkles,
   Square,
   SquareTerminal,
   Terminal,
   Trash2,
   UserPlus,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -885,6 +887,9 @@ export function DatabasesWorkspace() {
   const liveEngineNames = Array.from(new Set(liveDbs.map((d) => d.engine))).sort();
   const runningEngineCount = engines.filter((e) => e.installed && e.auto).length;
   const installedEngineCount = engines.filter((e) => e.installed).length;
+  const crossdataTool = tools.find((t) => t.id === "crossdata");
+  const crossdataReady = Boolean(crossdataTool?.sso_ready || crossdataTool?.running || crossdataTool?.external_url);
+  const runningToolsCount = tools.filter((t) => t.running || t.external_url).length;
 
   return (
     <>
@@ -959,7 +964,11 @@ export function DatabasesWorkspace() {
             icon: Database,
             tone: "text-cyan",
             badgeBg: "border-cyan/30 bg-cyan/10",
-            detail: isTestMode ? "Preview records" : isSubAccountUser ? "Allocated quota usage" : "Active host & container DBs",
+            detail: isTestMode
+              ? "Preview records"
+              : isSubAccountUser
+              ? "Allocated quota usage"
+              : `${totalStorageMb} MB total footprint`,
           },
           {
             label: "Database Engines",
@@ -970,12 +979,25 @@ export function DatabasesWorkspace() {
             detail: `${runningEngineCount} running · SQL & NoSQL`,
           },
           {
-            label: "Storage Footprint",
-            value: `${totalStorageMb} MB`,
-            icon: HardDrive,
-            tone: "text-warning",
-            badgeBg: "border-warning/30 bg-warning/10",
-            detail: isTestMode ? "Sample allocation" : "Combined database size",
+            label: "CrossData SSO",
+            value: crossdataTool?.external_url
+              ? "External"
+              : crossdataTool?.running
+              ? `:${crossdataTool.port}`
+              : crossdataTool?.installed
+              ? "Stopped"
+              : "1-Click",
+            icon: ShieldCheck,
+            tone: crossdataReady ? "text-cyan" : "text-warning",
+            badgeBg: crossdataReady ? "border-cyan/30 bg-cyan/10" : "border-warning/30 bg-warning/10",
+            detail: crossdataTool?.external_url
+              ? "Remote AES-256 SSO active"
+              : crossdataTool?.running
+              ? "Local SSO Studio running"
+              : crossdataTool?.installed
+              ? "Installed · click Start"
+              : "Install or link SSO Studio",
+            onClick: !isSubAccountUser ? () => setTab("consoles") : undefined,
           },
           {
             label: "Backup Snapshots",
@@ -983,10 +1005,17 @@ export function DatabasesWorkspace() {
             icon: Archive,
             tone: "text-primary",
             badgeBg: "border-primary/30 bg-primary/10",
-            detail: isTestMode ? "Preview archives" : "Restorable SQL dumps",
+            detail: isTestMode ? "Preview archives" : `${totalStorageMb} MB · Restorable dumps`,
+            onClick: !isSubAccountUser ? () => setTab("backups") : undefined,
           },
         ].map((stat) => (
-          <div key={stat.label} className="flex items-start gap-3.5 rounded-2xl border border-border bg-card/80 p-4 backdrop-blur-sm">
+          <div
+            key={stat.label}
+            onClick={stat.onClick}
+            className={`flex items-start gap-3.5 rounded-2xl border border-border bg-card/85 p-4 backdrop-blur-sm transition-colors ${
+              stat.onClick ? "cursor-pointer hover:border-cyan/40 hover:bg-card" : ""
+            }`}
+          >
             <div className={`grid size-10 shrink-0 place-items-center rounded-xl border ${stat.badgeBg} ${stat.tone}`}>
               <stat.icon className="size-5" />
             </div>
@@ -1002,365 +1031,149 @@ export function DatabasesWorkspace() {
         <TabsList className="mb-6 h-auto w-full justify-start gap-1 rounded-none border-b border-border bg-transparent p-0 pb-2">
           <TabsTrigger value="configuration" className="gap-2">
             <Database className="size-4" />{isSubAccountUser ? "My Databases" : "Databases"}
+            {!isTestMode && (
+              <span className="rounded-full bg-secondary px-1.5 py-0.2 text-[10px] font-mono text-muted-foreground">
+                {totalDbCount}
+              </span>
+            )}
           </TabsTrigger>
           {!isSubAccountUser && (
             <>
+              <TabsTrigger value="consoles" className="gap-2">
+                <Globe className="size-4" />Web Consoles
+                {runningToolsCount > 0 && (
+                  <span className="rounded-full bg-success/15 px-1.5 py-0.2 text-[10px] font-mono text-success">
+                    {runningToolsCount}
+                  </span>
+                )}
+              </TabsTrigger>
               <TabsTrigger value="installation" className="gap-2">
                 <Download className="size-4" />Installation
               </TabsTrigger>
               <TabsTrigger value="backups" className="gap-2">
                 <Archive className="size-4" />Backups
+                {!isTestMode && snapshots.length > 0 && (
+                  <span className="rounded-full bg-secondary px-1.5 py-0.2 text-[10px] font-mono text-muted-foreground">
+                    {snapshots.length}
+                  </span>
+                )}
               </TabsTrigger>
             </>
           )}
         </TabsList>
-        <TabsContent value="configuration">
-          {!isSubAccountUser && (
-            <>
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="font-display text-base font-semibold text-foreground">Database Engines</h2>
-              <p className="text-xs text-muted-foreground">Installed SQL, NoSQL, and in-memory database servers across Native OS and Docker.</p>
-            </div>
-            <Button size="sm" variant="outline" onClick={() => setTab("installation")}>
-              <Plus />Install Engine
-            </Button>
-          </div>
-          <div className="mb-8 grid gap-4 xl:grid-cols-3">
-            {engines.map((engine) => {
-              const meta = liveMeta[engine.name.toLowerCase()];
-              const mode = meta?.active_mode || "native";
-              const isRunning = engine.installed && engine.auto;
-              const isEmbedded = meta?.canonical_name === "sqlite";
-
-              return (
-                <article key={engine.name} aria-label={`${engine.name} engine`} className="min-w-0 rounded-xl border border-border bg-card/90 p-4 transition-colors hover:border-cyan/40">
-                  <div className="flex items-start gap-3">
-                    <div className="grid size-10 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/40">
-                      <SkillIcon name={engineSkillKey(engine.name)} size={24} />
+        <TabsContent value="configuration" className="space-y-8">
+          {/* Featured CrossData (SSO) Studio Quick Strip */}
+          {!isSubAccountUser && crossdataTool && (() => {
+            const cdMode = toolModes["crossdata"] || crossdataTool.active_mode || "native";
+            const cdModeInstalled = cdMode === "docker" ? crossdataTool.docker_installed : crossdataTool.native_installed;
+            const cdModeRunning = cdMode === "docker" ? crossdataTool.docker_running : crossdataTool.native_running;
+            return (
+              <div className="relative overflow-hidden rounded-2xl border border-cyan/30 bg-gradient-to-r from-cyan/10 via-card/95 to-primary/10 p-4 shadow-sm sm:px-5">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex min-w-0 items-start gap-3.5">
+                    <div className="grid size-11 shrink-0 place-items-center rounded-xl border border-cyan/30 bg-cyan/15 text-cyan">
+                      <ShieldCheck className="size-5" />
                     </div>
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-semibold text-foreground">{engine.name}</h3>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                        {engine.version && <span className="font-mono text-xs text-muted-foreground">v{engine.version.split("-")[0]}</span>}
-                        <Pill tone={mode === "docker" ? "primary" : "success"}>
-                          {mode === "docker" ? "Docker" : "Native"}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="font-display text-sm font-semibold text-foreground">CrossData Studio · 1-Click SSO</h2>
+                        <Pill tone={crossdataReady ? "success" : crossdataTool.installed ? "warning" : "muted"}>
+                          {crossdataTool.external_url
+                            ? "External SSO Connected"
+                            : crossdataTool.running
+                            ? `Running · :${crossdataTool.port}`
+                            : crossdataTool.installed
+                            ? "Stopped"
+                            : "Not Installed"}
+                        </Pill>
+                        <Pill tone="primary">
+                          <Sparkles className="mr-1 inline size-3" />AES-256-GCM
                         </Pill>
                       </div>
-                    </div>
-                    <Pill tone={isRunning ? "success" : "muted"}>
-                      {engine.installed ? (isRunning ? "Running" : "Stopped") : "Not Installed"}
-                    </Pill>
-                  </div>
-                  <p className="my-4 break-all rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
-                    {engine.installed
-                      ? (Number(engine.port) > 0
-                          ? `${meta?.host || engine.bind}:${engine.port} · bind ${engine.bind}`
-                          : "Embedded local engine · file-backed")
-                      : "Not installed on host or Docker"}
-                  </p>
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-                    <span className="text-xs text-muted-foreground">
-                      {engine.installed ? (isRunning ? "Listening" : "Stopped") : "Available"}
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {isLive && engine.installed && !isEmbedded && (
-                        <>
-                          <Button
-                            size="sm"
-                            variant={isRunning ? "outline" : "default"}
-                            className="h-8 px-2 text-xs"
-                            disabled={busyEngine === `${engine.name}:start` || busyEngine === `${engine.name}:stop`}
-                            onClick={() => controlEngine(engine.name, isRunning ? "stop" : "start", mode)}
-                          >
-                            {isRunning ? <Square className="size-3.5 mr-1" /> : <Play className="size-3.5 mr-1" />}
-                            {isRunning ? "Stop" : "Start"}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            className="h-8 px-2 text-xs"
-                            disabled={busyEngine === `${engine.name}:uninstall`}
-                            onClick={() => uninstallEngine(engine.name, mode)}
-                            title={`Uninstall ${engine.name} (${mode})`}
-                          >
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </>
-                      )}
-                      {isLive && engine.installed && !isEmbedded && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-8 px-2 text-xs"
-                          onClick={() => {
-                            const adminUser =
-                              engine.name === "PostgreSQL"
-                                ? "postgres"
-                                : engine.name === "Redis"
-                                  ? "default"
-                                  : engine.name === "MongoDB"
-                                    ? "admin"
-                                    : "root";
-                            setChangePwTarget({ engine: engine.name, username: adminUser });
-                            setChangePwForm({ newPassword: "" });
-                          }}
-                          title={`Change ${engine.name} admin password`}
-                        >
-                          <KeyRound className="size-3.5 mr-1" />Admin PW
-                        </Button>
-                      )}
-                      {isLive && engine.installed && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-8 px-2 text-xs"
-                          onClick={() => {
-                            setLoginForm({
-                              engine: engine.name,
-                              host: engine.bind || "127.0.0.1",
-                              port: engine.port || "3306",
-                              username: engine.name === "PostgreSQL" ? "postgres" : engine.name === "SQLite" ? "local" : "root",
-                              password: "",
-                              database: "",
-                            });
-                            setLoginModalOpen(true);
-                          }}
-                          title="Login & manage databases/users"
-                        >
-                          <KeyRound className="size-3.5 mr-1" />Login
-                        </Button>
-                      )}
-                      {engine.installed && Number(engine.port) > 0 && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="h-8 px-2 text-xs"
-                          disabled={isTesting}
-                          onClick={() => handleTestConnection(engine)}
-                          title="Test TCP connection"
-                        >
-                          <Cable className="size-3.5 mr-1" />Ping
-                        </Button>
-                      )}
-                      <Button size="sm" variant="outline" onClick={() => engine.installed ? configure(engine) : setTab("installation")}>
-                        {engine.installed ? <Settings2 /> : <Download />}
-                        {engine.installed ? "Configure" : "Install"}
-                      </Button>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Zero-password single sign-on for PostgreSQL, MariaDB, MySQL, MongoDB &amp; Redis.
+                        {crossdataTool.external_url && (
+                          <span className="ml-1.5 font-mono text-cyan">{crossdataTool.external_url}</span>
+                        )}
+                      </p>
                     </div>
                   </div>
-                </article>
-              );
-            })}
-          </div>
-
-          {tools.length > 0 && (
-            <div className="mb-8">
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-base font-semibold text-foreground">Web Administration Consoles</h2>
-                  <p className="text-xs text-muted-foreground">One-click browser interfaces for CrossData (SSO), phpMyAdmin, pgAdmin 4, Adminer, and Mongo Express.</p>
-                </div>
-              </div>
-              <div className="grid gap-4 md:grid-cols-2">
-                {tools.map((tool) => {
-                  const selectedMode = toolModes[tool.id] || tool.active_mode || "native";
-                  const modeInstalled = selectedMode === "docker" ? tool.docker_installed : tool.native_installed;
-                  const modeRunning = selectedMode === "docker" ? tool.docker_running : tool.native_running;
-                  const isCrossData = tool.id === "crossdata";
-                  return (
-                    <article
-                      key={tool.id}
-                      className={`min-w-0 rounded-xl border bg-card/90 p-4 transition-colors hover:border-cyan/40 ${
-                        isCrossData ? "border-cyan/30" : "border-border"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="text-sm font-semibold">{tool.name}</h3>
-                            {isCrossData && (
-                              <Pill tone={tool.sso_ready || tool.running || tool.external_url ? "primary" : "muted"}>
-                                <ShieldCheck className="mr-1 inline size-3" />
-                                {tool.external_url ? "External SSO" : "AES-256 SSO"}
-                              </Pill>
-                            )}
-                          </div>
-                          <p className="text-xs text-muted-foreground">
-                            {tool.engines} · {tool.external_url ? (
-                              <span className="font-mono text-cyan">{tool.external_url}</span>
-                            ) : (
-                              <>Port <span className="font-mono">{tool.port}</span></>
-                            )}
-                          </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!cdModeInstalled && !crossdataTool.external_url ? (
+                      <>
+                        <div className="inline-flex rounded-lg border border-border bg-background/70 p-0.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => setToolModes((m) => ({ ...m, crossdata: "native" }))}
+                            className={`rounded-md px-2.5 py-1 font-medium transition ${cdMode === "native" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                          >
+                            Native
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setToolModes((m) => ({ ...m, crossdata: "docker" }))}
+                            className={`rounded-md px-2.5 py-1 font-medium transition ${cdMode === "docker" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+                          >
+                            Docker
+                          </button>
                         </div>
-                        <Pill tone={tool.running || tool.external_url ? "success" : "muted"}>
-                          {tool.external_url ? "Connected" : tool.running ? "Running" : tool.installed ? "Stopped" : "Not Installed"}
-                        </Pill>
-                      </div>
-                      <p className="mt-2 text-xs text-muted-foreground">{tool.description}</p>
-                      <p className="mt-1 text-[11px] font-mono text-muted-foreground">{tool.default_credentials}</p>
-
-                      <div className="mt-3 grid grid-cols-2 gap-1 rounded-lg border border-border p-0.5 bg-background/50 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => setToolModes((m) => ({ ...m, [tool.id]: "native" }))}
-                          className={`flex items-center justify-center gap-1 rounded-md py-1 font-medium ${selectedMode === "native" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
+                        <Button
+                          size="sm"
+                          disabled={busyTool === "crossdata:install"}
+                          onClick={() => handleToolInstall(crossdataTool)}
                         >
-                          <Cpu className="size-3" /> Native {tool.native_installed ? "✓" : ""}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setToolModes((m) => ({ ...m, [tool.id]: "docker" }))}
-                          className={`flex items-center justify-center gap-1 rounded-md py-1 font-medium ${selectedMode === "docker" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
-                        >
-                          <Box className="size-3" /> Docker {tool.docker_installed ? "✓" : ""}
-                        </button>
-                      </div>
-
-                      <div className="mt-3 flex flex-wrap gap-2 border-t border-border pt-3">
-                        {!modeInstalled ? (
+                          {busyTool === "crossdata:install" ? (
+                            <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                          ) : (
+                            <Download className="mr-1.5 size-3.5" />
+                          )}
+                          Install CrossData ({cdMode === "docker" ? "Docker" : "Native"})
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        {!crossdataTool.external_url && (
                           <Button
                             size="sm"
-                            disabled={busyTool === `${tool.id}:install`}
-                            onClick={() => handleToolInstall(tool)}
+                            variant={cdModeRunning ? "outline" : "default"}
+                            disabled={busyTool === "crossdata:start" || busyTool === "crossdata:stop"}
+                            onClick={() => handleToolControl(crossdataTool, cdModeRunning ? "stop" : "start")}
                           >
-                            {busyTool === `${tool.id}:install` ? <Loader2 className="size-3.5 animate-spin mr-1" /> : <Download className="size-3.5 mr-1" />}
-                            Install ({selectedMode === "docker" ? "Docker" : "Native"})
+                            {cdModeRunning ? <Square className="mr-1.5 size-3.5" /> : <Play className="mr-1.5 size-3.5" />}
+                            {cdModeRunning ? "Stop" : "Start"}
                           </Button>
-                        ) : (
-                          <>
-                            <Button
-                              size="sm"
-                              variant={modeRunning ? "outline" : "default"}
-                              disabled={busyTool === `${tool.id}:start` || busyTool === `${tool.id}:stop`}
-                              onClick={() => handleToolControl(tool, modeRunning ? "stop" : "start")}
-                            >
-                              {modeRunning ? <Square className="size-3.5 mr-1" /> : <Play className="size-3.5 mr-1" />}
-                              {modeRunning ? "Stop" : "Start"}
-                            </Button>
-                            {tool.running && (
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                onClick={async () => {
-                                  if (isCrossData) {
-                                    const firstSsoDb = liveDbs.find((d) => !d.engine.toLowerCase().includes("sqlite"));
-                                    if (firstSsoDb) {
-                                      await launchDatabaseWebAdmin(firstSsoDb, "crossdata");
-                                      return;
-                                    }
-                                    window.open(tool.url, "_blank");
-                                    return;
-                                  }
-                                  if (tool.id === "phpmyadmin" && !isSubAccountUser) {
-                                    const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
-                                    try {
-                                      const res = await databaseApi.autoLogin({ engine: "MariaDB", tool: "phpmyadmin" });
-                                      openAutoLoginResult(res, popup);
-                                      return;
-                                    } catch {
-                                      if (popup) popup.location.href = tool.url;
-                                      else window.open(tool.url, "_blank");
-                                      return;
-                                    }
-                                  }
-                                  window.open(tool.url, "_blank");
-                                }}
-                              >
-                                <ExternalLink className="size-3.5 mr-1" />{isCrossData ? "Open SSO UI" : "Open UI"}
-                              </Button>
-                            )}
-                            <Button
-                              size="sm"
-                              variant="destructive"
-                              disabled={busyTool === `${tool.id}:uninstall`}
-                              onClick={() => handleToolUninstall(tool)}
-                            >
-                              <Trash2 className="size-3.5 mr-1" />Uninstall
-                            </Button>
-                          </>
                         )}
-                        {isCrossData && !isSubAccountUser && (
+                        {crossdataReady && (
                           <Button
                             size="sm"
-                            variant="outline"
-                            onClick={openCrossDataSsoModal}
-                            title="Configure local or remote CrossData SSO URL & shared secret"
+                            variant="default"
+                            onClick={async () => {
+                              const firstSsoDb = liveDbs.find((d) => !d.engine.toLowerCase().includes("sqlite"));
+                              if (firstSsoDb) {
+                                await launchDatabaseWebAdmin(firstSsoDb, "crossdata");
+                              } else {
+                                window.open(crossdataTool.url, "_blank");
+                              }
+                            }}
                           >
-                            <Settings2 className="size-3.5 mr-1" />SSO Settings
+                            <ExternalLink className="mr-1.5 size-3.5" />Open Studio
                           </Button>
                         )}
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {isLive && (
-            <div className="mb-8 rounded-xl border border-border bg-card/90 p-4">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <h3 className="font-display text-sm font-semibold text-foreground">Database Users &amp; Roles</h3>
-                  <Pill tone="muted">{dbUsers.length}</Pill>
+                      </>
+                    )}
+                    <Button size="sm" variant="outline" onClick={openCrossDataSsoModal}>
+                      <Settings2 className="mr-1.5 size-3.5" />SSO Settings
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setTab("consoles")}>
+                      All Consoles
+                    </Button>
+                  </div>
                 </div>
-                <Button size="sm" variant="outline" onClick={() => setCreateUserOpen(true)}>
-                  <UserPlus className="size-3.5 mr-1" />New User
-                </Button>
               </div>
-              {dbUsers.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No remote/server user accounts reported (install &amp; start MariaDB or PostgreSQL to list real users).</p>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {dbUsers.map((u, i) => (
-                    <div
-                      key={`${u.engine}-${u.username}-${u.host}-${i}`}
-                      className="inline-flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-2.5 py-1 font-mono text-xs"
-                    >
-                      <span>
-                        <span className="text-cyan">{u.username}</span>@{u.host}
-                        <span className="ml-1 text-[10px] text-muted-foreground">({u.engine})</span>
-                      </span>
-                      <button
-                        type="button"
-                        title="Change password"
-                        onClick={() => {
-                          setChangePwTarget({ engine: u.engine, username: u.username });
-                          setChangePwForm({ newPassword: "" });
-                        }}
-                        className="text-muted-foreground hover:text-cyan"
-                      >
-                        <KeyRound className="size-3" />
-                      </button>
-                      {!["root", "postgres", "mariadb.sys"].includes(u.username) && (
-                        <button
-                          type="button"
-                          title="Drop user"
-                          onClick={async () => {
-                            try {
-                              const res = await databaseApi.dropUser(u.engine, u.username);
-                              toast.success(res.message);
-                              loadLiveDatabaseData();
-                            } catch (e: any) {
-                              toast.error((e?.detail as any)?.detail || e?.message || "Drop user failed");
-                            }
-                          }}
-                          className="text-muted-foreground hover:text-destructive"
-                        >
-                          <Trash2 className="size-3" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-            </>
-          )}
+            );
+          })()}
 
+          {/* Primary Section: Managed Databases */}
           {isTestMode ? (
             <DemoEditor
               title="All Databases"
@@ -1412,7 +1225,7 @@ export function DatabasesWorkspace() {
                     {isSubAccountUser ? "My Databases" : "Managed Databases"}{" "}
                     <span className="ml-1 text-sm font-normal text-muted-foreground">({filteredLiveDbs.length})</span>
                   </h2>
-                  <p className="text-xs text-muted-foreground">Per-database credentials, one-click web console sign-in, and copyable connection URIs.</p>
+                  <p className="text-xs text-muted-foreground">One-click CrossData SSO sign-in, credentials, SQL console, and copyable connection URIs.</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {liveEngineNames.length > 1 && (
@@ -1449,113 +1262,154 @@ export function DatabasesWorkspace() {
                 </div>
               </div>
 
-              <div className="space-y-3">
-                {authWarnings.map((w) => (
-                  <div
-                    key={`${w.engine}:${w.port}`}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/5 px-4 py-3 text-xs"
-                  >
-                    <span className="text-muted-foreground">
-                      <strong className="text-foreground">{w.engine}</strong> (:{w.port}): {w.message}
-                    </span>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        setLoginForm({
-                          engine: w.engine,
-                          host: "127.0.0.1",
-                          port: String(w.port),
-                          username: w.engine === "PostgreSQL" ? "postgres" : "root",
-                          password: "",
-                          database: "",
-                        });
-                        setLoginModalOpen(true);
-                      }}
+              {authWarnings.length > 0 && (
+                <div className="mb-4 space-y-2">
+                  {authWarnings.map((w) => (
+                    <div
+                      key={`${w.engine}:${w.port}`}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/30 bg-warning/5 px-4 py-3 text-xs"
                     >
-                      <KeyRound className="size-3.5 mr-1" />Authenticate
-                    </Button>
-                  </div>
-                ))}
-                {filteredLiveDbs.map((db) => {
-                  const key = `${db.engine}:${db.name}`;
-                  const revealed = Boolean(revealedDbs[key]);
-                  const connStr = db.connection_string || "";
-                  return (
-                    <article key={key} className="min-w-0 rounded-xl border border-border bg-card/90 p-4 transition-colors hover:border-cyan/40 sm:p-5">
-                      <div className="flex flex-wrap items-center gap-3">
-                        <div className="grid size-10 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/40">
-                          <SkillIcon name={engineSkillKey(db.engine)} size={22} />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <h3 className="break-all font-mono text-sm font-semibold text-foreground">{db.name}</h3>
-                          <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                            <span>User: <span className="font-mono text-foreground">{db.user}</span></span>
-                            <span>
-                              Password:{" "}
-                              <span className="font-mono text-foreground">
-                                {db.password ? (revealed ? db.password : "••••••••") : "(none / socket)"}
-                              </span>
-                            </span>
-                            {db.password !== undefined && (
-                              <button
-                                type="button"
-                                onClick={() => setRevealedDbs((r) => ({ ...r, [key]: !r[key] }))}
-                                className="inline-flex items-center gap-1 text-cyan hover:underline"
-                              >
-                                {revealed ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
-                                {revealed ? "Hide" : "Show"}
-                              </button>
-                            )}
-                          </p>
-                        </div>
-                        <Pill tone="primary">{db.engine}</Pill>
-                      </div>
+                      <span className="text-muted-foreground">
+                        <strong className="text-foreground">{w.engine}</strong> (:{w.port}): {w.message}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setLoginForm({
+                            engine: w.engine,
+                            host: "127.0.0.1",
+                            port: String(w.port),
+                            username: w.engine === "PostgreSQL" ? "postgres" : "root",
+                            password: "",
+                            database: "",
+                          });
+                          setLoginModalOpen(true);
+                        }}
+                      >
+                        <KeyRound className="mr-1 size-3.5" />Authenticate
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
-                      <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted-foreground">
-                        <span>Storage <span className="ml-1 font-mono text-foreground">{db.size_mb ?? 0} MB</span></span>
-                        <span>Tables <span className="ml-1 font-mono text-foreground">{db.tables_count ?? 0}</span></span>
-                        <span>Endpoint <span className="ml-1 font-mono text-foreground">{db.port > 0 ? `${db.host}:${db.port}` : "local SQLite"}</span></span>
-                      </div>
-
-                      {connStr && (
-                        <div className="mt-3 flex items-center gap-2 rounded-md border border-border bg-secondary/40 px-3 py-2 font-mono text-xs">
-                          <Link2 className="size-3.5 shrink-0 text-cyan" />
-                          <span className="min-w-0 flex-1 truncate" title={revealed ? connStr : maskConnStr(connStr, db.password)}>
-                            {revealed ? connStr : maskConnStr(connStr, db.password)}
-                          </span>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-6 px-2 text-xs"
-                            onClick={() => copyText("Connection string", connStr)}
-                          >
-                            <Copy className="size-3 mr-1" />Copy URI
-                          </Button>
-                        </div>
-                      )}
-
-                      <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border pt-3">
-                        <Button
-                          size="sm"
-                          variant="default"
-                          onClick={() => launchDatabaseWebAdmin(db)}
-                        >
-                          <ExternalLink className="size-3.5 mr-1" />Open Web Admin
-                        </Button>
-                        {!db.engine.toLowerCase().includes("sqlite") && (() => {
-                          const cdTool = tools.find((t) => t.id === "crossdata");
-                          const canLaunchSso = Boolean(cdTool?.installed || cdTool?.external_url || isSubAccountUser);
-                          return (
+              {filteredLiveDbs.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-border bg-card/40 py-14 text-center">
+                  <Database className="mx-auto mb-3 size-8 text-muted-foreground/50" />
+                  <p className="text-sm font-medium text-foreground">No databases found</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    Click <strong>New Database</strong> to provision a database with credentials, URI, and 1-click CrossData SSO.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid gap-4 xl:grid-cols-2">
+                  {filteredLiveDbs.map((db) => {
+                    const key = `${db.engine}:${db.name}`;
+                    const revealed = Boolean(revealedDbs[key]);
+                    const connStr = db.connection_string || "";
+                    const isSqlite = db.engine.toLowerCase().includes("sqlite");
+                    const canLaunchSso = Boolean(crossdataTool?.installed || crossdataTool?.external_url || isSubAccountUser);
+                    return (
+                      <article
+                        key={key}
+                        className="flex min-w-0 flex-col justify-between rounded-2xl border border-border bg-card/90 p-4 shadow-sm transition-all hover:border-cyan/40 hover:shadow-md sm:p-5"
+                      >
+                        <div>
+                          {/* Header row */}
+                          <div className="flex items-start gap-3">
+                            <div className="grid size-11 shrink-0 place-items-center rounded-xl border border-border/80 bg-secondary/40">
+                              <SkillIcon name={engineSkillKey(db.engine)} size={24} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="truncate font-mono text-sm font-semibold text-foreground" title={db.name}>
+                                  {db.name}
+                                </h3>
+                                <Pill tone="primary">{db.engine}</Pill>
+                              </div>
+                              <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                                <span className="font-mono text-foreground/85">
+                                  {db.port > 0 ? `${db.host}:${db.port}` : "local SQLite"}
+                                </span>
+                                <span>·</span>
+                                <span><strong className="font-mono text-foreground">{db.size_mb ?? 0}</strong> MB</span>
+                                <span>·</span>
+                                <span><strong className="font-mono text-foreground">{db.tables_count ?? 0}</strong> {db.engine.toLowerCase().includes("mongo") ? "collections" : "tables"}</span>
+                              </div>
+                            </div>
                             <Button
                               size="sm"
-                              variant="secondary"
+                              variant="ghost"
+                              className="size-8 p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              title={`Delete ${db.name}`}
+                              onClick={() => setDeleteTarget(db)}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </div>
+
+                          {/* Inline Credentials Row */}
+                          <div className="mt-3.5 grid grid-cols-2 gap-2 rounded-xl border border-border/70 bg-secondary/25 px-3 py-2 text-xs">
+                            <div className="min-w-0">
+                              <span className="block text-[10px] uppercase tracking-wider text-muted-foreground">User</span>
+                              <span className="block truncate font-mono text-foreground" title={db.user}>{db.user}</span>
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[10px] uppercase tracking-wider text-muted-foreground">Password</span>
+                                {db.password !== undefined && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setRevealedDbs((r) => ({ ...r, [key]: !r[key] }))}
+                                    className="inline-flex items-center gap-1 text-[10px] font-medium text-cyan hover:underline"
+                                  >
+                                    {revealed ? <EyeOff className="size-2.5" /> : <Eye className="size-2.5" />}
+                                    {revealed ? "Hide" : "Show"}
+                                  </button>
+                                )}
+                              </div>
+                              <span className="block truncate font-mono text-foreground">
+                                {db.password ? (revealed ? db.password : "••••••••••") : "(none / socket)"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Copyable Connection URI */}
+                          {connStr && (
+                            <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-border/70 bg-background/60 px-2.5 py-1.5 font-mono text-[11px]">
+                              <Link2 className="size-3.5 shrink-0 text-cyan" />
+                              <span
+                                className="min-w-0 flex-1 truncate text-muted-foreground"
+                                title={revealed ? connStr : maskConnStr(connStr, db.password)}
+                              >
+                                {revealed ? connStr : maskConnStr(connStr, db.password)}
+                              </span>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-6 px-2 text-[11px]"
+                                onClick={() => copyText("Connection string", connStr)}
+                              >
+                                <Copy className="mr-1 size-3" />Copy URI
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Action Bar */}
+                        <div className="mt-4 flex flex-wrap items-center gap-1.5 border-t border-border/80 pt-3">
+                          {!isSqlite ? (
+                            <Button
+                              size="sm"
+                              variant="default"
+                              className="h-8 text-xs"
                               disabled={busyTool === "crossdata:install"}
                               onClick={async () => {
                                 if (canLaunchSso) {
                                   await launchDatabaseWebAdmin(db, "crossdata");
-                                } else if (cdTool) {
-                                  await handleToolInstall(cdTool);
+                                } else if (crossdataTool) {
+                                  await handleToolInstall(crossdataTool);
                                 } else {
                                   await launchDatabaseWebAdmin(db, "crossdata");
                                 }
@@ -1567,154 +1421,478 @@ export function DatabasesWorkspace() {
                               }
                             >
                               {busyTool === "crossdata:install" ? (
-                                <Loader2 className="size-3.5 animate-spin mr-1" />
+                                <Loader2 className="mr-1.5 size-3.5 animate-spin" />
                               ) : (
-                                <ShieldCheck className="size-3.5 mr-1 text-cyan" />
+                                <ShieldCheck className="mr-1.5 size-3.5" />
                               )}
-                              {canLaunchSso ? "CrossData SSO" : "Install CrossData SSO"}
+                              {canLaunchSso ? "Open CrossData SSO" : "Install CrossData SSO"}
                             </Button>
-                          );
-                        })()}
-                        <Button size="sm" variant="outline" onClick={() => setLiveDetails(db)}>
-                          <Cable className="size-3.5 mr-1" />Credentials
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            setLoginForm({
-                              engine: db.engine,
-                              host: db.host || "127.0.0.1",
-                              port: String(db.port || 0),
-                              username: db.user || (db.engine === "PostgreSQL" ? "postgres" : "root"),
-                              password: db.password || "",
-                              database: db.name,
-                            });
-                            setLoginModalOpen(true);
-                          }}
-                        >
-                          <Terminal className="size-3.5 mr-1" />SQL Console
-                        </Button>
-                        {db.engine !== "SQLite" && (
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="default"
+                              className="h-8 text-xs"
+                              onClick={() => launchDatabaseWebAdmin(db)}
+                            >
+                              <ExternalLink className="mr-1.5 size-3.5" />Open Adminer
+                            </Button>
+                          )}
+                          {!isSqlite && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-8 px-2.5 text-xs"
+                              onClick={() =>
+                                launchDatabaseWebAdmin(
+                                  db,
+                                  db.engine.toLowerCase().includes("maria") || db.engine.toLowerCase().includes("mysql")
+                                    ? "phpmyadmin"
+                                    : undefined
+                                )
+                              }
+                              title="Open alternate web admin console"
+                            >
+                              <ExternalLink className="mr-1 size-3.5" />Web Admin
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-8 px-2.5 text-xs"
+                            onClick={() => {
+                              setLoginForm({
+                                engine: db.engine,
+                                host: db.host || "127.0.0.1",
+                                port: String(db.port || 0),
+                                username: db.user || (db.engine === "PostgreSQL" ? "postgres" : "root"),
+                                password: db.password || "",
+                                database: db.name,
+                              });
+                              setLoginModalOpen(true);
+                            }}
+                          >
+                            <Terminal className="mr-1 size-3.5" />SQL
+                          </Button>
                           <Button
                             size="sm"
                             variant="ghost"
-                            onClick={() => {
-                              setChangePwTarget({ engine: db.engine, username: db.user, dbName: db.name });
-                              setChangePwForm({ newPassword: "" });
-                            }}
+                            className="h-8 px-2 text-xs"
+                            onClick={() => setLiveDetails(db)}
+                            title="View full credentials & .env snippet"
                           >
-                            <KeyRound className="size-3.5 mr-1" />Password
+                            <Cable className="mr-1 size-3.5" />.env
                           </Button>
-                        )}
-                        <Button size="sm" variant="ghost" disabled={isBackingUp} onClick={() => backupLive(db.name)}>
-                          {isBackingUp ? <Loader2 className="size-3.5 animate-spin mr-1" /> : <Archive className="size-3.5 mr-1" />}
-                          Backup
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="ml-auto text-destructive hover:bg-destructive/10"
-                          title={`Delete ${db.name}`}
-                          onClick={() => setDeleteTarget(db)}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      </div>
-                    </article>
-                  );
-                })}
-                {filteredLiveDbs.length === 0 && (
-                  <div className="rounded-xl border border-dashed border-border py-12 text-center text-sm text-muted-foreground">
-                    No databases found yet. Click <strong>New Database</strong> to provision a database with credentials and connection URI.
-                  </div>
-                )}
-              </div>
+                          {!isSqlite && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-8 px-2 text-xs"
+                              onClick={() => {
+                                setChangePwTarget({ engine: db.engine, username: db.user, dbName: db.name });
+                                setChangePwForm({ newPassword: "" });
+                              }}
+                              title="Change database user password"
+                            >
+                              <KeyRound className="mr-1 size-3.5" />Password
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-8 px-2 text-xs"
+                            disabled={isBackingUp}
+                            onClick={() => backupLive(db.name)}
+                            title="Create backup snapshot"
+                          >
+                            {isBackingUp ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Archive className="mr-1 size-3.5" />}
+                            Backup
+                          </Button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 
+          {/* Compact Database Engines & Users Sections */}
           {!isSubAccountUser && (
-          <div className="mt-6 flex flex-wrap items-center gap-3 border-t border-border pt-5">
-            <span className="text-xs font-medium text-muted-foreground">Quick Launch:</span>
-            {tools.find((t) => t.id === "crossdata") && (() => {
-              const cdTool = tools.find((t) => t.id === "crossdata")!;
-              return (
-                <Button
-                  variant="default"
-                  size="sm"
-                  disabled={busyTool === "crossdata:install" || busyTool === "crossdata:start"}
-                  onClick={async () => {
-                    if (cdTool.running || cdTool.external_url) {
-                      const firstSsoDb = liveDbs.find((d) => !d.engine.toLowerCase().includes("sqlite"));
-                      if (firstSsoDb) {
-                        await launchDatabaseWebAdmin(firstSsoDb, "crossdata");
-                      } else {
-                        window.open(cdTool.url, "_blank");
-                      }
-                    } else if (cdTool.installed) {
-                      await handleToolControl(cdTool, "start");
-                    } else {
-                      await handleToolInstall(cdTool);
-                    }
-                  }}
-                >
-                  {busyTool === "crossdata:install" ? (
-                    <Loader2 className="mr-1 size-4 animate-spin" />
+            <>
+              <section>
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-base font-semibold text-foreground">Database Engines</h2>
+                    <p className="text-xs text-muted-foreground">Live host &amp; container database servers across Native OS and Docker.</p>
+                  </div>
+                  <Button size="sm" variant="outline" onClick={() => setTab("installation")}>
+                    <Plus className="mr-1 size-3.5" />Install Engine
+                  </Button>
+                </div>
+                <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+                  {engines.map((engine) => {
+                    const meta = liveMeta[engine.name.toLowerCase()];
+                    const mode = meta?.active_mode || "native";
+                    const isRunning = engine.installed && engine.auto;
+                    const isEmbedded = meta?.canonical_name === "sqlite";
+
+                    return (
+                      <article
+                        key={engine.name}
+                        aria-label={`${engine.name} engine`}
+                        className="flex min-w-0 flex-col justify-between rounded-xl border border-border bg-card/85 p-4 transition-colors hover:border-cyan/40"
+                      >
+                        <div>
+                          <div className="flex items-start gap-3">
+                            <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-border/80 bg-secondary/40">
+                              <SkillIcon name={engineSkillKey(engine.name)} size={22} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <h3 className="text-sm font-semibold text-foreground">{engine.name}</h3>
+                                {engine.version && (
+                                  <span className="font-mono text-[11px] text-muted-foreground">v{engine.version.split("-")[0]}</span>
+                                )}
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                <Pill tone={mode === "docker" ? "primary" : "success"}>
+                                  {mode === "docker" ? "Docker" : "Native"}
+                                </Pill>
+                                <Pill tone={isRunning ? "success" : "muted"}>
+                                  {engine.installed ? (isRunning ? "Running" : "Stopped") : "Not Installed"}
+                                </Pill>
+                              </div>
+                            </div>
+                          </div>
+                          <p className="mt-3 break-all rounded-lg border border-border/60 bg-secondary/25 px-2.5 py-1.5 font-mono text-[11px] text-muted-foreground">
+                            {engine.installed
+                              ? Number(engine.port) > 0
+                                ? `${meta?.host || engine.bind}:${engine.port} · bind ${engine.bind}`
+                                : "Embedded local engine · file-backed"
+                              : "Not installed on host or Docker"}
+                          </p>
+                        </div>
+
+                        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-3">
+                          {isLive && engine.installed && !isEmbedded && (
+                            <Button
+                              size="sm"
+                              variant={isRunning ? "outline" : "default"}
+                              className="h-7 px-2 text-xs"
+                              disabled={busyEngine === `${engine.name}:start` || busyEngine === `${engine.name}:stop`}
+                              onClick={() => controlEngine(engine.name, isRunning ? "stop" : "start", mode)}
+                            >
+                              {isRunning ? <Square className="mr-1 size-3" /> : <Play className="mr-1 size-3" />}
+                              {isRunning ? "Stop" : "Start"}
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-xs"
+                            onClick={() => (engine.installed ? configure(engine) : setTab("installation"))}
+                          >
+                            {engine.installed ? <Settings2 className="mr-1 size-3" /> : <Download className="mr-1 size-3" />}
+                            {engine.installed ? "Configure" : "Install"}
+                          </Button>
+                          {isLive && engine.installed && !isEmbedded && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => {
+                                const adminUser =
+                                  engine.name === "PostgreSQL"
+                                    ? "postgres"
+                                    : engine.name === "Redis"
+                                    ? "default"
+                                    : engine.name === "MongoDB"
+                                    ? "admin"
+                                    : "root";
+                                setChangePwTarget({ engine: engine.name, username: adminUser });
+                                setChangePwForm({ newPassword: "" });
+                              }}
+                              title={`Change ${engine.name} admin password`}
+                            >
+                              <KeyRound className="mr-1 size-3" />Admin PW
+                            </Button>
+                          )}
+                          {isLive && engine.installed && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => {
+                                setLoginForm({
+                                  engine: engine.name,
+                                  host: engine.bind || "127.0.0.1",
+                                  port: engine.port || "3306",
+                                  username: engine.name === "PostgreSQL" ? "postgres" : engine.name === "SQLite" ? "local" : "root",
+                                  password: "",
+                                  database: "",
+                                });
+                                setLoginModalOpen(true);
+                              }}
+                              title="Login & run queries"
+                            >
+                              <Terminal className="mr-1 size-3" />Login
+                            </Button>
+                          )}
+                          {engine.installed && Number(engine.port) > 0 && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 px-2 text-xs"
+                              disabled={isTesting}
+                              onClick={() => handleTestConnection(engine)}
+                              title="Test TCP connection"
+                            >
+                              <Cable className="size-3" />
+                            </Button>
+                          )}
+                          {isLive && engine.installed && !isEmbedded && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="ml-auto h-7 w-7 p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                              disabled={busyEngine === `${engine.name}:uninstall`}
+                              onClick={() => uninstallEngine(engine.name, mode)}
+                              title={`Uninstall ${engine.name} (${mode})`}
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {isLive && (
+                <section className="rounded-2xl border border-border bg-card/85 p-4 sm:p-5">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Users className="size-4 text-cyan" />
+                      <h3 className="font-display text-sm font-semibold text-foreground">Database Users &amp; Roles</h3>
+                      <Pill tone="muted">{dbUsers.length}</Pill>
+                    </div>
+                    <Button size="sm" variant="outline" onClick={() => setCreateUserOpen(true)}>
+                      <UserPlus className="mr-1 size-3.5" />New User
+                    </Button>
+                  </div>
+                  {dbUsers.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">No remote/server user accounts reported (install &amp; start MariaDB or PostgreSQL to list real users).</p>
                   ) : (
-                    <ShieldCheck className="mr-1 size-4" />
+                    <div className="flex flex-wrap gap-2">
+                      {dbUsers.map((u, i) => (
+                        <div
+                          key={`${u.engine}-${u.username}-${u.host}-${i}`}
+                          className="inline-flex items-center gap-2 rounded-lg border border-border bg-secondary/40 px-2.5 py-1.5 font-mono text-xs"
+                        >
+                          <span>
+                            <span className="text-cyan">{u.username}</span>@{u.host}
+                            <span className="ml-1.5 text-[10px] text-muted-foreground">({u.engine})</span>
+                          </span>
+                          <button
+                            type="button"
+                            title="Change password"
+                            onClick={() => {
+                              setChangePwTarget({ engine: u.engine, username: u.username });
+                              setChangePwForm({ newPassword: "" });
+                            }}
+                            className="text-muted-foreground hover:text-cyan"
+                          >
+                            <KeyRound className="size-3" />
+                          </button>
+                          {!["root", "postgres", "mariadb.sys"].includes(u.username) && (
+                            <button
+                              type="button"
+                              title="Drop user"
+                              onClick={async () => {
+                                try {
+                                  const res = await databaseApi.dropUser(u.engine, u.username);
+                                  toast.success(res.message);
+                                  loadLiveDatabaseData();
+                                } catch (e: any) {
+                                  toast.error((e?.detail as any)?.detail || e?.message || "Drop user failed");
+                                }
+                              }}
+                              className="text-muted-foreground hover:text-destructive"
+                            >
+                              <Trash2 className="size-3" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   )}
-                  {cdTool.running || cdTool.external_url
-                    ? "Open CrossData SSO"
-                    : cdTool.installed
-                    ? "Start CrossData SSO"
-                    : "Install CrossData (1-Click)"}
-                </Button>
-              );
-            })()}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={async () => {
-                const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
-                try {
-                  const res = await databaseApi.autoLogin({ engine: "MariaDB", tool: "phpmyadmin" });
-                  toast.success(res.message || "Opening phpMyAdmin...");
-                  openAutoLoginResult(res, popup);
-                } catch (e: any) {
-                  popup?.close();
-                  toast.error((e?.detail as any)?.detail || e?.message || "Failed to launch phpMyAdmin.");
-                }
-              }}
-            >
-              <ExternalLink className="mr-1 size-4" />Open phpMyAdmin
-            </Button>
-            {tools.find((t) => t.id === "pgadmin") && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={async () => {
-                  const pgTool = tools.find((t) => t.id === "pgadmin")!;
-                  if (pgTool.running) {
-                    window.open(pgTool.url, "_blank");
-                  } else if (pgTool.installed) {
-                    await handleToolControl(pgTool, "start");
-                  } else {
-                    await handleToolInstall(pgTool);
-                  }
-                }}
-              >
-                <Database className="mr-1 size-4" />pgAdmin 4
+                </section>
+              )}
+            </>
+          )}
+        </TabsContent>
+
+        {/* Dedicated Web Administration Consoles Tab */}
+        <TabsContent value="consoles">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display text-base font-semibold text-foreground">Web Administration Consoles</h2>
+              <p className="text-xs text-muted-foreground">
+                One-click browser panels for CrossData (SSO), phpMyAdmin, pgAdmin 4, Adminer, and Mongo Express.
+              </p>
+            </div>
+            {crossdataTool && (
+              <Button size="sm" variant="outline" onClick={openCrossDataSsoModal}>
+                <Settings2 className="mr-1.5 size-3.5" />Configure CrossData SSO
               </Button>
             )}
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => handleTestConnection(engines.find(e => e.name === "PostgreSQL"))}
-            >
-              Test PostgreSQL (:5432)
-            </Button>
           </div>
-          )}
+          <div className="grid gap-4 md:grid-cols-2">
+            {tools.map((tool) => {
+              const selectedMode = toolModes[tool.id] || tool.active_mode || "native";
+              const modeInstalled = selectedMode === "docker" ? tool.docker_installed : tool.native_installed;
+              const modeRunning = selectedMode === "docker" ? tool.docker_running : tool.native_running;
+              const isCrossData = tool.id === "crossdata";
+              return (
+                <article
+                  key={tool.id}
+                  className={`flex min-w-0 flex-col justify-between rounded-2xl border p-5 transition-colors hover:border-cyan/40 ${
+                    isCrossData
+                      ? "md:col-span-2 border-cyan/35 bg-gradient-to-br from-cyan/10 via-card/95 to-primary/10"
+                      : "border-border bg-card/90"
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-display text-base font-semibold text-foreground">{tool.name}</h3>
+                          {isCrossData && (
+                            <Pill tone={tool.sso_ready || tool.running || tool.external_url ? "primary" : "muted"}>
+                              <ShieldCheck className="mr-1 inline size-3" />
+                              {tool.external_url ? "External SSO" : "AES-256-GCM SSO"}
+                            </Pill>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-muted-foreground">
+                          {tool.engines} ·{" "}
+                          {tool.external_url ? (
+                            <span className="font-mono text-cyan">{tool.external_url}</span>
+                          ) : (
+                            <>
+                              Port <span className="font-mono text-foreground">{tool.port}</span>
+                            </>
+                          )}
+                        </p>
+                      </div>
+                      <Pill tone={tool.running || tool.external_url ? "success" : "muted"}>
+                        {tool.external_url ? "Connected" : tool.running ? "Running" : tool.installed ? "Stopped" : "Not Installed"}
+                      </Pill>
+                    </div>
+                    <p className="mt-2.5 text-xs leading-relaxed text-muted-foreground">{tool.description}</p>
+                    <p className="mt-1.5 font-mono text-[11px] text-muted-foreground">{tool.default_credentials}</p>
+
+                    <div className="mt-4 grid max-w-xs grid-cols-2 gap-1 rounded-lg border border-border bg-background/60 p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setToolModes((m) => ({ ...m, [tool.id]: "native" }))}
+                        className={`flex items-center justify-center gap-1 rounded-md py-1.5 font-medium transition ${
+                          selectedMode === "native" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <Cpu className="size-3" /> Native {tool.native_installed ? "✓" : ""}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setToolModes((m) => ({ ...m, [tool.id]: "docker" }))}
+                        className={`flex items-center justify-center gap-1 rounded-md py-1.5 font-medium transition ${
+                          selectedMode === "docker" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <Box className="size-3" /> Docker {tool.docker_installed ? "✓" : ""}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex flex-wrap gap-2 border-t border-border/80 pt-3.5">
+                    {!modeInstalled ? (
+                      <Button
+                        size="sm"
+                        disabled={busyTool === `${tool.id}:install`}
+                        onClick={() => handleToolInstall(tool)}
+                      >
+                        {busyTool === `${tool.id}:install` ? <Loader2 className="mr-1.5 size-3.5 animate-spin" /> : <Download className="mr-1.5 size-3.5" />}
+                        Install ({selectedMode === "docker" ? "Docker" : "Native"})
+                      </Button>
+                    ) : (
+                      <>
+                        <Button
+                          size="sm"
+                          variant={modeRunning ? "outline" : "default"}
+                          disabled={busyTool === `${tool.id}:start` || busyTool === `${tool.id}:stop`}
+                          onClick={() => handleToolControl(tool, modeRunning ? "stop" : "start")}
+                        >
+                          {modeRunning ? <Square className="mr-1.5 size-3.5" /> : <Play className="mr-1.5 size-3.5" />}
+                          {modeRunning ? "Stop" : "Start"}
+                        </Button>
+                        {(tool.running || tool.external_url) && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={async () => {
+                              if (isCrossData) {
+                                const firstSsoDb = liveDbs.find((d) => !d.engine.toLowerCase().includes("sqlite"));
+                                if (firstSsoDb) {
+                                  await launchDatabaseWebAdmin(firstSsoDb, "crossdata");
+                                  return;
+                                }
+                                window.open(tool.url, "_blank");
+                                return;
+                              }
+                              if (tool.id === "phpmyadmin" && !isSubAccountUser) {
+                                const popup = typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
+                                try {
+                                  const res = await databaseApi.autoLogin({ engine: "MariaDB", tool: "phpmyadmin" });
+                                  openAutoLoginResult(res, popup);
+                                  return;
+                                } catch {
+                                  if (popup) popup.location.href = tool.url;
+                                  else window.open(tool.url, "_blank");
+                                  return;
+                                }
+                              }
+                              window.open(tool.url, "_blank");
+                            }}
+                          >
+                            <ExternalLink className="mr-1.5 size-3.5" />{isCrossData ? "Open SSO Studio" : "Open UI"}
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          disabled={busyTool === `${tool.id}:uninstall`}
+                          onClick={() => handleToolUninstall(tool)}
+                        >
+                          <Trash2 className="mr-1.5 size-3.5" />Uninstall
+                        </Button>
+                      </>
+                    )}
+                    {isCrossData && !isSubAccountUser && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={openCrossDataSsoModal}
+                        title="Configure local or remote CrossData SSO URL & shared secret"
+                      >
+                        <Settings2 className="mr-1.5 size-3.5" />SSO Settings
+                      </Button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
         </TabsContent>
         <TabsContent value="installation">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
