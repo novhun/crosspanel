@@ -1439,53 +1439,120 @@ def _scan_sqlite_files(include_system: bool = False) -> List[Dict[str, Any]]:
     return found
 
 
-async def _scan_mongodb_databases(host: str = "127.0.0.1", port: int = 27017) -> Dict[str, Any]:
+def _coerce_bson_number(val: Any) -> float:
+    """Safely convert numeric or BSON Long ({high, low, unsigned} / {$numberLong}) values to float."""
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, dict):
+        if "$numberLong" in val:
+            try:
+                return float(val["$numberLong"])
+            except Exception:
+                return 0.0
+        if "low" in val:
+            try:
+                low = int(val.get("low") or 0)
+                high = int(val.get("high") or 0)
+                if low < 0:
+                    low += 1 << 32
+                return float((high << 32) + low)
+            except Exception:
+                return 0.0
+        return 0.0
+    try:
+        return float(val)
+    except Exception:
+        return 0.0
+
+
+async def _scan_mongodb_databases(
+    host: str = "127.0.0.1",
+    port: int = 27017,
+    include_system: bool = False,
+) -> Dict[str, Any]:
     """Scan live MongoDB databases via local mongosh/mongo or active Docker container."""
     d_mo = await DockerService.get_service_container_info("mongodb")
     mongosh = PackageManagerService.find_binary(["mongosh", "mongo", "mongosh.exe", "mongo.exe"])
-    js = "JSON.stringify(db.adminCommand({listDatabases: 1}).databases || [])"
-    res: Dict[str, Any] = {"success": False, "stdout": "", "stderr": ""}
-    if d_mo.get("is_active"):
-        res = await DockerService.run_cmd(
-            ["docker", "exec", d_mo["container_name"], "mongosh", "--quiet", "--eval", js],
-            timeout=10.0,
-        )
-    elif mongosh and check_port(host, port, timeout=0.6):
-        res = await _exec_subprocess_capture(
-            [mongosh, f"mongodb://{host}:{port}", "--quiet", "--eval", js],
-            timeout=10.0,
-        )
-    else:
+    js = (
+        "const list = (db.adminCommand({listDatabases: 1}).databases || []).map(d => {"
+        "  let cols = 0;"
+        "  try { cols = db.getSiblingDB(d.name).getCollectionNames().filter(n => !n.startsWith('system.')).length; } catch (e) {}"
+        "  return { name: d.name, sizeOnDisk: Number(d.sizeOnDisk || 0), collections: cols };"
+        "});"
+        "print(JSON.stringify(list));"
+    )
+    saved_pw = _get_saved_admin_password("mongodb")
+    saved_entry = _load_db_admin_creds().get("mongodb") or {}
+    saved_user = str(saved_entry.get("username") or "admin").strip() or "admin"
+
+    async def _run_scan(with_auth: bool) -> Dict[str, Any]:
+        if with_auth and saved_pw:
+            u_enc = urllib.parse.quote(saved_user, safe="")
+            p_enc = urllib.parse.quote(saved_pw, safe="")
+            uri = f"mongodb://{u_enc}:{p_enc}@{host}:{port}/admin?authSource=admin"
+            docker_uri = f"mongodb://{u_enc}:{p_enc}@127.0.0.1:27017/admin?authSource=admin"
+        else:
+            uri = f"mongodb://{host}:{port}"
+            docker_uri = "mongodb://127.0.0.1:27017"
+        if d_mo.get("is_active"):
+            return await DockerService.run_cmd(
+                ["docker", "exec", d_mo["container_name"], "mongosh", docker_uri, "--quiet", "--eval", js],
+                timeout=10.0,
+            )
+        if mongosh and check_port(host, port, timeout=0.6):
+            return await _exec_subprocess_capture(
+                [mongosh, uri, "--quiet", "--eval", js],
+                timeout=10.0,
+            )
+        return {"success": False, "stdout": "", "stderr": ""}
+
+    if not d_mo.get("is_active") and not (mongosh and check_port(host, port, timeout=0.6)):
         return {"reachable": False, "databases": [], "error": ""}
+
+    res = await _run_scan(with_auth=False)
+    if not res.get("success") and saved_pw:
+        res = await _run_scan(with_auth=True)
 
     if not res.get("success"):
         return {"reachable": False, "databases": [], "error": res.get("stderr") or ""}
 
     dbs: List[Dict[str, Any]] = []
+    parsed_ok = False
     try:
-        raw = res.get("stdout") or "[]"
+        raw = res.get("stdout") or ""
         start = raw.find("[")
         end = raw.rfind("]")
         parsed = json.loads(raw[start : end + 1]) if start != -1 and end != -1 else []
-        for entry in parsed:
-            dname = str(entry.get("name") or "").strip()
-            if not dname:
-                continue
-            size_mb = round(float(entry.get("sizeOnDisk") or 0) / (1024.0 * 1024.0), 3)
-            dbs.append({
-                "name": dname,
-                "engine": "MongoDB",
-                "user": "admin",
-                "password": _get_saved_admin_password("mongodb"),
-                "host": host,
-                "port": port,
-                "size_mb": size_mb,
-                "tables_count": 0,
-                "connection_string": build_connection_string("MongoDB", dname, "", "", host, port),
-            })
-    except Exception:
-        pass
-    return {"reachable": True, "databases": dbs, "error": ""}
+        if isinstance(parsed, list):
+            parsed_ok = True
+            system_dbs = {"admin", "config", "local"}
+            for entry in parsed:
+                if not isinstance(entry, dict):
+                    continue
+                dname = str(entry.get("name") or "").strip()
+                if not dname:
+                    continue
+                if not include_system and dname in system_dbs:
+                    continue
+                size_bytes = _coerce_bson_number(entry.get("sizeOnDisk"))
+                size_mb = round(size_bytes / (1024.0 * 1024.0), 3)
+                cols_count = int(_coerce_bson_number(entry.get("collections")))
+                dbs.append({
+                    "name": dname,
+                    "engine": "MongoDB",
+                    "user": saved_user if saved_pw else "admin",
+                    "password": saved_pw,
+                    "host": host,
+                    "port": port,
+                    "size_mb": size_mb,
+                    "tables_count": cols_count,
+                    "connection_string": build_connection_string("MongoDB", dname, "", "", host, port),
+                })
+    except Exception as exc:
+        return {"reachable": False, "databases": [], "error": str(exc)}
+    return {"reachable": parsed_ok, "databases": dbs, "error": ""}
 
 
 async def _scan_redis_databases(host: str = "127.0.0.1", port: int = 6379) -> Dict[str, Any]:
@@ -1651,7 +1718,7 @@ async def get_live_inventory(
         })
 
     # MongoDB real databases
-    mo_scan = await _scan_mongodb_databases()
+    mo_scan = await _scan_mongodb_databases(include_system=include_system)
     if mo_scan["reachable"]:
         reachable_engines.append("MongoDB")
         inventory.extend(mo_scan["databases"])
@@ -2477,6 +2544,231 @@ async def drop_database_user(engine_name: str, username: str, _admin: User = Dep
     raise HTTPException(status_code=400, detail=f"User drop unsupported for {engine_name}")
 
 
+async def _run_mongo_js(
+    js: str,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 27017,
+    username: str = "",
+    password: str = "",
+    database: str = "",
+    auth_source: str = "",
+) -> Dict[str, Any]:
+    """Execute a JavaScript snippet via native or Docker mongosh, handling authSource cleanly."""
+    clean_host = (host or "127.0.0.1").strip()
+    clean_port = int(port or 27017)
+    clean_db = (database or "").strip()
+    clean_user = (username or "").strip()
+    clean_pw = password or ""
+
+    def _build_uri(with_auth: bool) -> str:
+        db_part = f"/{urllib.parse.quote(clean_db, safe='')}" if clean_db else "/admin"
+        if with_auth and clean_user and clean_pw:
+            u_enc = urllib.parse.quote(clean_user, safe="")
+            p_enc = urllib.parse.quote(clean_pw, safe="")
+            src = (auth_source or "").strip() or (clean_db if (clean_db and clean_user.lower() != "admin") else "admin")
+            return f"mongodb://{u_enc}:{p_enc}@{clean_host}:{clean_port}{db_part}?authSource={urllib.parse.quote(src, safe='')}"
+        return f"mongodb://{clean_host}:{clean_port}{db_part}"
+
+    d_mo = await DockerService.get_service_container_info("mongodb")
+    mongosh = PackageManagerService.find_binary(["mongosh", "mongo", "mongosh.exe", "mongo.exe"])
+
+    async def _exec(uri: str) -> Dict[str, Any]:
+        if d_mo.get("is_active") and clean_host in ("127.0.0.1", "localhost", "::1", ""):
+            docker_uri = uri.replace(f"@{clean_host}:{clean_port}", f"@127.0.0.1:27017").replace(f"//{clean_host}:{clean_port}", "//127.0.0.1:27017")
+            return await DockerService.run_cmd(
+                ["docker", "exec", d_mo["container_name"], "mongosh", docker_uri, "--quiet", "--eval", js],
+                timeout=15.0,
+            )
+        if mongosh:
+            return await _exec_subprocess_capture([mongosh, uri, "--quiet", "--eval", js], timeout=15.0)
+        return {"success": False, "stdout": "", "stderr": "mongosh CLI is not installed on this host."}
+
+    res = await _exec(_build_uri(with_auth=bool(clean_user and clean_pw)))
+    # If auth failed with DB-scoped authSource, retry against admin authSource; if local mongod has auth disabled, retry unauthenticated
+    if not res.get("success") and clean_user and clean_pw:
+        err_low = (res.get("stderr") or res.get("stdout") or "").lower()
+        if "authentication failed" in err_low or "auth" in err_low:
+            u_enc = urllib.parse.quote(clean_user, safe="")
+            p_enc = urllib.parse.quote(clean_pw, safe="")
+            db_part = f"/{urllib.parse.quote(clean_db, safe='')}" if clean_db else "/admin"
+            alt_src = "admin" if (clean_db and clean_user.lower() != "admin") else (clean_db or "admin")
+            res2 = await _exec(f"mongodb://{u_enc}:{p_enc}@{clean_host}:{clean_port}{db_part}?authSource={urllib.parse.quote(alt_src, safe='')}")
+            if res2.get("success"):
+                return res2
+    return res
+
+
+async def _run_redis_cmd(
+    args: List[str],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 6379,
+    password: str = "",
+) -> Dict[str, Any]:
+    """Execute a Redis command via native or Docker redis-cli."""
+    clean_host = (host or "127.0.0.1").strip()
+    clean_port = int(port or 6379)
+    d_re = await DockerService.get_service_container_info("redis")
+    redis_cli = PackageManagerService.find_binary(["redis-cli", "redis-cli.exe"])
+    auth_flags = ["-a", password, "--no-auth-warning"] if password else []
+    if d_re.get("is_active") and clean_host in ("127.0.0.1", "localhost", "::1", ""):
+        return await DockerService.run_cmd(
+            ["docker", "exec", d_re["container_name"], "redis-cli", *auth_flags, *args],
+            timeout=10.0,
+        )
+    if redis_cli:
+        return await _exec_subprocess_capture(
+            [redis_cli, "-h", clean_host, "-p", str(clean_port), *auth_flags, *args],
+            timeout=10.0,
+        )
+    return {"success": False, "stdout": "", "stderr": "redis-cli is not installed on this host."}
+
+
+def _mongo_json_to_table(raw_stdout: str) -> Dict[str, Any]:
+    """Convert JSON output from mongosh into tabular {columns, rows} for the UI grid."""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return {"columns": [], "rows": []}
+    # Parse last JSON line if mongosh printed warnings before the result
+    parsed = None
+    for candidate in (text, text.splitlines()[-1].strip()):
+        try:
+            parsed = json.loads(candidate)
+            break
+        except Exception:
+            continue
+    if parsed is None:
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        return {"columns": ["Output"], "rows": [[ln] for ln in lines[:200]]}
+    if isinstance(parsed, list):
+        if not parsed:
+            return {"columns": ["Result"], "rows": [["(0 documents)"]]}
+        if all(isinstance(item, dict) for item in parsed):
+            cols: List[str] = []
+            for doc in parsed[:200]:
+                for k in doc.keys():
+                    if k not in cols:
+                        cols.append(str(k))
+            if "_id" in cols:
+                cols = ["_id"] + [c for c in cols if c != "_id"]
+            rows: List[List[str]] = []
+            for doc in parsed[:200]:
+                row = []
+                for c in cols:
+                    v = doc.get(c)
+                    if v is None:
+                        row.append("null")
+                    elif isinstance(v, (dict, list)):
+                        row.append(json.dumps(v, ensure_ascii=False))
+                    else:
+                        row.append(str(v))
+                rows.append(row)
+            return {"columns": cols, "rows": rows}
+        return {"columns": ["Value"], "rows": [[json.dumps(x, ensure_ascii=False) if isinstance(x, (dict, list)) else str(x)] for x in parsed[:200]]}
+    if isinstance(parsed, dict):
+        return {
+            "columns": ["Field", "Value"],
+            "rows": [
+                [str(k), json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)]
+                for k, v in parsed.items()
+            ],
+        }
+    return {"columns": ["Result"], "rows": [[str(parsed)]]}
+
+
+async def _list_engine_tables(
+    *,
+    engine: str,
+    host: str = "127.0.0.1",
+    port: Optional[int] = None,
+    username: str = "",
+    password: str = "",
+    database: str = "",
+) -> List[str]:
+    low = (engine or "").lower()
+    if "sqlite" in low:
+        dbname = database or "default"
+        db_path = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs", f"{dbname}.db")
+        if not os.path.isfile(db_path):
+            return []
+        try:
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name;")
+            items = [str(r[0]) for r in cur.fetchall()]
+            conn.close()
+            return items
+        except Exception:
+            return []
+    if "maria" in low or "mysql" in low:
+        if not database:
+            return []
+        res = await _run_mariadb_sql("SHOW TABLES;", host=host, port=port or 3306, username=username or "root", password=password, database=database)
+        if not res.get("success"):
+            return []
+        lines = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip()]
+        return lines[1:] if len(lines) > 1 and lines[0].lower().startswith("tables_in_") else lines
+    if "postgres" in low:
+        res = await _run_postgres_sql(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;",
+            host=host,
+            port=port or 5432,
+            username=username or "postgres",
+            password=password,
+            database=database or "postgres",
+            tuples_only=True,
+        )
+        if not res.get("success"):
+            return []
+        return [ln.strip() for ln in res["stdout"].splitlines() if ln.strip() and not ln.strip().startswith("(")]
+    if "mongo" in low:
+        db_target = database or "test"
+        res = await _run_mongo_js(
+            "print(JSON.stringify(db.getCollectionNames().filter(n => !n.startsWith('system.')).sort()))",
+            host=host,
+            port=port or 27017,
+            username=username,
+            password=password,
+            database=db_target,
+        )
+        if not res.get("success"):
+            return []
+        for candidate in reversed([ln.strip() for ln in res["stdout"].splitlines() if ln.strip()]):
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, list):
+                    return [str(x) for x in parsed]
+            except Exception:
+                continue
+        return []
+    if "redis" in low:
+        res = await _run_redis_cmd(["KEYS", "*"], host=host, port=port or 6379, password=password)
+        if not res.get("success"):
+            return []
+        return [ln.strip() for ln in res["stdout"].splitlines() if ln.strip() and not ln.strip().startswith("(empty")][:100]
+    return []
+
+
+@router.post("/tables")
+async def list_database_tables(req: DbLoginRequest, _staff: User = Depends(require_staff)):
+    """List tables (SQL), collections (MongoDB), or keys (Redis) for a specific database."""
+    tables = await _list_engine_tables(
+        engine=req.engine,
+        host=req.host,
+        port=req.port,
+        username=req.username,
+        password=req.password,
+        database=req.database or "",
+    )
+    return {
+        "success": True,
+        "engine": req.engine,
+        "database": req.database or "",
+        "tables": tables,
+    }
+
+
 @router.post("/login-session")
 async def login_database_session(req: DbLoginRequest, _staff: User = Depends(require_staff)):
     low = req.engine.lower()
@@ -2484,7 +2776,9 @@ async def login_database_session(req: DbLoginRequest, _staff: User = Depends(req
         db_dir = os.path.join(settings.PROJECTS_DIR, "sqlite_dbs")
         os.makedirs(db_dir, exist_ok=True)
         dbs = [f[:-3] for f in os.listdir(db_dir) if f.endswith(".db")]
-        return {"success": True, "databases": dbs, "version": sqlite3.sqlite_version, "message": f"Connected to local SQLite ({len(dbs)} database files)."}
+        selected_db = req.database or (dbs[0] if dbs else "")
+        tables = await _list_engine_tables(engine="SQLite", database=selected_db) if selected_db else []
+        return {"success": True, "databases": dbs, "tables": tables, "version": sqlite3.sqlite_version, "message": f"Connected to local SQLite ({len(dbs)} database files)."}
 
     if "maria" in low or "mysql" in low:
         port = req.port or 3306
@@ -2496,7 +2790,8 @@ async def login_database_session(req: DbLoginRequest, _staff: User = Depends(req
         lines = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip()]
         version = lines[1] if len(lines) > 1 and not lines[1].startswith("Database") else "MariaDB/MySQL"
         db_list = [ln for ln in lines if ln not in ("VERSION()", "Database", version)]
-        return {"success": True, "databases": db_list, "version": version, "message": f"Authenticated as '{req.username}' on {req.engine} ({len(db_list)} databases)."}
+        tables = await _list_engine_tables(engine=req.engine, host=req.host, port=port, username=req.username, password=req.password, database=req.database or "") if req.database else []
+        return {"success": True, "databases": db_list, "tables": tables, "version": version, "message": f"Authenticated as '{req.username}' on {req.engine} ({len(db_list)} databases)."}
 
     if "postgres" in low:
         port = req.port or 5432
@@ -2506,7 +2801,56 @@ async def login_database_session(req: DbLoginRequest, _staff: User = Depends(req
         if req.host in ("127.0.0.1", "localhost", "::1", "") and req.username.lower() == "postgres" and req.password:
             _save_db_admin_cred("postgresql", req.username, req.password)
         db_list = [ln.strip() for ln in res["stdout"].splitlines() if ln.strip() and not ln.strip().startswith("(")]
-        return {"success": True, "databases": db_list, "version": "PostgreSQL", "message": f"Authenticated as '{req.username}' on PostgreSQL."}
+        tables = await _list_engine_tables(engine="PostgreSQL", host=req.host, port=port, username=req.username, password=req.password, database=req.database or "postgres")
+        return {"success": True, "databases": db_list, "tables": tables, "version": "PostgreSQL", "message": f"Authenticated as '{req.username}' on PostgreSQL."}
+
+    if "mongo" in low:
+        port = req.port or 27017
+        js = (
+            "const ver = db.version();"
+            "let dbs = [];"
+            "try { dbs = db.adminCommand({ listDatabases: 1, nameOnly: true }).databases.map(d => d.name); } catch (e) { dbs = [db.getName()]; }"
+            "const cols = db.getCollectionNames().filter(n => !n.startsWith('system.')).sort();"
+            "print(JSON.stringify({ version: ver, databases: dbs, tables: cols }));"
+        )
+        res = await _run_mongo_js(js, host=req.host, port=port, username=req.username, password=req.password, database=req.database or "admin")
+        if not res.get("success"):
+            raise HTTPException(status_code=401, detail=res.get("stderr") or res.get("stdout") or "MongoDB authentication failed.")
+        info: Dict[str, Any] = {}
+        for candidate in reversed([ln.strip() for ln in (res.get("stdout") or "").splitlines() if ln.strip()]):
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, dict):
+                    info = parsed
+                    break
+            except Exception:
+                continue
+        db_list = [str(x) for x in (info.get("databases") or ([req.database] if req.database else ["admin"]))]
+        if req.database and req.database not in db_list:
+            db_list.insert(0, req.database)
+        cols = [str(x) for x in (info.get("tables") or [])]
+        ver = str(info.get("version") or "MongoDB")
+        return {
+            "success": True,
+            "databases": db_list,
+            "tables": cols,
+            "version": ver,
+            "message": f"Connected to MongoDB {ver} ({len(cols)} collection(s) in '{req.database or db_list[0]}').",
+        }
+
+    if "redis" in low:
+        port = req.port or 6379
+        ping_res = await _run_redis_cmd(["PING"], host=req.host, port=port, password=req.password)
+        if not ping_res.get("success") or "PONG" not in (ping_res.get("stdout") or "").upper():
+            raise HTTPException(status_code=401, detail=ping_res.get("stderr") or ping_res.get("stdout") or "Redis authentication failed.")
+        keys = await _list_engine_tables(engine="Redis", host=req.host, port=port, password=req.password)
+        return {
+            "success": True,
+            "databases": ["0"],
+            "tables": keys,
+            "version": "Redis",
+            "message": f"Connected to Redis ({len(keys)} key(s) found).",
+        }
 
     raise HTTPException(status_code=400, detail=f"Interactive login not implemented for {req.engine}")
 
@@ -2552,6 +2896,53 @@ async def execute_database_query(req: DbQueryRequest, _staff: User = Depends(req
             raise HTTPException(status_code=400, detail=res["stderr"] or "PostgreSQL query error")
         parsed = _parse_tab_table(res["stdout"], skip_last_row_count=True)
         return {"success": True, **parsed, "raw_output": res["stdout"], "message": "Query executed cleanly."}
+
+    if "mongo" in low:
+        wrapped_js = (
+            f"const __cpRes = (() => {{ return ({q}); }})();"
+            "if (__cpRes && typeof __cpRes.toArray === 'function') { print(JSON.stringify(__cpRes.limit ? __cpRes.limit(100).toArray() : __cpRes.toArray())); }"
+            "else { print(JSON.stringify(__cpRes ?? null)); }"
+        )
+        res = await _run_mongo_js(
+            wrapped_js,
+            host=req.host,
+            port=req.port or 27017,
+            username=req.username,
+            password=req.password,
+            database=req.database or "test",
+        )
+        if not res.get("success"):
+            # Fallback to raw eval for multi-statement MongoDB scripts
+            res = await _run_mongo_js(
+                q,
+                host=req.host,
+                port=req.port or 27017,
+                username=req.username,
+                password=req.password,
+                database=req.database or "test",
+            )
+            if not res.get("success"):
+                raise HTTPException(status_code=400, detail=res.get("stderr") or res.get("stdout") or "MongoDB query error")
+        parsed = _mongo_json_to_table(res.get("stdout") or "")
+        return {"success": True, **parsed, "raw_output": res.get("stdout") or "", "message": "MongoDB query executed cleanly."}
+
+    if "redis" in low:
+        import shlex
+        try:
+            cmd_parts = shlex.split(q)
+        except Exception:
+            cmd_parts = q.split()
+        res = await _run_redis_cmd(cmd_parts, host=req.host, port=req.port or 6379, password=req.password)
+        if not res.get("success"):
+            raise HTTPException(status_code=400, detail=res.get("stderr") or res.get("stdout") or "Redis command error")
+        lines = [ln for ln in (res.get("stdout") or "").splitlines() if ln != ""]
+        return {
+            "success": True,
+            "columns": ["Result"],
+            "rows": [[ln] for ln in lines[:200]],
+            "raw_output": res.get("stdout") or "",
+            "message": f"Redis command executed ({len(lines)} line(s)).",
+        }
 
     raise HTTPException(status_code=400, detail=f"Query runner unsupported for {req.engine}")
 

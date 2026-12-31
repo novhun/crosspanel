@@ -1,9 +1,27 @@
 import { ApiError } from "@/types/api.types";
+import { loadingBar } from "@/lib/loadingBar";
 
 const BASE_URL = (import.meta.env["VITE_API_URL"] as string) || "/api";
 
 interface RequestOptions extends RequestInit {
   timeoutMs?: number | undefined;
+  silent?: boolean | undefined;
+}
+
+const SILENT_POLL_PATH_PREFIXES = [
+  "/tasks",
+  "/info",
+  "/system/status",
+  "/system/io-stats",
+];
+
+function isSilentBackgroundPoll(endpoint: string, method: string, explicitSilent?: boolean): boolean {
+  if (explicitSilent !== undefined) return explicitSilent;
+  if (method.toUpperCase() !== "GET") return false;
+  const pathOnly = endpoint.split("?")[0] || endpoint;
+  return SILENT_POLL_PATH_PREFIXES.some(
+    (prefix) => pathOnly === prefix || pathOnly.startsWith(`${prefix}/`)
+  );
 }
 
 function extractErrorMessage(errorDetail: unknown, fallback: string): string {
@@ -44,13 +62,18 @@ function extractErrorMessage(errorDetail: unknown, fallback: string): string {
 }
 
 async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-  const { timeoutMs = 60000, headers, ...customConfig } = options;
+  const { timeoutMs = 60000, silent, headers, ...customConfig } = options;
 
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
 
   const cleanEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
   const url = `${BASE_URL}${cleanEndpoint}`;
+  const method = String(customConfig.method || "GET").toUpperCase();
+  const trackLoading =
+    typeof window !== "undefined" &&
+    import.meta.env.MODE !== "test" &&
+    !isSilentBackgroundPoll(cleanEndpoint, method, silent);
 
   const token = typeof window !== "undefined" ? localStorage.getItem("cp_token") : null;
 
@@ -64,6 +87,8 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
     signal: controller.signal,
     ...customConfig,
   };
+
+  if (trackLoading) loadingBar.requestStart();
 
   try {
     const response = await fetch(url, config);
@@ -118,6 +143,8 @@ async function request<T>(endpoint: string, options: RequestOptions = {}): Promi
       } as ApiError;
     }
     throw err;
+  } finally {
+    if (trackLoading) loadingBar.requestEnd();
   }
 }
 

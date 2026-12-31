@@ -181,13 +181,16 @@ export interface UpdateApplyResponse {
 export const systemApi = {
   getStatus: () => apiClient.get<SystemStatus>("/system/status"),
 
-  getMetricsHistory: (params: { range?: string; start_date?: string; end_date?: string } = {}) => {
+  getMetricsHistory: (
+    params: { range?: string; start_date?: string; end_date?: string } = {},
+    options?: { silent?: boolean }
+  ) => {
     const qs = new URLSearchParams();
     if (params.range) qs.set("range", params.range);
     if (params.start_date) qs.set("start_date", params.start_date);
     if (params.end_date) qs.set("end_date", params.end_date);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return apiClient.get<MetricsHistoryResponse>(`/system/metrics/history${suffix}`);
+    return apiClient.get<MetricsHistoryResponse>(`/system/metrics/history${suffix}`, options);
   },
 
   triggerMetricsSample: () =>

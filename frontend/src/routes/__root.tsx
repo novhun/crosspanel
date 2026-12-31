@@ -14,6 +14,7 @@ import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 import { AppShell } from "@/components/cp/AppShell";
 import { GlobalConfirmDialog } from "@/components/cp/ConfirmActionDialog";
+import { GlobalLoadingBar } from "@/components/cp/GlobalLoadingBar";
 import { Toaster } from "@/components/ui/sonner";
 
 function NotFoundComponent() {
@@ -127,6 +128,7 @@ function RootComponent() {
 
   return (
     <QueryClientProvider client={queryClient}>
+      <GlobalLoadingBar />
       {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
       <AppShell>
         <Outlet />

@@ -144,7 +144,10 @@ export function MetricsMonitorPanel({ onDataChanged }: MetricsMonitorPanelProps)
           if (opts.start) queryParams.start_date = opts.start;
           if (opts.end) queryParams.end_date = opts.end;
         }
-        const res = await systemApi.getMetricsHistory(queryParams);
+        const res = await systemApi.getMetricsHistory(
+          queryParams,
+          opts.silent ? { silent: true } : undefined
+        );
         setData(res);
         if (res.retention_days && !opts.silent) {
           setPruneDays(String(res.retention_days));

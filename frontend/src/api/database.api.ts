@@ -294,8 +294,21 @@ export const databaseApi = {
     password: string;
     database?: string | undefined;
   }) =>
-    apiClient.post<{ success: boolean; databases: string[]; version: string; message: string }>(
+    apiClient.post<{ success: boolean; databases: string[]; tables?: string[]; version: string; message: string }>(
       "/database/login-session",
+      payload
+    ),
+
+  listTables: (payload: {
+    engine: string;
+    host: string;
+    port?: number | undefined;
+    username: string;
+    password: string;
+    database?: string | undefined;
+  }) =>
+    apiClient.post<{ success: boolean; engine: string; database: string; tables: string[] }>(
+      "/database/tables",
       payload
     ),
 

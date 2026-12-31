@@ -13,21 +13,26 @@ import {
   EyeOff,
   Globe,
   KeyRound,
+  LayoutGrid,
   Link2,
+  List,
   Loader2,
   Play,
   Plus,
   RefreshCw,
   RotateCw,
+  Search,
   Settings2,
   ShieldCheck,
   Sparkles,
   Square,
   SquareTerminal,
+  Table2,
   Terminal,
   Trash2,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -138,6 +143,17 @@ export function DatabasesWorkspace() {
   const [tab, setTab] = useState("configuration");
   const [searchDb, setSearchDb] = useState("");
   const [engineFilter, setEngineFilter] = useState("All");
+  const [dbViewMode, setDbViewMode] = useState<"card" | "list">(() => {
+    if (typeof window === "undefined" || typeof localStorage === "undefined" || typeof localStorage.getItem !== "function") {
+      return "card";
+    }
+    try {
+      return localStorage.getItem("cp_databases_view_mode") === "list" ? "list" : "card";
+    } catch {
+      return "card";
+    }
+  });
+  const [dbSortBy, setDbSortBy] = useState<"name" | "size" | "tables" | "engine">("name");
   const [draft, setDraft] = useState<DatabaseEngine>();
   const [draftConfigPath, setDraftConfigPath] = useState("");
   const [draftOriginalConfig, setDraftOriginalConfig] = useState("");
@@ -176,6 +192,9 @@ export function DatabasesWorkspace() {
   });
   const [sessionConnected, setSessionConnected] = useState(false);
   const [sessionDatabases, setSessionDatabases] = useState<string[]>([]);
+  const [sessionTables, setSessionTables] = useState<string[]>([]);
+  const [selectedTable, setSelectedTable] = useState("");
+  const [isLoadingTables, setIsLoadingTables] = useState(false);
   const [sessionVersion, setSessionVersion] = useState("");
   const [sqlText, setSqlText] = useState("SHOW TABLES;");
   const [sqlResult, setSqlResult] = useState<{ columns: string[]; rows: string[][]; message: string } | null>(null);
@@ -609,51 +628,53 @@ export function DatabasesWorkspace() {
     }
   }
 
-  async function handleLiveLogin(e?: React.FormEvent) {
-    if (e) e.preventDefault();
-    try {
-      const res = await databaseApi.loginSession({
-        engine: loginForm.engine,
-        host: loginForm.host,
-        port: Number(loginForm.port) || undefined,
-        username: loginForm.username,
-        password: loginForm.password,
-        database: loginForm.database,
-      });
-      setSessionConnected(true);
-      setSessionDatabases(res.databases || []);
-      setSessionVersion(res.version || "");
-      setSqlText(
-        loginForm.engine === "PostgreSQL"
-          ? "SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database WHERE datistemplate = false;"
-          : loginForm.engine === "SQLite"
-          ? "SELECT name, type FROM sqlite_master;"
-          : "SHOW TABLES;"
-      );
-      toast.success(res.message);
-      await loadLiveDatabaseData();
-    } catch (err: any) {
-      setSessionConnected(false);
-      const detail = (err?.detail as any)?.detail || err?.message || "Login failed";
-      toast.error(detail);
+  function defaultQueryForEngine(engineName: string): string {
+    const low = engineName.toLowerCase();
+    if (low.includes("mongo")) return "db.getCollectionNames()";
+    if (low.includes("redis")) return "KEYS *";
+    if (low.includes("postgres")) {
+      return "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename;";
     }
+    if (low.includes("sqlite")) return "SELECT name, type FROM sqlite_master WHERE type='table';";
+    return "SHOW TABLES;";
   }
 
-  async function handleRunSql() {
+  function previewQueryForObject(engineName: string, objectName: string): string {
+    const low = engineName.toLowerCase();
+    if (low.includes("mongo")) {
+      const safe = objectName.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      return `db.getCollection('${safe}').find().limit(50).toArray()`;
+    }
+    if (low.includes("redis")) {
+      const safe = objectName.replace(/"/g, '\\"');
+      return `GET "${safe}"`;
+    }
+    if (low.includes("postgres") || low.includes("sqlite")) {
+      const safe = objectName.replace(/"/g, '""');
+      return `SELECT * FROM "${safe}" LIMIT 50;`;
+    }
+    const safe = objectName.replace(/`/g, "``");
+    return `SELECT * FROM \`${safe}\` LIMIT 50;`;
+  }
+
+  async function runQueryWithParams(
+    form: typeof loginForm,
+    queryText: string,
+    silentToast = false
+  ) {
     setIsRunningSql(true);
     try {
       const res = await databaseApi.runQuery({
-        engine: loginForm.engine,
-        host: loginForm.host,
-        port: Number(loginForm.port) || undefined,
-        username: loginForm.username,
-        password: loginForm.password,
-        database: loginForm.database,
-        query: sqlText,
+        engine: form.engine,
+        host: form.host,
+        port: Number(form.port) || undefined,
+        username: form.username,
+        password: form.password,
+        database: form.database,
+        query: queryText,
       });
       setSqlResult({ columns: res.columns || [], rows: res.rows || [], message: res.message });
-      toast.success(res.message);
-      await loadLiveDatabaseData();
+      if (!silentToast) toast.success(res.message);
     } catch (err: any) {
       const detail = (err?.detail as any)?.detail || err?.message || "Query error";
       toast.error(detail);
@@ -662,9 +683,77 @@ export function DatabasesWorkspace() {
     }
   }
 
+  async function refreshTablesForDb(form: typeof loginForm, dbName: string) {
+    setIsLoadingTables(true);
+    try {
+      const res = await databaseApi.listTables({
+        engine: form.engine,
+        host: form.host,
+        port: Number(form.port) || undefined,
+        username: form.username,
+        password: form.password,
+        database: dbName,
+      });
+      setSessionTables(res.tables || []);
+      setSelectedTable("");
+    } catch {
+      setSessionTables([]);
+    } finally {
+      setIsLoadingTables(false);
+    }
+  }
+
+  async function connectAndExplore(form: typeof loginForm, autoPreviewFirst = false) {
+    setLoginForm(form);
+    setLoginModalOpen(true);
+    setSqlResult(null);
+    setSelectedTable("");
+    try {
+      const res = await databaseApi.loginSession({
+        engine: form.engine,
+        host: form.host,
+        port: Number(form.port) || undefined,
+        username: form.username,
+        password: form.password,
+        database: form.database,
+      });
+      setSessionConnected(true);
+      setSessionDatabases(res.databases || []);
+      const tables = res.tables || [];
+      setSessionTables(tables);
+      setSessionVersion(res.version || "");
+      const initialQuery =
+        autoPreviewFirst && tables[0]
+          ? previewQueryForObject(form.engine, tables[0])
+          : defaultQueryForEngine(form.engine);
+      setSqlText(initialQuery);
+      if (autoPreviewFirst && tables[0]) {
+        setSelectedTable(tables[0]);
+        await runQueryWithParams(form, initialQuery, true);
+      }
+      toast.success(res.message);
+      await loadLiveDatabaseData();
+    } catch (err: any) {
+      setSessionConnected(false);
+      setSessionTables([]);
+      const detail = (err?.detail as any)?.detail || err?.message || "Login failed";
+      toast.error(detail);
+    }
+  }
+
+  async function handleLiveLogin(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    await connectAndExplore(loginForm, false);
+  }
+
+  async function handleRunSql() {
+    await runQueryWithParams(loginForm, sqlText, false);
+    await loadLiveDatabaseData();
+  }
+
   const CREATABLE_DB_ENGINES = new Set(["MariaDB", "PostgreSQL", "SQLite", "MongoDB"]);
   const USER_CAPABLE_ENGINES = new Set(["MariaDB", "PostgreSQL"]);
-  const SQL_CONSOLE_ENGINES = new Set(["MariaDB", "PostgreSQL", "SQLite"]);
+  const SQL_CONSOLE_ENGINES = new Set(["MariaDB", "PostgreSQL", "SQLite", "MongoDB", "Redis"]);
 
   const installedCreatableEngines = engines.filter(
     (e) => e.installed && CREATABLE_DB_ENGINES.has(e.name)
@@ -696,8 +785,26 @@ export function DatabasesWorkspace() {
       setLoginForm((prev) => ({
         ...prev,
         engine: first.name,
-        port: first.name === "PostgreSQL" ? "5432" : first.name === "SQLite" ? "0" : "3306",
-        username: first.name === "PostgreSQL" ? "postgres" : first.name === "SQLite" ? "local" : "root",
+        port:
+          first.name === "PostgreSQL"
+            ? "5432"
+            : first.name === "MongoDB"
+            ? "27017"
+            : first.name === "Redis"
+            ? "6379"
+            : first.name === "SQLite"
+            ? "0"
+            : "3306",
+        username:
+          first.name === "PostgreSQL"
+            ? "postgres"
+            : first.name === "MongoDB"
+            ? "admin"
+            : first.name === "Redis"
+            ? "default"
+            : first.name === "SQLite"
+            ? "local"
+            : "root",
       }));
     }
   }, [engines, loginForm.engine]);
@@ -879,12 +986,70 @@ export function DatabasesWorkspace() {
     ? rows.reduce((sum, row) => sum + (sampleSizes[row.values['name'] ?? ""] ?? 16), 0)
     : Number(liveDbs.reduce((sum, db) => sum + (db.size_mb || 0), 0).toFixed(2));
 
-  const filteredLiveDbs = liveDbs.filter((d) => {
-    const matchesQuery = `${d.name} ${d.engine} ${d.user}`.toLowerCase().includes(searchDb.trim().toLowerCase());
-    const matchesEngine = engineFilter === "All" || d.engine.toLowerCase() === engineFilter.toLowerCase();
-    return matchesQuery && matchesEngine;
-  });
-  const liveEngineNames = Array.from(new Set(liveDbs.map((d) => d.engine))).sort();
+  const filteredLiveDbs = liveDbs
+    .filter((d) => {
+      const q = searchDb.trim().toLowerCase();
+      const matchesQuery =
+        !q ||
+        `${d.name} ${d.engine} ${d.user} ${d.host || ""} ${d.port || ""}`.toLowerCase().includes(q);
+      const matchesEngine = engineFilter === "All" || d.engine.toLowerCase() === engineFilter.toLowerCase();
+      return matchesQuery && matchesEngine;
+    })
+    .sort((a, b) => {
+      if (dbSortBy === "size") return (b.size_mb ?? 0) - (a.size_mb ?? 0);
+      if (dbSortBy === "tables") return (b.tables_count ?? 0) - (a.tables_count ?? 0);
+      if (dbSortBy === "engine") return a.engine.localeCompare(b.engine) || a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name);
+    });
+  const liveEngineCounts = liveDbs.reduce<Record<string, number>>((acc, d) => {
+    acc[d.engine] = (acc[d.engine] || 0) + 1;
+    return acc;
+  }, {});
+  const liveEngineNames = Object.keys(liveEngineCounts).sort();
+  const hasActiveDbFilter = Boolean(searchDb.trim() || engineFilter !== "All");
+
+  function setPersistedDbViewMode(mode: "card" | "list") {
+    setDbViewMode(mode);
+    if (typeof window !== "undefined") {
+      try {
+        localStorage.setItem("cp_databases_view_mode", mode);
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }
+
+  function openDbExplorer(db: ManagedDatabaseRecord) {
+    const engLow = db.engine.toLowerCase();
+    const defaultPort = engLow.includes("postgres")
+      ? "5432"
+      : engLow.includes("mongo")
+      ? "27017"
+      : engLow.includes("redis")
+      ? "6379"
+      : engLow.includes("sqlite")
+      ? "0"
+      : "3306";
+    void connectAndExplore(
+      {
+        engine: db.engine,
+        host: db.host || "127.0.0.1",
+        port: String(db.port || defaultPort),
+        username:
+          db.user ||
+          (engLow.includes("postgres")
+            ? "postgres"
+            : engLow.includes("mongo")
+            ? "admin"
+            : engLow.includes("redis")
+            ? "default"
+            : "root"),
+        password: db.password || "",
+        database: db.name,
+      },
+      true
+    );
+  }
   const runningEngineCount = engines.filter((e) => e.installed && e.auto).length;
   const installedEngineCount = engines.filter((e) => e.installed).length;
   const crossdataTool = tools.find((t) => t.id === "crossdata");
@@ -925,7 +1090,7 @@ export function DatabasesWorkspace() {
                   </Button>
                 )}
                 <Button size="sm" variant="outline" onClick={() => setLoginModalOpen(true)}>
-                  <Terminal />SQL Console
+                  <Table2 />Table &amp; Query Explorer
                 </Button>
               </>
             )}
@@ -976,7 +1141,15 @@ export function DatabasesWorkspace() {
             icon: Box,
             tone: "text-success",
             badgeBg: "border-success/30 bg-success/10",
-            detail: `${runningEngineCount} running · SQL & NoSQL`,
+            detail: `${runningEngineCount} running · Click to control`,
+            onClick: !isSubAccountUser
+              ? () => {
+                  setTab("configuration");
+                  setTimeout(() => {
+                    document.getElementById("database-engines")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }, 50);
+                }
+              : undefined,
           },
           {
             label: "CrossData SSO",
@@ -1219,18 +1392,93 @@ export function DatabasesWorkspace() {
             />
           ) : (
             <section>
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-lg font-semibold text-foreground">
-                    {isSubAccountUser ? "My Databases" : "Managed Databases"}{" "}
-                    <span className="ml-1 text-sm font-normal text-muted-foreground">({filteredLiveDbs.length})</span>
-                  </h2>
-                  <p className="text-xs text-muted-foreground">One-click CrossData SSO sign-in, credentials, SQL console, and copyable connection URIs.</p>
+              <div className="mb-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-foreground">
+                      {isSubAccountUser ? "My Databases" : "Managed Databases"}{" "}
+                      <span className="ml-1 text-sm font-normal text-muted-foreground">
+                        ({filteredLiveDbs.length}{hasActiveDbFilter ? ` of ${liveDbs.length}` : ""})
+                      </span>
+                    </h2>
+                    <p className="text-xs text-muted-foreground">One-click CrossData SSO sign-in, credentials, table/collection explorer, and copyable connection URIs.</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex rounded-lg border border-border bg-secondary/40 p-0.5" role="group" aria-label="Database view mode">
+                      <button
+                        type="button"
+                        onClick={() => setPersistedDbViewMode("card")}
+                        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                          dbViewMode === "card"
+                            ? "bg-primary text-primary-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                        title="Card view"
+                        aria-pressed={dbViewMode === "card"}
+                      >
+                        <LayoutGrid className="size-3.5" />Cards
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPersistedDbViewMode("list")}
+                        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                          dbViewMode === "list"
+                            ? "bg-primary text-primary-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                        title="List view"
+                        aria-pressed={dbViewMode === "list"}
+                      >
+                        <List className="size-3.5" />List
+                      </button>
+                    </div>
+                    <Button
+                      size="sm"
+                      disabled={Boolean(isSubAccountUser && subDbQuota && (!subDbQuota.enabled || subDbQuota.used >= subDbQuota.limit))}
+                      onClick={() => setCreateDbOpen(true)}
+                    >
+                      <Plus className="mr-1 size-3.5" />New Database
+                    </Button>
+                  </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {liveEngineNames.length > 1 && (
+
+                {/* Search, Engine Filter Pills, and Sort Toolbar */}
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/80 bg-card/60 p-2.5">
+                  <div className="relative min-w-[200px] flex-1 sm:max-w-xs">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                    <input
+                      aria-label="Search databases"
+                      placeholder="Search name, engine, user, host..."
+                      className={`${inputCls} h-8 pl-8 pr-7 text-xs`}
+                      value={searchDb}
+                      onChange={(e) => setSearchDb(e.target.value)}
+                    />
+                    {searchDb && (
+                      <button
+                        type="button"
+                        aria-label="Clear search"
+                        onClick={() => setSearchDb("")}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {liveEngineNames.length > 0 && (
                     <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border bg-secondary/30 p-0.5">
-                      {["All", ...liveEngineNames].map((eng) => (
+                      <button
+                        type="button"
+                        onClick={() => setEngineFilter("All")}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                          engineFilter === "All"
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        All <span className="ml-0.5 font-mono text-[10px] opacity-80">{liveDbs.length}</span>
+                      </button>
+                      {liveEngineNames.map((eng) => (
                         <button
                           key={eng}
                           type="button"
@@ -1241,24 +1489,38 @@ export function DatabasesWorkspace() {
                               : "text-muted-foreground hover:text-foreground"
                           }`}
                         >
-                          {eng}
+                          {eng} <span className="ml-0.5 font-mono text-[10px] opacity-80">{liveEngineCounts[eng]}</span>
                         </button>
                       ))}
                     </div>
                   )}
-                  <input
-                    aria-label="Search databases"
-                    placeholder="Search databases, engine, user..."
-                    className={`${inputCls} w-56`}
-                    value={searchDb}
-                    onChange={(e) => setSearchDb(e.target.value)}
-                  />
-                  <Button
-                    disabled={Boolean(isSubAccountUser && subDbQuota && (!subDbQuota.enabled || subDbQuota.used >= subDbQuota.limit))}
-                    onClick={() => setCreateDbOpen(true)}
-                  >
-                    <Plus />New Database
-                  </Button>
+
+                  <div className="ml-auto flex items-center gap-2">
+                    <select
+                      aria-label="Sort databases"
+                      className={`${inputCls} h-8 w-auto min-w-[130px] text-xs`}
+                      value={dbSortBy}
+                      onChange={(e) => setDbSortBy(e.target.value as "name" | "size" | "tables" | "engine")}
+                    >
+                      <option value="name">Sort: Name (A–Z)</option>
+                      <option value="engine">Sort: Engine</option>
+                      <option value="size">Sort: Largest Size</option>
+                      <option value="tables">Sort: Most Tables</option>
+                    </select>
+                    {hasActiveDbFilter && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        onClick={() => {
+                          setSearchDb("");
+                          setEngineFilter("All");
+                        }}
+                      >
+                        <X className="mr-1 size-3" />Reset
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1297,10 +1559,195 @@ export function DatabasesWorkspace() {
               {filteredLiveDbs.length === 0 ? (
                 <div className="rounded-2xl border border-dashed border-border bg-card/40 py-14 text-center">
                   <Database className="mx-auto mb-3 size-8 text-muted-foreground/50" />
-                  <p className="text-sm font-medium text-foreground">No databases found</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Click <strong>New Database</strong> to provision a database with credentials, URI, and 1-click CrossData SSO.
+                  <p className="text-sm font-medium text-foreground">
+                    {hasActiveDbFilter ? "No matching databases" : "No databases found"}
                   </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {hasActiveDbFilter
+                      ? "Try adjusting your search query or engine filter."
+                      : "Click New Database to provision a database with credentials, URI, and 1-click CrossData SSO."}
+                  </p>
+                  {hasActiveDbFilter && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="mt-4"
+                      onClick={() => {
+                        setSearchDb("");
+                        setEngineFilter("All");
+                      }}
+                    >
+                      Clear Filters
+                    </Button>
+                  )}
+                </div>
+              ) : dbViewMode === "list" ? (
+                <div className="overflow-hidden rounded-2xl border border-border bg-card/90 shadow-sm">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-border bg-secondary/35 text-[11px] uppercase tracking-wider text-muted-foreground">
+                          <th className="px-4 py-3 font-medium">Database</th>
+                          <th className="px-3 py-3 font-medium">Engine</th>
+                          <th className="px-3 py-3 font-medium">Credentials</th>
+                          <th className="px-3 py-3 font-medium">Endpoint &amp; Size</th>
+                          <th className="px-4 py-3 text-right font-medium">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border/70">
+                        {filteredLiveDbs.map((db) => {
+                          const key = `${db.engine}:${db.name}`;
+                          const revealed = Boolean(revealedDbs[key]);
+                          const connStr = db.connection_string || "";
+                          const isSqlite = db.engine.toLowerCase().includes("sqlite");
+                          const canLaunchSso = Boolean(crossdataTool?.installed || crossdataTool?.external_url || isSubAccountUser);
+                          return (
+                            <tr key={key} className="transition-colors hover:bg-accent/35">
+                              <td className="px-4 py-3">
+                                <div className="flex items-center gap-2.5">
+                                  <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-border/80 bg-secondary/40">
+                                    <SkillIcon name={engineSkillKey(db.engine)} size={18} />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className="max-w-[180px] truncate font-mono text-sm font-semibold text-foreground" title={db.name}>
+                                      {db.name}
+                                    </p>
+                                    {connStr && (
+                                      <button
+                                        type="button"
+                                        onClick={() => copyText("Connection string", connStr)}
+                                        className="mt-0.5 inline-flex items-center gap-1 font-mono text-[10px] text-cyan hover:underline"
+                                        title={revealed ? connStr : maskConnStr(connStr, db.password)}
+                                      >
+                                        <Copy className="size-2.5" />Copy URI
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="px-3 py-3">
+                                <Pill tone="primary">{db.engine}</Pill>
+                              </td>
+                              <td className="px-3 py-3 font-mono">
+                                <div className="text-foreground">{db.user}</div>
+                                <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                  <span>{db.password ? (revealed ? db.password : "••••••••") : "(none)"}</span>
+                                  {db.password !== undefined && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setRevealedDbs((r) => ({ ...r, [key]: !r[key] }))}
+                                      className="text-cyan hover:underline"
+                                      title={revealed ? "Hide password" : "Show password"}
+                                    >
+                                      {revealed ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="px-3 py-3">
+                                <div className="font-mono text-foreground/90">
+                                  {db.port > 0 ? `${db.host}:${db.port}` : "local SQLite"}
+                                </div>
+                                <div className="mt-0.5 text-[11px] text-muted-foreground">
+                                  <span className="font-mono text-foreground">{db.size_mb ?? 0}</span> MB ·{" "}
+                                  <span className="font-mono text-foreground">{db.tables_count ?? 0}</span>{" "}
+                                  {db.engine.toLowerCase().includes("mongo") ? "collections" : "tables"}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3">
+                                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                  {!isSqlite ? (
+                                    <Button
+                                      size="sm"
+                                      variant="default"
+                                      className="h-7 px-2.5 text-[11px]"
+                                      disabled={busyTool === "crossdata:install"}
+                                      onClick={async () => {
+                                        if (canLaunchSso) {
+                                          await launchDatabaseWebAdmin(db, "crossdata");
+                                        } else if (crossdataTool) {
+                                          await handleToolInstall(crossdataTool);
+                                        } else {
+                                          await launchDatabaseWebAdmin(db, "crossdata");
+                                        }
+                                      }}
+                                    >
+                                      <ShieldCheck className="mr-1 size-3" />
+                                      {canLaunchSso ? "CrossData SSO" : "Install SSO"}
+                                    </Button>
+                                  ) : (
+                                    <Button
+                                      size="sm"
+                                      variant="default"
+                                      className="h-7 px-2.5 text-[11px]"
+                                      onClick={() => launchDatabaseWebAdmin(db)}
+                                    >
+                                      <ExternalLink className="mr-1 size-3" />Adminer
+                                    </Button>
+                                  )}
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2 text-[11px]"
+                                    onClick={() => openDbExplorer(db)}
+                                  >
+                                    <Table2 className="mr-1 size-3" />
+                                    {db.engine.toLowerCase().includes("mongo")
+                                      ? "Collections"
+                                      : db.engine.toLowerCase().includes("redis")
+                                      ? "Keys"
+                                      : "Tables"}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-7 px-2 text-[11px]"
+                                    onClick={() => setLiveDetails(db)}
+                                    title="Credentials & .env"
+                                  >
+                                    <Cable className="size-3.5" />
+                                  </Button>
+                                  {!isSqlite && (
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      className="h-7 px-2 text-[11px]"
+                                      onClick={() => {
+                                        setChangePwTarget({ engine: db.engine, username: db.user, dbName: db.name });
+                                        setChangePwForm({ newPassword: "" });
+                                      }}
+                                      title="Change password"
+                                    >
+                                      <KeyRound className="size-3.5" />
+                                    </Button>
+                                  )}
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-7 px-2 text-[11px]"
+                                    disabled={isBackingUp}
+                                    onClick={() => backupLive(db.name)}
+                                    title="Create backup"
+                                  >
+                                    {isBackingUp ? <Loader2 className="size-3.5 animate-spin" /> : <Archive className="size-3.5" />}
+                                  </Button>
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-7 w-7 p-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                                    title={`Delete ${db.name}`}
+                                    onClick={() => setDeleteTarget(db)}
+                                  >
+                                    <Trash2 className="size-3.5" />
+                                  </Button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               ) : (
                 <div className="grid gap-4 xl:grid-cols-2">
@@ -1459,19 +1906,14 @@ export function DatabasesWorkspace() {
                             size="sm"
                             variant="outline"
                             className="h-8 px-2.5 text-xs"
-                            onClick={() => {
-                              setLoginForm({
-                                engine: db.engine,
-                                host: db.host || "127.0.0.1",
-                                port: String(db.port || 0),
-                                username: db.user || (db.engine === "PostgreSQL" ? "postgres" : "root"),
-                                password: db.password || "",
-                                database: db.name,
-                              });
-                              setLoginModalOpen(true);
-                            }}
+                            onClick={() => openDbExplorer(db)}
                           >
-                            <Terminal className="mr-1 size-3.5" />SQL
+                            <Table2 className="mr-1 size-3.5" />
+                            {db.engine.toLowerCase().includes("mongo")
+                              ? "Collections"
+                              : db.engine.toLowerCase().includes("redis")
+                              ? "Keys"
+                              : "Tables / SQL"}
                           </Button>
                           <Button
                             size="sm"
@@ -1519,11 +1961,11 @@ export function DatabasesWorkspace() {
           {/* Compact Database Engines & Users Sections */}
           {!isSubAccountUser && (
             <>
-              <section>
+              <section id="database-engines" className="scroll-mt-20">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="font-display text-base font-semibold text-foreground">Database Engines</h2>
-                    <p className="text-xs text-muted-foreground">Live host &amp; container database servers across Native OS and Docker.</p>
+                    <h2 className="font-display text-base font-semibold text-foreground">Database Engines &amp; Server Controls</h2>
+                    <p className="text-xs text-muted-foreground">Start, stop, configure, or inspect MongoDB, MariaDB, PostgreSQL, Redis, and SQLite servers.</p>
                   </div>
                   <Button size="sm" variant="outline" onClick={() => setTab("installation")}>
                     <Plus className="mr-1 size-3.5" />Install Engine
@@ -2458,16 +2900,16 @@ export function DatabasesWorkspace() {
         </DialogContent>
       </Dialog>
 
-      {/* Live Database Login & SQL Query Console */}
+      {/* Live Database Table / Collection Explorer & Query Console */}
       <Dialog open={loginModalOpen} onOpenChange={setLoginModalOpen}>
-        <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-3xl">
+        <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-4xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Terminal className="size-5 text-cyan" />
-              Database Login &amp; Live SQL Console
+              <Table2 className="size-5 text-cyan" />
+              Database Table / Collection Explorer &amp; Query Console
             </DialogTitle>
             <DialogDescription>
-              Log in with real DB credentials to browse databases, inspect tables, and run SQL statements directly.
+              Inspect tables, MongoDB collections, and Redis keys — or run live SQL / MongoDB / Redis queries directly.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleLiveLogin} className="grid grid-cols-2 gap-3 sm:grid-cols-6">
@@ -2480,14 +2922,35 @@ export function DatabasesWorkspace() {
                 setLoginForm({
                   ...loginForm,
                   engine: eng,
-                  port: eng === "PostgreSQL" ? "5432" : eng === "SQLite" ? "0" : "3306",
-                  username: eng === "PostgreSQL" ? "postgres" : eng === "SQLite" ? "local" : "root",
+                  port:
+                    eng === "PostgreSQL"
+                      ? "5432"
+                      : eng === "MongoDB"
+                      ? "27017"
+                      : eng === "Redis"
+                      ? "6379"
+                      : eng === "SQLite"
+                      ? "0"
+                      : "3306",
+                  username:
+                    eng === "PostgreSQL"
+                      ? "postgres"
+                      : eng === "MongoDB"
+                      ? "admin"
+                      : eng === "Redis"
+                      ? "default"
+                      : eng === "SQLite"
+                      ? "local"
+                      : "root",
                 });
                 setSessionConnected(false);
+                setSessionTables([]);
+                setSelectedTable("");
+                setSqlResult(null);
               }}
             >
               {installedSqlEngines.length === 0 ? (
-                <option value="">No SQL engine installed</option>
+                <option value="">No database engine installed</option>
               ) : (
                 installedSqlEngines.map((eng) => (
                   <option key={eng.name} value={eng.name}>
@@ -2537,12 +3000,16 @@ export function DatabasesWorkspace() {
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <Pill tone="success">Connected ({loginForm.engine} {sessionVersion})</Pill>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-muted-foreground">Select DB:</span>
+                  <span className="text-muted-foreground">Database:</span>
                   {sessionDatabases.map((dbName) => (
                     <button
                       key={dbName}
                       type="button"
-                      onClick={() => setLoginForm((f) => ({ ...f, database: dbName }))}
+                      onClick={() => {
+                        const nextForm = { ...loginForm, database: dbName };
+                        setLoginForm(nextForm);
+                        void refreshTablesForDb(nextForm, dbName);
+                      }}
                       className={`rounded px-2 py-0.5 font-mono text-xs border ${
                         loginForm.database === dbName
                           ? "border-cyan bg-cyan/15 text-cyan"
@@ -2554,13 +3021,96 @@ export function DatabasesWorkspace() {
                   ))}
                 </div>
               </div>
+
+              {/* Tables / Collections / Keys Browser */}
+              <div className="rounded-xl border border-border bg-secondary/20 p-3">
+                <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-foreground">
+                    {loginForm.engine.toLowerCase().includes("mongo")
+                      ? `Collections in "${loginForm.database || "default"}"`
+                      : loginForm.engine.toLowerCase().includes("redis")
+                      ? "Redis Keys"
+                      : `Tables in "${loginForm.database || "default"}"`}{" "}
+                    <span className="font-mono text-muted-foreground">({sessionTables.length})</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {!loginForm.engine.toLowerCase().includes("sqlite") && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => {
+                          const parsedPort = Number(loginForm.port);
+                          void launchDatabaseWebAdmin(
+                            {
+                              engine: loginForm.engine,
+                              name: loginForm.database,
+                              host: loginForm.host,
+                              ...(Number.isFinite(parsedPort) && parsedPort > 0 ? { port: parsedPort } : {}),
+                              user: loginForm.username,
+                            },
+                            "crossdata"
+                          );
+                        }}
+                      >
+                        <ShieldCheck className="mr-1 size-3 text-cyan" />Open Full Editor in CrossData SSO
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px]"
+                      disabled={isLoadingTables}
+                      onClick={() => void refreshTablesForDb(loginForm, loginForm.database)}
+                    >
+                      <RefreshCw className={`mr-1 size-3 ${isLoadingTables ? "animate-spin" : ""}`} />Refresh
+                    </Button>
+                  </div>
+                </div>
+                {sessionTables.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    No {loginForm.engine.toLowerCase().includes("mongo") ? "collections" : loginForm.engine.toLowerCase().includes("redis") ? "keys" : "tables"} found in this database yet.
+                  </p>
+                ) : (
+                  <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                    {sessionTables.map((tbl) => (
+                      <button
+                        key={tbl}
+                        type="button"
+                        onClick={() => {
+                          setSelectedTable(tbl);
+                          const q = previewQueryForObject(loginForm.engine, tbl);
+                          setSqlText(q);
+                          void runQueryWithParams(loginForm, q, true);
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-xs transition ${
+                          selectedTable === tbl
+                            ? "border-cyan bg-cyan/15 text-cyan"
+                            : "border-border bg-card/70 text-foreground hover:border-cyan/40"
+                        }`}
+                      >
+                        <Table2 className="size-3 opacity-70" />
+                        {tbl}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               <textarea
                 rows={4}
                 spellCheck={false}
                 className="w-full rounded-lg border border-input bg-secondary/60 p-3 font-mono text-xs leading-6 outline-none focus:ring-2 focus:ring-ring"
                 value={sqlText}
                 onChange={(e) => setSqlText(e.target.value)}
-                placeholder="Enter SQL query..."
+                placeholder={
+                  loginForm.engine.toLowerCase().includes("mongo")
+                    ? "Enter MongoDB query (e.g. db.getCollection('_init').find().limit(50).toArray())"
+                    : loginForm.engine.toLowerCase().includes("redis")
+                    ? "Enter Redis command (e.g. KEYS * or GET my_key)"
+                    : "Enter SQL query (e.g. SHOW TABLES; or SELECT * FROM users LIMIT 50;)"
+                }
               />
               <div className="flex items-center justify-between">
                 <div className="flex gap-2">
@@ -2573,7 +3123,11 @@ export function DatabasesWorkspace() {
                 </div>
                 <Button size="sm" disabled={isRunningSql || !sqlText.trim()} onClick={handleRunSql}>
                   {isRunningSql ? <Loader2 className="size-3.5 animate-spin mr-1" /> : <Play className="size-3.5 mr-1" />}
-                  Run SQL
+                  {loginForm.engine.toLowerCase().includes("mongo")
+                    ? "Run Mongo Query"
+                    : loginForm.engine.toLowerCase().includes("redis")
+                    ? "Run Redis Cmd"
+                    : "Run SQL"}
                 </Button>
               </div>
               {sqlResult && (
